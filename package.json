@@ -1,0 +1,27 @@
+{
+  "name": "@era/platform",
+  "private": true,
+  "description": "ERA — Unified payment engine for cards, bank transfers, mobile money, USSD, POS, settlements, fraud detection, and multi-country routing.",
+  "version": "1.0.0",
+  "license": "MIT",
+  "packageManager": "npm@11.19.1",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev --parallel",
+    "start": "turbo run start --parallel",
+    "test": "turbo run test",
+    "lint": "turbo run lint",
+    "clean": "turbo run clean"
+  },
+  "devDependencies": {
+    "turbo": "^2.0.0",
+    "typescript": "^5.4.0",
+    "@types/node": "^20.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
