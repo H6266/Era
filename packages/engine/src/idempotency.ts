@@ -15,14 +15,26 @@
  */
 
 import Redis from "ioredis";
-import type { IdempotencyRecord, PaymentResult, TransactionStatus } from "./types.js";
+import type { PaymentResult, TransactionStatus } from "./types.js";
 
 const DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
 
 export interface IdempotencyStore {
-  get(key: string): Promise<IdempotencyRecord | null>;
-  set(key: string, record: IdempotencyRecord, ttlSeconds?: number): Promise<void>;
+  get<T>(key: string): Promise<IdempotencyRecord<T> | null>;
+  set<T>(key: string, record: IdempotencyRecord<T>, ttlSeconds?: number): Promise<void>;
   delete(key: string): Promise<void>;
+}
+
+/* ------------------------------------------------------------------ */
+/* Types                                                              */
+/* ------------------------------------------------------------------ */
+
+export interface IdempotencyRecord<T = PaymentResult> {
+  key: string;
+  status: TransactionStatus;
+  result: T;
+  createdAt: string;
+  expiresAt: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -57,13 +69,13 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
     return key;
   }
 
-  async get(key: string): Promise<IdempotencyRecord | null> {
+  async get<T>(key: string): Promise<IdempotencyRecord<T> | null> {
     const raw = this.map.get(this.keyFor(key));
     if (!raw) return null;
-    return JSON.parse(raw) as IdempotencyRecord;
+    return JSON.parse(raw) as IdempotencyRecord<T>;
   }
 
-  async set(key: string, record: IdempotencyRecord, _ttlSeconds?: number): Promise<void> {
+  async set<T>(key: string, record: IdempotencyRecord<T>, _ttlSeconds?: number): Promise<void> {
     this.map.set(this.keyFor(key), JSON.stringify(record));
     this.locks.delete(key);
   }
@@ -133,11 +145,11 @@ export class RedisIdempotencyStore implements IdempotencyStore {
     this.connected = false;
   }
 
-  async get(key: string): Promise<IdempotencyRecord | null> {
+  async get<T>(key: string): Promise<IdempotencyRecord<T> | null> {
     if (this.connected) {
       try {
         const raw = await this.redis.get(this.keyFor(key));
-        if (raw) return JSON.parse(raw) as IdempotencyRecord;
+        if (raw) return JSON.parse(raw) as IdempotencyRecord<T>;
         return null;
       } catch {
         this.connected = false;
@@ -146,7 +158,7 @@ export class RedisIdempotencyStore implements IdempotencyStore {
     return this.fallback.get(this.keyFor(key));
   }
 
-  async set(key: string, record: IdempotencyRecord, ttlSeconds?: number): Promise<void> {
+  async set<T>(key: string, record: IdempotencyRecord<T>, ttlSeconds?: number): Promise<void> {
     const ttl = ttlSeconds ?? DEFAULT_TTL_SECONDS;
     if (this.connected) {
       try {
@@ -186,7 +198,7 @@ export class RedisIdempotencyStore implements IdempotencyStore {
 export class IdempotencyManager {
   constructor(private readonly store: IdempotencyStore & { claim?: (k: string) => boolean; release?: (k: string) => void }) {}
 
-  async execute<T extends PaymentResult>(
+  async execute<T>(
     key: string,
     action: () => Promise<T>,
     status: TransactionStatus
@@ -195,17 +207,17 @@ export class IdempotencyManager {
     if (this.store.claim && !this.store.claim(key)) {
       // Another request is in progress; wait briefly and check for a cached result
       await new Promise((r) => setTimeout(r, 50));
-      const existing = await this.store.get(key);
+      const existing = await this.store.get<T>(key);
       if (existing?.result) {
-        return { result: existing.result as T, fromCache: true };
+        return { result: existing.result, fromCache: true };
       }
       // Fall through — retry the action once the lock expires
     }
 
-    const existing = await this.store.get(key);
+    const existing = await this.store.get<T>(key);
     if (existing?.result) {
       if (this.store.release) this.store.release(key);
-      return { result: existing.result as T, fromCache: true };
+      return { result: existing.result, fromCache: true };
     }
 
     let result: T;
@@ -215,7 +227,7 @@ export class IdempotencyManager {
       if (this.store.release) this.store.release(key);
     }
 
-    const record: IdempotencyRecord = {
+    const record: IdempotencyRecord<T> = {
       key,
       status,
       result,

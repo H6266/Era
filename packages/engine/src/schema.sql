@@ -186,3 +186,48 @@ CREATE TABLE IF NOT EXISTS reconciliation_records (
 
 CREATE INDEX IF NOT EXISTS idx_reconciliation_txn ON reconciliation_records(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_reconciliation_status ON reconciliation_records(status);
+
+-- Transfers for P2P and merchant payouts
+CREATE TABLE IF NOT EXISTS transfers (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL,
+  source_account TEXT NOT NULL, -- ERA account to debit
+  destination_account TEXT NOT NULL, -- ERA account to credit
+  amount BIGINT NOT NULL,
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','authorized','completed','failed','cancelled')) DEFAULT 'pending',
+  provider TEXT,
+  provider_reference TEXT,
+  description TEXT,
+  metadata JSONB,
+  idempotency_key TEXT UNIQUE,
+  failure_reason TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_transfers_merchant ON transfers(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transfers_status ON transfers(status);
+CREATE INDEX IF NOT EXISTS idx_transfers_idempotency ON transfers(idempotency_key);
+
+-- Chargebacks for dispute handling
+CREATE TABLE IF NOT EXISTS chargebacks (
+  id TEXT PRIMARY KEY,
+  transaction_id TEXT NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+  merchant_id TEXT NOT NULL,
+  amount BIGINT NOT NULL,
+  currency TEXT NOT NULL,
+  reason TEXT NOT NULL, -- fraud, not_received, duplicate, etc.
+  status TEXT NOT NULL CHECK (status IN ('pending','accepted','contested','won','lost','cancelled')) DEFAULT 'pending',
+  provider TEXT,
+  provider_reference TEXT,
+  evidence JSONB, -- submitted evidence for contesting
+  evidence_submitted_at TIMESTAMPTZ,
+  resolved_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_chargebacks_transaction ON chargebacks(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_chargebacks_merchant ON chargebacks(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chargebacks_status ON chargebacks(status);

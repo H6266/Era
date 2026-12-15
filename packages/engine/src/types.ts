@@ -184,3 +184,77 @@ export interface SettlementBatchItem {
   feeAmount: number;
   createdAt: string;
 }
+
+export interface Transfer {
+  id: string;
+  merchantId: string;
+  sourceAccount: string;
+  destinationAccount: string;
+  amount: number;
+  currency: Currency;
+  status: "pending" | "authorized" | "completed" | "failed" | "cancelled";
+  provider?: string;
+  providerReference?: string;
+  description?: string;
+  metadata?: Record<string, string>;
+  idempotencyKey: string;
+  failureReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TransferRequest {
+  idempotencyKey: string;
+  merchantId: string;
+  sourceAccount: string;
+  destinationAccount: string;
+  amount: number;
+  currency: Currency;
+  description?: string;
+  metadata?: Record<string, string>;
+}
+
+export interface TransferResult {
+  transferId: string;
+  status: Transfer["status"];
+  amount: number;
+  currency: Currency;
+  provider?: string;
+  providerReference?: string;
+  failureReason?: string;
+}
+
+export interface Chargeback {
+  id: string;
+  transactionId: string;
+  merchantId: string;
+  amount: number;
+  currency: Currency;
+  reason: string;
+  status: "pending" | "accepted" | "contested" | "won" | "lost" | "cancelled";
+  provider?: string;
+  providerReference?: string;
+  evidence?: unknown;
+  evidenceSubmittedAt?: string;
+  resolvedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChargebackRequest {
+  transactionId: string;
+  merchantId: string;
+  amount: number;
+  currency: Currency;
+  reason: string;
+  evidence?: Record<string, unknown>;
+}
+
+export interface ChargebackResult {
+  chargebackId: string;
+  status: Chargeback["status"];
+  amount: number;
+  currency: Currency;
+  provider?: string;
+  providerReference?: string;
+}

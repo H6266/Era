@@ -28,6 +28,10 @@ export type {
   SettlementBatch,
   SettlementBatchItem,
   SettlementType,
+  TransferRequest,
+  TransferResult,
+  ChargebackRequest,
+  ChargebackResult,
 } from "./types.js";
 
 export {
@@ -66,9 +70,12 @@ export {
   PostgresRefundPolicyRepository,
   PostgresReconciliationRepository,
   PostgresOutboxDLQRepository,
+  PostgresTransferRepository,
+  PostgresChargebackRepository,
 } from "./repository.js";
 
 export { SandboxCardAdapter } from "./sandbox-adapter.js";
+export { StripeAdapter } from "./stripe-adapter.js";
 
 export {
   PaymentOrchestrator,

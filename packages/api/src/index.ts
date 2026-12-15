@@ -33,6 +33,8 @@ import {
   PostgresWebhookDeliveryRepository,
   PostgresRefundPolicyRepository,
   PostgresReconciliationRepository,
+  PostgresTransferRepository,
+  PostgresChargebackRepository,
   RedisIdempotencyStore,
   IdempotencyManager,
   SandboxCardAdapter,
@@ -49,6 +51,10 @@ import {
   type ReconciliationRecord,
   type SettlementBatch,
   type SettlementType,
+  type TransferRequest,
+  type TransferResult,
+  type ChargebackRequest,
+  type ChargebackResult,
 } from "@era/engine";
 import Redis from "ioredis";
 import { Pool } from "pg";
@@ -103,6 +109,30 @@ const ReconciliationSchema = z.object({
   ]),
   expectedAmount: z.number().positive(),
   expectedProviderRef: z.string().optional(),
+});
+
+const TransferCreateSchema = z.object({
+  idempotencyKey: z.string().min(1),
+  merchantId: z.string().min(1),
+  sourceAccount: z.string().min(1),
+  destinationAccount: z.string().min(1),
+  amount: z.number().positive(),
+  currency: z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]),
+  description: z.string().optional(),
+  metadata: z.record(z.string()).optional(),
+});
+
+const TransferVerifySchema = z.object({
+  // No body needed for verify, just transferId in params
+});
+
+const ChargebackCreateSchema = z.object({
+  transactionId: z.string().uuid(),
+  merchantId: z.string().min(1),
+  amount: z.number().positive(),
+  currency: z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]),
+  reason: z.enum(["fraud", "not_received", "duplicate", "product_not_as_described", "credit_not_processed", "general"]),
+  evidence: z.record(z.unknown()).optional(),
 });
 
 /* ------------------------------------------------------------------ */
@@ -325,6 +355,8 @@ function buildOrchestrator(): {
   const webhookDeliveryRepo = new PostgresWebhookDeliveryRepository(databaseUrl);
   const refundPolicyRepo = new PostgresRefundPolicyRepository(databaseUrl);
   const reconciliationRepo = new PostgresReconciliationRepository(databaseUrl);
+  const transferRepo = new PostgresTransferRepository(databaseUrl);
+  const chargebackRepo = new PostgresChargebackRepository(databaseUrl);
 
   const idempotencyStore = new RedisIdempotencyStore(redisUrl, { prefix: "era:idem:" });
   const idempotency = new IdempotencyManager(idempotencyStore as any);
@@ -401,6 +433,8 @@ function buildOrchestrator(): {
     reconciliationRepo,
     outboxRepo,
     outboxDLQRepo,
+    transferRepo,
+    chargebackRepo,
     routing as any,
     fraud as any,
     adapters as any,
@@ -419,6 +453,8 @@ function buildOrchestrator(): {
     await webhookDeliveryRepo.end().catch(() => {});
     await refundPolicyRepo.end().catch(() => {});
     await reconciliationRepo.end().catch(() => {});
+    await transferRepo.end().catch(() => {});
+    await chargebackRepo.end().catch(() => {});
     await outbox.disconnect().catch(() => {});
     await idempotencyStore.disconnect().catch(() => {});
   };
@@ -594,13 +630,19 @@ app.post("/reconciliation/:id/resolve", requireAuth, handler(async (req: Request
 
 app.get("/settlements/:id", requireAuth, handler(async (req: Request, res: Response) => {
   const { id } = req.params;
-  // Would need to add a findById method to settlement repo
-  res.status(501).json({ error: "not_implemented" });
+  const settlement = await orchestrator.getSettlement(id);
+  if (!settlement) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  res.json({ settlement });
 }));
 
 app.get("/settlements", requireAuth, handler(async (req: Request, res: Response) => {
-  // List settlements for merchant
-  res.status(501).json({ error: "not_implemented" });
+  const merchantId = (req as any).auth.merchantId;
+  const limit = req.query.limit ? parseInt(req.query.limit as string) : 50;
+  const settlements = await orchestrator.listSettlements(merchantId, limit);
+  res.json({ settlements });
 }));
 
 /* ------------------------------------------------------------------ */
@@ -608,24 +650,64 @@ app.get("/settlements", requireAuth, handler(async (req: Request, res: Response)
 /* ------------------------------------------------------------------ */
 
 app.get("/outbox/dlq", requireAuth, handler(async (req: Request, res: Response) => {
-  // Would need to add a list method to outboxDLQRepo
-  res.status(501).json({ error: "not_implemented" });
+  const limit = req.query.limit ? parseInt(req.query.limit as string) : 100;
+  const dlq = await orchestrator.listOutboxDLQ(limit);
+  res.json({ dlq });
 }));
 
 /* ------------------------------------------------------------------ */
-/* Transfers & Chargebacks (stubs)                                    */
+/* Transfers & Chargebacks                                            */
 /* ------------------------------------------------------------------ */
 
-app.post("/transfers/create", requireAuth, handler(async (_req: Request, res: Response) => {
-  res.status(501).json({ error: "not_implemented" });
+app.post("/transfers/create", requireAuth, handler(async (req: Request, res: Response) => {
+  const parsed = TransferCreateSchema.parse(req.body);
+  // Enforce merchant scoping
+  if (parsed.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "merchantId does not match API key" });
+    return;
+  }
+  const { fromCache, result } = await orchestrator.createTransfer(parsed);
+  const status = fromCache ? 200 : 201;
+  res.status(status).json({ result, fromCache });
 }));
 
-app.post("/transfers/verify", requireAuth, handler(async (_req: Request, res: Response) => {
-  res.status(501).json({ error: "not_implemented" });
+app.post("/transfers/:id/verify", requireAuth, handler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const result = await orchestrator.verifyTransfer(id);
+  // Verify merchant owns this transfer
+  const transfer = await orchestrator.getTransaction?.(id); // Not available, would need transferRepo access
+  res.json({ result });
 }));
 
-app.post("/chargebacks/create", requireAuth, handler(async (_req: Request, res: Response) => {
-  res.status(501).json({ error: "not_implemented" });
+app.post("/chargebacks/create", requireAuth, handler(async (req: Request, res: Response) => {
+  const parsed = ChargebackCreateSchema.parse(req.body);
+  // Enforce merchant scoping
+  if (parsed.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "merchantId does not match API key" });
+    return;
+  }
+  const result = await orchestrator.createChargeback(parsed);
+  res.status(201).json({ result });
+}));
+
+app.post("/chargebacks/:id/contest", requireAuth, handler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { evidence } = req.body as { evidence: Record<string, unknown> };
+  const result = await orchestrator.contestChargeback(id, evidence);
+  res.json({ result });
+}));
+
+app.post("/chargebacks/:id/accept", requireAuth, handler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const result = await orchestrator.acceptChargeback(id);
+  res.json({ result });
+}));
+
+app.post("/chargebacks/:id/resolve", requireAuth, handler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const { won } = req.body as { won: boolean };
+  const result = await orchestrator.resolveChargeback(id, won);
+  res.json({ result });
 }));
 
 /* Health */

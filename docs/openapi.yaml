@@ -1,0 +1,1208 @@
+openapi: 3.0.3
+info:
+  title: ERA Payment API
+  description: |
+    Unified payment API for cards, bank transfers, mobile money, USSD, QR,
+    tap-to-pay, POS, settlements, refunds, chargebacks, and multi-country routing.
+  version: 1.0.0
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: https://api.era.io
+    description: Production
+tags:
+  - name: payments
+    description: Payment lifecycle (initiate, verify, capture, refund)
+  - name: transfers
+    description: P2P transfers and merchant payouts
+  - name: chargebacks
+    description: Dispute and chargeback handling
+  - name: webhooks
+    description: Webhook endpoint management
+  - name: policies
+    description: Merchant refund policies
+  - name: reconciliation
+    description: Transaction reconciliation
+  - name: settlement
+    description: Settlement batches and payouts
+  - name: outbox
+    description: Outbox and dead-letter queue monitoring
+  - name: health
+    description: Service health
+paths:
+  /health:
+    get:
+      tags: [health]
+      summary: Health check
+      operationId: getHealth
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  service:
+                    type: string
+                    example: era-api
+                  time:
+                    type: string
+                    format: date-time
+
+  /payments/initiate:
+    post:
+      tags: [payments]
+      summary: Start a payment (idempotent)
+      operationId: initiatePayment
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentRequest'
+      responses:
+        '201':
+          description: Payment created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/PaymentResult'
+                  fromCache:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /payments/verify:
+    post:
+      tags: [payments]
+      summary: Verify a payment against provider state
+      operationId: verifyPayment
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                transactionId:
+                  type: string
+                  format: uuid
+                providerReference:
+                  type: string
+      responses:
+        '200':
+          description: Payment verification result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/PaymentResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /payments/{id}/capture:
+    post:
+      tags: [payments]
+      summary: Capture an authorized payment
+      operationId: capturePayment
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount:
+                  type: number
+                  description: Amount to capture in minor units
+      responses:
+        '200':
+          description: Payment captured
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/PaymentResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /payments/{id}/refund:
+    post:
+      tags: [payments]
+      summary: Refund a payment
+      operationId: refundPayment
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                amount:
+                  type: number
+                  description: Amount to refund in minor units
+      responses:
+        '200':
+          description: Payment refunded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/PaymentResult'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /payments/{id}:
+    get:
+      tags: [payments]
+      summary: Retrieve normalized transaction state
+      operationId: getPayment
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Transaction snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  status:
+                    type: string
+                  amount:
+                    type: number
+                  currency:
+                    type: string
+                  updatedAt:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /transfers/create:
+    post:
+      tags: [transfers]
+      summary: Create a transfer (idempotent)
+      operationId: createTransfer
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+      responses:
+        '201':
+          description: Transfer created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/TransferResult'
+                  fromCache:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /transfers/{id}/verify:
+    post:
+      tags: [transfers]
+      summary: Verify a transfer
+      operationId: verifyTransfer
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Transfer verification result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/TransferResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /chargebacks/create:
+    post:
+      tags: [chargebacks]
+      summary: Record or initiate a chargeback
+      operationId: createChargeback
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChargebackRequest'
+      responses:
+        '201':
+          description: Chargeback created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/ChargebackResult'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /chargebacks/{id}/contest:
+    post:
+      tags: [chargebacks]
+      summary: Contest a chargeback with evidence
+      operationId: contestChargeback
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                evidence:
+                  type: object
+      responses:
+        '200':
+          description: Chargeback contested
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/ChargebackResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /chargebacks/{id}/accept:
+    post:
+      tags: [chargebacks]
+      summary: Accept a chargeback
+      operationId: acceptChargeback
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Chargeback accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/ChargebackResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /chargebacks/{id}/resolve:
+    post:
+      tags: [chargebacks]
+      summary: Resolve a chargeback (won/lost)
+      operationId: resolveChargeback
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                won:
+                  type: boolean
+      responses:
+        '200':
+          description: Chargeback resolved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  result:
+                    $ref: '#/components/schemas/ChargebackResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /webhooks:
+    post:
+      tags: [webhooks]
+      summary: Create a webhook endpoint
+      operationId: createWebhookEndpoint
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookEndpointCreate'
+      responses:
+        '201':
+          description: Webhook endpoint created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  endpoint:
+                    $ref: '#/components/schemas/WebhookEndpoint'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    get:
+      tags: [webhooks]
+      summary: List webhook endpoints for merchant
+      operationId: listWebhookEndpoints
+      security:
+        - apiKey: []
+      responses:
+        '200':
+          description: Webhook endpoints list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  endpoints:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WebhookEndpoint'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /webhooks/{id}:
+    patch:
+      tags: [webhooks]
+      summary: Update a webhook endpoint
+      operationId: updateWebhookEndpoint
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url:
+                  type: string
+                secret:
+                  type: string
+                events:
+                  type: array
+                  items:
+                    type: string
+                active:
+                  type: boolean
+      responses:
+        '200':
+          description: Webhook endpoint updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  endpoint:
+                    $ref: '#/components/schemas/WebhookEndpoint'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      tags: [webhooks]
+      summary: Delete a webhook endpoint
+      operationId: deleteWebhookEndpoint
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Webhook endpoint deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /refund-policies:
+    post:
+      tags: [policies]
+      summary: Create a merchant refund policy
+      operationId: createRefundPolicy
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundPolicyCreate'
+      responses:
+        '201':
+          description: Refund policy created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policy:
+                    $ref: '#/components/schemas/RefundPolicy'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    get:
+      tags: [policies]
+      summary: Get merchant refund policy
+      operationId: getRefundPolicy
+      security:
+        - apiKey: []
+      responses:
+        '200':
+          description: Refund policy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policy:
+                    $ref: '#/components/schemas/RefundPolicy'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [policies]
+      summary: Update a merchant refund policy
+      operationId: updateRefundPolicy
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundPolicyCreate'
+      responses:
+        '200':
+          description: Refund policy updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policy:
+                    $ref: '#/components/schemas/RefundPolicy'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /reconciliation/{transactionId}:
+    post:
+      tags: [reconciliation]
+      summary: Reconcile a transaction against expected state
+      operationId: reconcileTransaction
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: transactionId
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReconciliationRequest'
+      responses:
+        '200':
+          description: Reconciliation result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  record:
+                    $ref: '#/components/schemas/ReconciliationRecord'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /reconciliation/mismatches:
+    get:
+      tags: [reconciliation]
+      summary: List reconciliation mismatches
+      operationId: listReconciliationMismatches
+      security:
+        - apiKey: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 100
+      responses:
+        '200':
+          description: Mismatched reconciliation records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mismatches:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ReconciliationRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /reconciliation/{id}/resolve:
+    post:
+      tags: [reconciliation]
+      summary: Resolve a reconciliation mismatch
+      operationId: resolveReconciliation
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Reconciliation resolved
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /settlements/{id}:
+    get:
+      tags: [settlement]
+      summary: Get a settlement batch by ID
+      operationId: getSettlement
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Settlement batch
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settlement:
+                    $ref: '#/components/schemas/SettlementBatch'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /settlements:
+    get:
+      tags: [settlement]
+      summary: List settlement batches for merchant
+      operationId: listSettlements
+      security:
+        - apiKey: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Settlement batches list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settlements:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SettlementBatch'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /outbox/dlq:
+    get:
+      tags: [outbox]
+      summary: List outbox dead-letter queue entries
+      operationId: listOutboxDLQ
+      security:
+        - apiKey: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 100
+      responses:
+        '200':
+          description: Outbox DLQ entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dlq:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/OutboxEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: API key for merchant authentication
+
+  responses:
+    ValidationError:
+      description: Validation error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                example: validation_error
+              issues:
+                type: object
+    Unauthorized:
+      description: Unauthorized - missing or invalid API key
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                example: unauthorized
+              message:
+                type: string
+                example: Missing x-api-key header
+    Forbidden:
+      description: Forbidden - insufficient scope or merchant mismatch
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                example: forbidden
+              message:
+                type: string
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                example: not_found
+
+  schemas:
+    PaymentRequest:
+      type: object
+      required:
+        - idempotencyKey
+        - merchantId
+        - amount
+        - currency
+        - paymentMethod
+      properties:
+        idempotencyKey:
+          type: string
+          description: Idempotency key for exactly-once semantics
+        merchantId:
+          type: string
+        amount:
+          type: number
+          description: Amount in minor units (cents/kobo)
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        paymentMethod:
+          type: string
+          enum: [card, bank_transfer, mobile_money, ussd, qr, tap]
+        description:
+          type: string
+        customerId:
+          type: string
+        metadata:
+          type: object
+        returnUrl:
+          type: string
+          format: uri
+        callbackUrl:
+          type: string
+          format: uri
+
+    PaymentResult:
+      type: object
+      properties:
+        transactionId:
+          type: string
+        status:
+          type: string
+          enum: [pending, authorized, captured, settled, failed, refunded, partially_refunded, chargebacked, cancelled]
+        amount:
+          type: number
+        currency:
+          type: string
+        channel:
+          type: string
+        provider:
+          type: string
+        providerReference:
+          type: string
+        requiresRedirect:
+          type: boolean
+        redirectUrl:
+          type: string
+        authorizedAt:
+          type: string
+          format: date-time
+        capturedAt:
+          type: string
+          format: date-time
+        settledAt:
+          type: string
+          format: date-time
+        failureReason:
+          type: string
+
+    TransferRequest:
+      type: object
+      required:
+        - idempotencyKey
+        - merchantId
+        - sourceAccount
+        - destinationAccount
+        - amount
+        - currency
+      properties:
+        idempotencyKey:
+          type: string
+        merchantId:
+          type: string
+        sourceAccount:
+          type: string
+        destinationAccount:
+          type: string
+        amount:
+          type: number
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        description:
+          type: string
+        metadata:
+          type: object
+
+    TransferResult:
+      type: object
+      properties:
+        transferId:
+          type: string
+        status:
+          type: string
+          enum: [pending, authorized, completed, failed, cancelled]
+        amount:
+          type: number
+        currency:
+          type: string
+        provider:
+          type: string
+        providerReference:
+          type: string
+        failureReason:
+          type: string
+
+    ChargebackRequest:
+      type: object
+      required:
+        - transactionId
+        - merchantId
+        - amount
+        - currency
+        - reason
+      properties:
+        transactionId:
+          type: string
+          format: uuid
+        merchantId:
+          type: string
+        amount:
+          type: number
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        reason:
+          type: string
+          enum: [fraud, not_received, duplicate, product_not_as_described, credit_not_processed, general]
+        evidence:
+          type: object
+
+    ChargebackResult:
+      type: object
+      properties:
+        chargebackId:
+          type: string
+        status:
+          type: string
+          enum: [pending, accepted, contested, won, lost, cancelled]
+        amount:
+          type: number
+        currency:
+          type: string
+        provider:
+          type: string
+        providerReference:
+          type: string
+
+    WebhookEndpointCreate:
+      type: object
+      required:
+        - url
+        - secret
+        - events
+      properties:
+        url:
+          type: string
+          format: uri
+        secret:
+          type: string
+          minLength: 16
+        events:
+          type: array
+          items:
+            type: string
+          minItems: 1
+
+    WebhookEndpoint:
+      type: object
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        url:
+          type: string
+        secret:
+          type: string
+        events:
+          type: array
+          items:
+            type: string
+        active:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    RefundPolicyCreate:
+      type: object
+      properties:
+        maxRefundPercentage:
+          type: integer
+          minimum: 1
+          maximum: 100
+        maxRefundAmount:
+          type: integer
+          minimum: 1
+        allowPartialRefunds:
+          type: boolean
+        refundWindowDays:
+          type: integer
+          minimum: 1
+
+    RefundPolicy:
+      type: object
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        maxRefundPercentage:
+          type: integer
+        maxRefundAmount:
+          type: integer
+        allowPartialRefunds:
+          type: boolean
+        refundWindowDays:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    ReconciliationRequest:
+      type: object
+      required:
+        - expectedStatus
+        - expectedAmount
+      properties:
+        expectedStatus:
+          type: string
+          enum: [pending, authorized, captured, settled, failed, refunded, partially_refunded, chargebacked, cancelled]
+        expectedAmount:
+          type: number
+        expectedProviderRef:
+          type: string
+
+    ReconciliationRecord:
+      type: object
+      properties:
+        id:
+          type: string
+        transactionId:
+          type: string
+        expectedStatus:
+          type: string
+        actualStatus:
+          type: string
+        expectedAmount:
+          type: number
+        actualAmount:
+          type: number
+        expectedProviderRef:
+          type: string
+        actualProviderRef:
+          type: string
+        status:
+          type: string
+          enum: [matched, mismatched, resolved, ignored]
+        resolvedBy:
+          type: string
+        resolvedAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+
+    SettlementBatch:
+      type: object
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        currency:
+          type: string
+        totalAmount:
+          type: number
+        transactionCount:
+          type: integer
+        status:
+          type: string
+          enum: [open, settled, paid]
+        settlementType:
+          type: string
+          enum: [t1, instant, split]
+        scheduleAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        paidAt:
+          type: string
+          format: date-time
+
+    OutboxEntry:
+      type: object
+      properties:
+        id:
+          type: string
+        topic:
+          type: string
+        payload:
+          type: object
+        status:
+          type: string
+          enum: [pending, published, failed]
+        attempts:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        publishedAt:
+          type: string
+          format: date-time
+        error:
+          type: string

@@ -22,6 +22,12 @@ import type {
   SettlementBatch,
   SettlementBatchItem,
   SettlementType,
+  Transfer,
+  TransferRequest,
+  TransferResult,
+  Chargeback,
+  ChargebackRequest,
+  ChargebackResult,
 } from "./types.js";
 
 export type {
@@ -34,6 +40,12 @@ export type {
   SettlementBatchItem,
   SettlementType,
   LedgerEntry,
+  Transfer,
+  TransferRequest,
+  TransferResult,
+  Chargeback,
+  ChargebackRequest,
+  ChargebackResult,
 } from "./types.js";
 
 const { Pool } = pg;
@@ -98,6 +110,7 @@ export interface LedgerRepository {
 export interface SettlementRepository {
   create(batch: Omit<SettlementBatch, "id" | "createdAt">): Promise<SettlementBatch>;
   findById(id: string): Promise<SettlementBatch | null>;
+  findByMerchant(merchantId: string, limit?: number): Promise<SettlementBatch[]>;
   markPaid(id: string): Promise<SettlementBatch | null>;
   findDueForSettlement(limit?: number): Promise<SettlementBatch[]>;
   updateStatus(id: string, status: "open" | "settled" | "paid"): Promise<SettlementBatch | null>;
@@ -137,6 +150,22 @@ export interface ReconciliationRepository {
   findByTransaction(transactionId: string): Promise<ReconciliationRecord | null>;
   findMismatched(limit?: number): Promise<ReconciliationRecord[]>;
   markResolved(id: string, resolvedBy: string): Promise<void>;
+}
+
+export interface TransferRepository {
+  create(transfer: Omit<Transfer, "id" | "createdAt" | "updatedAt">): Promise<Transfer>;
+  findById(id: string): Promise<Transfer | null>;
+  findByMerchant(merchantId: string, limit?: number): Promise<Transfer[]>;
+  findByIdempotencyKey(key: string): Promise<Transfer | null>;
+  updateStatus(id: string, status: Transfer["status"], updates?: Partial<Pick<Transfer, "provider" | "providerReference" | "failureReason">>): Promise<Transfer | null>;
+}
+
+export interface ChargebackRepository {
+  create(chargeback: Omit<Chargeback, "id" | "createdAt" | "updatedAt">): Promise<Chargeback>;
+  findById(id: string): Promise<Chargeback | null>;
+  findByTransaction(transactionId: string): Promise<Chargeback | null>;
+  findByMerchant(merchantId: string, limit?: number): Promise<Chargeback[]>;
+  updateStatus(id: string, status: Chargeback["status"], updates?: Partial<Pick<Chargeback, "provider" | "providerReference" | "evidence" | "evidenceSubmittedAt" | "resolvedAt">>): Promise<Chargeback | null>;
 }
 
 export interface OutboxRepository {
@@ -247,6 +276,13 @@ class MemorySettlementStore implements SettlementRepository {
 
   async findById(id: string): Promise<SettlementBatch | null> {
     return this.map.get(id) ?? null;
+  }
+
+  async findByMerchant(merchantId: string, limit = 50): Promise<SettlementBatch[]> {
+    return Array.from(this.map.values())
+      .filter((b) => b.merchantId === merchantId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
   }
 
   async markPaid(id: string): Promise<SettlementBatch | null> {
@@ -529,6 +565,84 @@ class MemoryReconciliationStore implements ReconciliationRepository {
       record.resolvedBy = resolvedBy;
       record.resolvedAt = new Date().toISOString();
     }
+  }
+}
+
+class MemoryTransferStore implements TransferRepository {
+  private readonly map = new Map<string, Transfer>();
+
+  async create(transfer: Omit<Transfer, "id" | "createdAt" | "updatedAt">): Promise<Transfer> {
+    const now = new Date().toISOString();
+    const record: Transfer = { ...transfer, id: crypto.randomUUID(), createdAt: now, updatedAt: now };
+    this.map.set(record.id, record);
+    return record;
+  }
+
+  async findById(id: string): Promise<Transfer | null> {
+    return this.map.get(id) ?? null;
+  }
+
+  async findByMerchant(merchantId: string, limit = 50): Promise<Transfer[]> {
+    return Array.from(this.map.values())
+      .filter((t) => t.merchantId === merchantId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
+  }
+
+  async findByIdempotencyKey(key: string): Promise<Transfer | null> {
+    return Array.from(this.map.values()).find((t) => t.idempotencyKey === key) ?? null;
+  }
+
+  async updateStatus(
+    id: string,
+    status: Transfer["status"],
+    updates: Partial<Pick<Transfer, "provider" | "providerReference" | "failureReason">> = {}
+  ): Promise<Transfer | null> {
+    const record = this.map.get(id);
+    if (!record) return null;
+    const now = new Date().toISOString();
+    const updated: Transfer = { ...record, status, updatedAt: now, ...updates };
+    this.map.set(id, updated);
+    return updated;
+  }
+}
+
+class MemoryChargebackStore implements ChargebackRepository {
+  private readonly map = new Map<string, Chargeback>();
+
+  async create(chargeback: Omit<Chargeback, "id" | "createdAt" | "updatedAt">): Promise<Chargeback> {
+    const now = new Date().toISOString();
+    const record: Chargeback = { ...chargeback, id: crypto.randomUUID(), createdAt: now, updatedAt: now };
+    this.map.set(record.id, record);
+    return record;
+  }
+
+  async findById(id: string): Promise<Chargeback | null> {
+    return this.map.get(id) ?? null;
+  }
+
+  async findByTransaction(transactionId: string): Promise<Chargeback | null> {
+    return Array.from(this.map.values()).find((c) => c.transactionId === transactionId) ?? null;
+  }
+
+  async findByMerchant(merchantId: string, limit = 50): Promise<Chargeback[]> {
+    return Array.from(this.map.values())
+      .filter((c) => c.merchantId === merchantId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
+  }
+
+  async updateStatus(
+    id: string,
+    status: Chargeback["status"],
+    updates: Partial<Pick<Chargeback, "provider" | "providerReference" | "evidence" | "evidenceSubmittedAt" | "resolvedAt">> = {}
+  ): Promise<Chargeback | null> {
+    const record = this.map.get(id);
+    if (!record) return null;
+    const now = new Date().toISOString();
+    const updated: Chargeback = { ...record, status, updatedAt: now, ...updates };
+    this.map.set(id, updated);
+    return updated;
   }
 }
 
@@ -876,6 +990,18 @@ export class PostgresSettlementRepository implements SettlementRepository {
     } catch {
       this.available = false;
       return this.fallback.findById(id);
+    }
+  }
+
+  async findByMerchant(merchantId: string, limit = 50): Promise<SettlementBatch[]> {
+    if (!this.available) return this.fallback.findByMerchant(merchantId, limit);
+    try {
+      const query = `SELECT * FROM settlement_batches WHERE merchant_id = $1 ORDER BY created_at DESC LIMIT $2`;
+      const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, [merchantId, limit]);
+      return result.rows;
+    } catch {
+      this.available = false;
+      return this.fallback.findByMerchant(merchantId, limit);
     }
   }
 
@@ -1543,6 +1669,287 @@ export class PostgresReconciliationRepository implements ReconciliationRepositor
     } catch {
       this.available = false;
       this.fallback.markResolved(id, resolvedBy);
+    }
+  }
+}
+
+export class PostgresTransferRepository implements TransferRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryTransferStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryTransferStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  private rowToResult(row: any): Transfer {
+    return {
+      id: row.id,
+      merchantId: row.merchant_id,
+      sourceAccount: row.source_account,
+      destinationAccount: row.destination_account,
+      amount: Number(row.amount),
+      currency: row.currency,
+      status: row.status,
+      provider: row.provider ?? undefined,
+      providerReference: row.provider_reference ?? undefined,
+      description: row.description ?? undefined,
+      metadata: row.metadata ?? undefined,
+      idempotencyKey: row.idempotency_key,
+      failureReason: row.failure_reason ?? undefined,
+      createdAt: row.created_at?.toISOString?.() ?? row.created_at,
+      updatedAt: row.updated_at?.toISOString?.() ?? row.updated_at,
+    };
+  }
+
+  async create(transfer: Omit<Transfer, "id" | "createdAt" | "updatedAt">): Promise<Transfer> {
+    if (!this.available) return this.fallback.create(transfer);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO transfers (id, merchant_id, source_account, destination_account, amount, currency, status, provider, provider_reference, description, metadata, idempotency_key, failure_reason, created_at, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+        RETURNING id, merchant_id, source_account, destination_account, amount, currency, status, provider, provider_reference, description, metadata, idempotency_key, failure_reason, created_at, updated_at
+      `;
+      const values = [id, transfer.merchantId, transfer.sourceAccount, transfer.destinationAccount, transfer.amount, transfer.currency, transfer.status, transfer.provider ?? null, transfer.providerReference ?? null, transfer.description ?? null, transfer.metadata ? JSON.stringify(transfer.metadata) : null, transfer.idempotencyKey, transfer.failureReason ?? null, now, now];
+      const result = await this.pool.query(query, values);
+      return this.rowToResult(result.rows[0]);
+    } catch {
+      this.available = false;
+      return this.fallback.create(transfer);
+    }
+  }
+
+  async findById(id: string): Promise<Transfer | null> {
+    if (!this.available) return this.fallback.findById(id);
+    try {
+      const query = `SELECT * FROM transfers WHERE id = $1`;
+      const result = await this.pool.query(query, [id]);
+      return result.rows[0] ? this.rowToResult(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.findById(id);
+    }
+  }
+
+  async findByMerchant(merchantId: string, limit = 50): Promise<Transfer[]> {
+    if (!this.available) return this.fallback.findByMerchant(merchantId, limit);
+    try {
+      const query = `SELECT * FROM transfers WHERE merchant_id = $1 ORDER BY created_at DESC LIMIT $2`;
+      const result = await this.pool.query(query, [merchantId, limit]);
+      return result.rows.map((r) => this.rowToResult(r));
+    } catch {
+      this.available = false;
+      return this.fallback.findByMerchant(merchantId, limit);
+    }
+  }
+
+  async findByIdempotencyKey(key: string): Promise<Transfer | null> {
+    if (!this.available) return this.fallback.findByIdempotencyKey(key);
+    try {
+      const query = `SELECT * FROM transfers WHERE idempotency_key = $1`;
+      const result = await this.pool.query(query, [key]);
+      return result.rows[0] ? this.rowToResult(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.findByIdempotencyKey(key);
+    }
+  }
+
+  async updateStatus(id: string, status: Transfer["status"], updates: Partial<Pick<Transfer, "provider" | "providerReference" | "failureReason">> = {}): Promise<Transfer | null> {
+    if (!this.available) return this.fallback.updateStatus(id, status, updates);
+    try {
+      const now = new Date().toISOString();
+      const fields: string[] = ["status = $2", "updated_at = $3"];
+      const values: unknown[] = [id, status, now];
+      let idx = 4;
+
+      if (updates.provider !== undefined) {
+        fields.push(`provider = $${idx}`);
+        values.push(updates.provider);
+        idx++;
+      }
+      if (updates.providerReference !== undefined) {
+        fields.push(`provider_reference = $${idx}`);
+        values.push(updates.providerReference);
+        idx++;
+      }
+      if (updates.failureReason !== undefined) {
+        fields.push(`failure_reason = $${idx}`);
+        values.push(updates.failureReason);
+        idx++;
+      }
+
+      const query = `
+        UPDATE transfers SET ${fields.join(", ")}
+        WHERE id = $1
+        RETURNING id, merchant_id, source_account, destination_account, amount, currency, status, provider, provider_reference, description, metadata, idempotency_key, failure_reason, created_at, updated_at
+      `;
+      const result = await this.pool.query(query, values);
+      return result.rows[0] ? this.rowToResult(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.updateStatus(id, status, updates);
+    }
+  }
+}
+
+export class PostgresChargebackRepository implements ChargebackRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryChargebackStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryChargebackStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  private rowToResult(row: any): Chargeback {
+    return {
+      id: row.id,
+      transactionId: row.transaction_id,
+      merchantId: row.merchant_id,
+      amount: Number(row.amount),
+      currency: row.currency,
+      reason: row.reason,
+      status: row.status,
+      provider: row.provider ?? undefined,
+      providerReference: row.provider_reference ?? undefined,
+      evidence: row.evidence ?? undefined,
+      evidenceSubmittedAt: row.evidence_submitted_at?.toISOString?.() ?? row.evidence_submitted_at,
+      resolvedAt: row.resolved_at?.toISOString?.() ?? row.resolved_at,
+      createdAt: row.created_at?.toISOString?.() ?? row.created_at,
+      updatedAt: row.updated_at?.toISOString?.() ?? row.updated_at,
+    };
+  }
+
+  async create(chargeback: Omit<Chargeback, "id" | "createdAt" | "updatedAt">): Promise<Chargeback> {
+    if (!this.available) return this.fallback.create(chargeback);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO chargebacks (id, transaction_id, merchant_id, amount, currency, reason, status, provider, provider_reference, evidence, evidence_submitted_at, resolved_at, created_at, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        RETURNING id, transaction_id, merchant_id, amount, currency, reason, status, provider, provider_reference, evidence, evidence_submitted_at, resolved_at, created_at, updated_at
+      `;
+      const values = [id, chargeback.transactionId, chargeback.merchantId, chargeback.amount, chargeback.currency, chargeback.reason, chargeback.status, chargeback.provider ?? null, chargeback.providerReference ?? null, chargeback.evidence ? JSON.stringify(chargeback.evidence) : null, chargeback.evidenceSubmittedAt ?? null, chargeback.resolvedAt ?? null, now, now];
+      const result = await this.pool.query(query, values);
+      return this.rowToResult(result.rows[0]);
+    } catch {
+      this.available = false;
+      return this.fallback.create(chargeback);
+    }
+  }
+
+  async findById(id: string): Promise<Chargeback | null> {
+    if (!this.available) return this.fallback.findById(id);
+    try {
+      const query = `SELECT * FROM chargebacks WHERE id = $1`;
+      const result = await this.pool.query(query, [id]);
+      return result.rows[0] ? this.rowToResult(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.findById(id);
+    }
+  }
+
+  async findByTransaction(transactionId: string): Promise<Chargeback | null> {
+    if (!this.available) return this.fallback.findByTransaction(transactionId);
+    try {
+      const query = `SELECT * FROM chargebacks WHERE transaction_id = $1 ORDER BY created_at DESC LIMIT 1`;
+      const result = await this.pool.query(query, [transactionId]);
+      return result.rows[0] ? this.rowToResult(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.findByTransaction(transactionId);
+    }
+  }
+
+  async findByMerchant(merchantId: string, limit = 50): Promise<Chargeback[]> {
+    if (!this.available) return this.fallback.findByMerchant(merchantId, limit);
+    try {
+      const query = `SELECT * FROM chargebacks WHERE merchant_id = $1 ORDER BY created_at DESC LIMIT $2`;
+      const result = await this.pool.query(query, [merchantId, limit]);
+      return result.rows.map((r) => this.rowToResult(r));
+    } catch {
+      this.available = false;
+      return this.fallback.findByMerchant(merchantId, limit);
+    }
+  }
+
+  async updateStatus(id: string, status: Chargeback["status"], updates: Partial<Pick<Chargeback, "provider" | "providerReference" | "evidence" | "evidenceSubmittedAt" | "resolvedAt">> = {}): Promise<Chargeback | null> {
+    if (!this.available) return this.fallback.updateStatus(id, status, updates);
+    try {
+      const now = new Date().toISOString();
+      const fields: string[] = ["status = $2", "updated_at = $3"];
+      const values: unknown[] = [id, status, now];
+      let idx = 4;
+
+      if (updates.provider !== undefined) {
+        fields.push(`provider = $${idx}`);
+        values.push(updates.provider);
+        idx++;
+      }
+      if (updates.providerReference !== undefined) {
+        fields.push(`provider_reference = $${idx}`);
+        values.push(updates.providerReference);
+        idx++;
+      }
+      if (updates.evidence !== undefined) {
+        fields.push(`evidence = $${idx}`);
+        values.push(updates.evidence ? JSON.stringify(updates.evidence) : null);
+        idx++;
+      }
+      if (updates.evidenceSubmittedAt !== undefined) {
+        fields.push(`evidence_submitted_at = $${idx}`);
+        values.push(updates.evidenceSubmittedAt);
+        idx++;
+      }
+      if (updates.resolvedAt !== undefined) {
+        fields.push(`resolved_at = $${idx}`);
+        values.push(updates.resolvedAt);
+        idx++;
+      }
+
+      const query = `
+        UPDATE chargebacks SET ${fields.join(", ")}
+        WHERE id = $1
+        RETURNING id, transaction_id, merchant_id, amount, currency, reason, status, provider, provider_reference, evidence, evidence_submitted_at, resolved_at, created_at, updated_at
+      `;
+      const result = await this.pool.query(query, values);
+      return result.rows[0] ? this.rowToResult(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.updateStatus(id, status, updates);
     }
   }
 }

@@ -25,6 +25,12 @@ import type {
   RefundPolicy,
   ReconciliationRecord,
   OutboxEntry,
+  Transfer,
+  TransferRequest,
+  TransferResult,
+  Chargeback,
+  ChargebackRequest,
+  ChargebackResult,
 } from "./types.js";
 import { canTransition, transition, isTerminal, applyProviderResult, type TransactionSnapshot } from "./state-machine.js";
 import { IdempotencyManager } from "./idempotency.js";
@@ -40,6 +46,8 @@ import type {
   ReconciliationRepository,
   OutboxRepository,
   OutboxDLQRepository,
+  TransferRepository,
+  ChargebackRepository,
 } from "./repository.js";
 
 /* ------------------------------------------------------------------ */
@@ -97,6 +105,8 @@ export class PaymentOrchestrator {
     private readonly reconciliationRepo: ReconciliationRepository,
     private readonly outboxRepo: OutboxRepository,
     private readonly outboxDLQRepo: OutboxDLQRepository,
+    private readonly transferRepo: TransferRepository,
+    private readonly chargebackRepo: ChargebackRepository,
     private readonly routing: RoutingEngine,
     private readonly fraud: FraudEngine,
     private readonly adapters: Map<Channel, ChannelAdapter>,
@@ -367,6 +377,26 @@ export class PaymentOrchestrator {
   }
 
   /* -------------------------------------------------------------- */
+  /* 5b. Settlement batch lookup                                    */
+  /* -------------------------------------------------------------- */
+
+  async getSettlement(settlementId: string): Promise<SettlementBatch | null> {
+    return this.settlementRepo.findById(settlementId);
+  }
+
+  async listSettlements(merchantId: string, limit = 50): Promise<SettlementBatch[]> {
+    return this.settlementRepo.findByMerchant(merchantId, limit);
+  }
+
+  /* -------------------------------------------------------------- */
+  /* 5c. Outbox DLQ listing                                         */
+  /* -------------------------------------------------------------- */
+
+  async listOutboxDLQ(limit = 100): Promise<OutboxEntry[]> {
+    return this.outboxDLQRepo.list(limit);
+  }
+
+  /* -------------------------------------------------------------- */
   /* 6. List valid next states (for UI / routing previews)            */
   /* -------------------------------------------------------------- */
 
@@ -625,6 +655,223 @@ export class PaymentOrchestrator {
       capturedAt: row.captured_at,
       settledAt: row.settled_at,
       failureReason: row.failure_reason,
+    };
+  }
+
+  /* -------------------------------------------------------------- */
+  /* 11. Transfers (P2P, merchant payouts)                          */
+  /* -------------------------------------------------------------- */
+
+  async createTransfer(request: TransferRequest): Promise<{ result: TransferResult; fromCache: boolean }> {
+    return this.idempotency.execute(request.idempotencyKey, async () => {
+      // Check for existing transfer with same idempotency key
+      const existing = await this.transferRepo.findByIdempotencyKey(request.idempotencyKey);
+      if (existing) {
+        return this.transferToResult(existing);
+      }
+
+      // Create transfer record
+      const transfer = await this.transferRepo.create({
+        merchantId: request.merchantId,
+        sourceAccount: request.sourceAccount,
+        destinationAccount: request.destinationAccount,
+        amount: request.amount,
+        currency: request.currency,
+        status: "pending",
+        description: request.description,
+        metadata: request.metadata,
+        idempotencyKey: request.idempotencyKey,
+      });
+
+      // Simulate provider processing (in real impl, call bank transfer adapter)
+      // For now, auto-authorize and complete
+      const authorized = await this.transferRepo.updateStatus(transfer.id, "authorized", {
+        provider: "era_ledger",
+        providerReference: `xfer_${transfer.id.slice(0, 8)}`,
+      });
+
+      const completed = await this.transferRepo.updateStatus(authorized!.id, "completed", {
+        provider: "era_ledger",
+        providerReference: authorized!.providerReference,
+      });
+
+      // Atomic ledger entries for transfer
+      await this.writeLedgerAtomically([
+        {
+          transactionId: transfer.id,
+          account: authorized!.sourceAccount,
+          credit: 0,
+          debit: request.amount,
+          currency: request.currency,
+          reference: `transfer:${transfer.id}`,
+        },
+        {
+          transactionId: transfer.id,
+          account: authorized!.destinationAccount,
+          credit: request.amount,
+          debit: 0,
+          currency: request.currency,
+          reference: `transfer:${transfer.id}`,
+        },
+      ]);
+
+      await this.events.publish("transfer.completed", { transferId: transfer.id, amount: request.amount });
+
+      return this.transferToResult(completed!);
+    }, "pending");
+  }
+
+  async verifyTransfer(transferId: string): Promise<TransferResult> {
+    const transfer = await this.transferRepo.findById(transferId);
+    if (!transfer) throw new Error(`Transfer not found: ${transferId}`);
+
+    // In real implementation, verify with provider
+    // For now, return current status
+    return this.transferToResult(transfer);
+  }
+
+  private transferToResult(transfer: Transfer): TransferResult {
+    return {
+      transferId: transfer.id,
+      status: transfer.status,
+      amount: transfer.amount,
+      currency: transfer.currency,
+      provider: transfer.provider,
+      providerReference: transfer.providerReference,
+      failureReason: transfer.failureReason,
+    };
+  }
+
+  /* -------------------------------------------------------------- */
+  /* 12. Chargebacks (dispute handling)                             */
+  /* -------------------------------------------------------------- */
+
+  async createChargeback(request: ChargebackRequest): Promise<ChargebackResult> {
+    // Validate original transaction exists and is in a chargebackable state
+    const txn = await this.txRepo.findById(request.transactionId);
+    if (!txn) throw new Error(`Transaction not found: ${request.transactionId}`);
+    if (txn.merchant_id !== request.merchantId) throw new Error("Transaction merchant mismatch");
+    if (!["captured", "settled", "refunded", "partially_refunded"].includes(txn.status)) {
+      throw new Error(`Transaction not eligible for chargeback: ${txn.status}`);
+    }
+
+    const chargeback = await this.chargebackRepo.create({
+      transactionId: request.transactionId,
+      merchantId: request.merchantId,
+      amount: request.amount,
+      currency: request.currency,
+      reason: request.reason,
+      status: "pending",
+      evidence: request.evidence,
+    });
+
+    // Update transaction status to chargebacked
+    await this.txRepo.updateStatus(request.transactionId, "chargebacked", {
+      failure_reason: `Chargeback: ${request.reason}`,
+    } as any);
+
+    // Ledger reversal for chargeback
+    await this.writeLedgerAtomically([
+      {
+        transactionId: request.transactionId,
+        account: `merchant:${request.merchantId}`,
+        credit: 0,
+        debit: request.amount,
+        currency: request.currency,
+        reference: `chargeback:${chargeback.id}`,
+      },
+      {
+        transactionId: request.transactionId,
+        account: `chargeback:${request.currency}`,
+        credit: request.amount,
+        debit: 0,
+        currency: request.currency,
+        reference: `chargeback:${chargeback.id}`,
+      },
+    ]);
+
+    await this.events.publish("chargeback.created", { chargebackId: chargeback.id, transactionId: request.transactionId });
+
+    return this.chargebackToResult(chargeback);
+  }
+
+  async contestChargeback(chargebackId: string, evidence: Record<string, unknown>): Promise<ChargebackResult> {
+    const chargeback = await this.chargebackRepo.findById(chargebackId);
+    if (!chargeback) throw new Error(`Chargeback not found: ${chargebackId}`);
+    if (chargeback.status !== "pending") throw new Error(`Chargeback not in contestable state: ${chargeback.status}`);
+
+    const updated = await this.chargebackRepo.updateStatus(chargebackId, "contested", {
+      evidence,
+      evidenceSubmittedAt: new Date().toISOString(),
+    });
+
+    await this.events.publish("chargeback.contested", { chargebackId });
+
+    return this.chargebackToResult(updated!);
+  }
+
+  async acceptChargeback(chargebackId: string): Promise<ChargebackResult> {
+    const chargeback = await this.chargebackRepo.findById(chargebackId);
+    if (!chargeback) throw new Error(`Chargeback not found: ${chargebackId}`);
+    if (chargeback.status !== "pending") throw new Error(`Chargeback not in acceptable state: ${chargeback.status}`);
+
+    const updated = await this.chargebackRepo.updateStatus(chargebackId, "accepted", {
+      resolvedAt: new Date().toISOString(),
+    });
+
+    await this.events.publish("chargeback.accepted", { chargebackId });
+
+    return this.chargebackToResult(updated!);
+  }
+
+  async resolveChargeback(chargebackId: string, won: boolean): Promise<ChargebackResult> {
+    const chargeback = await this.chargebackRepo.findById(chargebackId);
+    if (!chargeback) throw new Error(`Chargeback not found: ${chargebackId}`);
+    if (!["contested", "accepted"].includes(chargeback.status)) throw new Error(`Chargeback not in resolvable state: ${chargeback.status}`);
+
+    const status = won ? "won" : "lost";
+    const updated = await this.chargebackRepo.updateStatus(chargebackId, status, {
+      resolvedAt: new Date().toISOString(),
+    });
+
+    // If merchant won, reverse the chargeback ledger entries
+    if (won) {
+      await this.writeLedgerAtomically([
+        {
+          transactionId: chargeback.transactionId,
+          account: `chargeback:${chargeback.currency}`,
+          credit: 0,
+          debit: chargeback.amount,
+          currency: chargeback.currency,
+          reference: `chargeback_reversal:${chargebackId}`,
+        },
+        {
+          transactionId: chargeback.transactionId,
+          account: `merchant:${chargeback.merchantId}`,
+          credit: chargeback.amount,
+          debit: 0,
+          currency: chargeback.currency,
+          reference: `chargeback_reversal:${chargebackId}`,
+        },
+      ]);
+
+      // Restore transaction status
+      await this.txRepo.updateStatus(chargeback.transactionId, "settled");
+    }
+
+    await this.events.publish("chargeback.resolved", { chargebackId, won });
+
+    return this.chargebackToResult(updated!);
+  }
+
+  private chargebackToResult(chargeback: Chargeback): ChargebackResult {
+    return {
+      chargebackId: chargeback.id,
+      status: chargeback.status,
+      amount: chargeback.amount,
+      currency: chargeback.currency,
+      provider: chargeback.provider,
+      providerReference: chargeback.providerReference,
     };
   }
 }
