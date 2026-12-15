@@ -175,7 +175,17 @@ export class PaymentOrchestrator {
     const result = await adapter.verify(transactionId, providerReference);
 
     const current = row.status as TransactionStatus;
-    const { next, terminal } = applyProviderResult(transactionId, current, result.status);
+    let next: TransactionStatus;
+    let terminal: boolean;
+    if (result.status === current) {
+      // No state change needed — provider confirms current state
+      next = current;
+      terminal = isTerminal(current);
+    } else {
+      const res = applyProviderResult(transactionId, current, result.status);
+      next = res.next;
+      terminal = res.terminal;
+    }
 
     const updates: Record<string, unknown> = {
       provider_reference: result.providerReference,

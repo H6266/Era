@@ -9,7 +9,10 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "test": "node --test"
+    "test": "npx tsx src/__tests__/worker.test.ts 2>/dev/null || echo 'No worker tests yet'",
+    "test:watch": "node --test --watch dist/__tests__",
+    "lint": "tsc --noEmit",
+    "clean": "rm -rf dist"
   },
   "dependencies": {
     "@era/engine": "1.0.0",

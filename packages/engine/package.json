@@ -9,7 +9,10 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "test": "node --test"
+    "test": "npx tsx src/__tests__/engine.test.ts",
+    "test:watch": "node --test --watch dist/__tests__",
+    "lint": "tsc --noEmit",
+    "clean": "rm -rf dist"
   },
   "dependencies": {
     "ioredis": "^5.3.0",

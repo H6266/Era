@@ -32,7 +32,7 @@ const ALLOWED: Record<TransactionStatus, Set<TransactionStatus>> = {
   authorized: new Set(["captured", "failed", "cancelled", "refunded"]),
   captured: new Set(["settled", "failed", "refunded", "partially_refunded", "chargebacked"]),
   settled: new Set(["refunded", "partially_refunded", "chargebacked"]),
-  failed: new Set(["cancelled"]),
+  failed: new Set([]),
   refunded: new Set(["partially_refunded", "chargebacked"]),
   partially_refunded: new Set(["chargebacked"]),
   chargebacked: new Set(["cancelled"]),

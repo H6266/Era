@@ -31,7 +31,7 @@ export {
   type TransactionSnapshot,
 } from "./state-machine.js";
 
-export { IdempotencyManager, RedisIdempotencyStore, DEFAULT_TTL_SECONDS_CONST as DEFAULT_TTL_SECONDS } from "./idempotency.js";
+export { IdempotencyManager, RedisIdempotencyStore, DEFAULT_TTL_SECONDS } from "./idempotency.js";
 
 export type {
   TransactionRepository,

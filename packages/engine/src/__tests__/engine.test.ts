@@ -37,7 +37,7 @@ assert.deepEqual(validNextStates("pending"), ["authorized", "captured", "failed"
 assert.deepEqual(validNextStates("authorized"), ["captured", "failed", "cancelled", "refunded"]);
 assert.deepEqual(validNextStates("captured"), ["settled", "failed", "refunded", "partially_refunded", "chargebacked"]);
 assert.deepEqual(validNextStates("settled"), ["refunded", "partially_refunded", "chargebacked"]);
-assert.deepEqual(validNextStates("failed"), ["cancelled"]);
+assert.deepEqual(validNextStates("failed"), []);
 assert.deepEqual(validNextStates("cancelled"), []);
 
 // transition() returns new status on success

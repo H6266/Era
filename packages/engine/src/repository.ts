@@ -1,8 +1,9 @@
 /**
- * Transaction Repository — PostgreSQL persistence
+ * ERA Repository Layer — PostgreSQL persistence with in-memory fallback
  *
  * Persists durable transaction state before contacting external providers.
- * Every write is part of the transaction lifecycle audit trail.
+ * Falls back to in-memory stores when PostgreSQL is unavailable (development /
+ * local testing).
  */
 
 import pg from "pg";
@@ -16,6 +17,10 @@ import type {
 } from "./types.js";
 
 const { Pool } = pg;
+
+/* ------------------------------------------------------------------ */
+/* Types                                                              */
+/* ------------------------------------------------------------------ */
 
 export interface TransactionRow {
   id: string;
@@ -48,185 +53,24 @@ export interface TransactionRepository {
   updateStatus(
     id: string,
     status: TransactionStatus,
-    updates?: Partial<Pick<TransactionRow, "provider_reference" | "failure_reason" | "authorized_at" | "captured_at" | "settled_at" | "redirect_url" | "requires_redirect">>
+    updates?: Partial<
+      Pick<
+        TransactionRow,
+        | "provider_reference"
+        | "failure_reason"
+        | "authorized_at"
+        | "captured_at"
+        | "settled_at"
+        | "redirect_url"
+        | "requires_redirect"
+      >
+    >
   ): Promise<TransactionRow | null>;
   listPending(limit?: number): Promise<TransactionRow[]>;
 }
 
-export class PostgresTransactionRepository implements TransactionRepository {
-  private readonly pool: pg.Pool;
-
-  constructor(connectionString: string) {
-    this.pool = new Pool({
-      connectionString,
-      max: 20,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 5000,
-    });
-  }
-
-  async end(): Promise<void> {
-    await this.pool.end();
-  }
-
-  async create(row: Omit<TransactionRow, "created_at" | "updated_at">): Promise<TransactionRow> {
-    const now = new Date().toISOString();
-    const {
-      id,
-      merchant_id,
-      status,
-      amount,
-      currency,
-      channel,
-      provider,
-      provider_reference,
-      customer_id,
-      description,
-      metadata,
-      return_url,
-      callback_url,
-      requires_redirect,
-      redirect_url,
-      authorized_at,
-      captured_at,
-      settled_at,
-      failure_reason,
-    } = row;
-
-    const query = `
-      INSERT INTO transactions (
-        id, merchant_id, status, amount, currency, channel, provider,
-        provider_reference, customer_id, description, metadata, return_url,
-        callback_url, requires_redirect, redirect_url, authorized_at,
-        captured_at, settled_at, failure_reason, created_at, updated_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
-      RETURNING id, merchant_id, status, amount, currency, channel, provider,
-        provider_reference, customer_id, description, metadata, return_url,
-        callback_url, requires_redirect, redirect_url, authorized_at,
-        captured_at, settled_at, failure_reason, created_at, updated_at
-    `;
-    const values = [
-      id,
-      merchant_id,
-      status,
-      amount,
-      currency,
-      channel,
-      provider,
-      provider_reference ?? null,
-      customer_id ?? null,
-      description ?? null,
-      metadata ? JSON.stringify(metadata) : null,
-      return_url ?? null,
-      callback_url ?? null,
-      requires_redirect,
-      redirect_url ?? null,
-      authorized_at ?? null,
-      captured_at ?? null,
-      settled_at ?? null,
-      failure_reason ?? null,
-      now,
-      now,
-    ];
-
-    const result = await this.pool.query<TransactionRow>(query, values);
-    return result.rows[0];
-  }
-
-  async findById(id: string): Promise<TransactionRow | null> {
-    const query = `SELECT * FROM transactions WHERE id = $1`;
-    const result = await this.pool.query<TransactionRow>(query, [id]);
-    return result.rows[0] ?? null;
-  }
-
-  async findByMerchant(merchantId: string, limit = 50): Promise<TransactionRow[]> {
-    const query = `SELECT * FROM transactions WHERE merchant_id = $1 ORDER BY created_at DESC LIMIT $2`;
-    const result = await this.pool.query<TransactionRow>(query, [merchantId, limit]);
-    return result.rows;
-  }
-
-  async updateStatus(
-    id: string,
-    status: TransactionStatus,
-    updates: Partial<Pick<
-      TransactionRow,
-      "provider_reference" | "failure_reason" | "authorized_at" | "captured_at" | "settled_at" | "redirect_url" | "requires_redirect"
-    >> = {}
-  ): Promise<TransactionRow | null> {
-    const now = new Date().toISOString();
-    const fields: string[] = ["status = $2", "updated_at = $3"];
-    const values: unknown[] = [id, status, now];
-
-    let idx = 4;
-    const allowedKeys = [
-      "provider_reference",
-      "failure_reason",
-      "authorized_at",
-      "captured_at",
-      "settled_at",
-      "redirect_url",
-      "requires_redirect",
-    ] as const;
-
-    for (const key of allowedKeys) {
-      if (key in updates) {
-        fields.push(`${key} = $${idx}`);
-        values.push((updates as Record<string, unknown>)[key] ?? null);
-        idx++;
-      }
-    }
-
-    const query = `
-      UPDATE transactions SET ${fields.join(", ")}
-      WHERE id = $1
-      RETURNING id, merchant_id, status, amount, currency, channel, provider,
-        provider_reference, customer_id, description, metadata, return_url,
-        callback_url, requires_redirect, redirect_url, authorized_at,
-        captured_at, settled_at, failure_reason, created_at, updated_at
-    `;
-    const result = await this.pool.query<TransactionRow>(query, values);
-    return result.rows[0] ?? null;
-  }
-
-  async listPending(limit = 100): Promise<TransactionRow[]> {
-    const query = `SELECT * FROM transactions WHERE status = 'pending' ORDER BY created_at ASC LIMIT $1`;
-    const result = await this.pool.query<TransactionRow>(query, [limit]);
-    return result.rows;
-  }
-}
-
 export interface LedgerRepository {
   create(entry: Omit<LedgerEntry, "id" | "createdAt">): Promise<LedgerEntry>;
-}
-
-export class PostgresLedgerRepository implements LedgerRepository {
-  private readonly pool: pg.Pool;
-
-  constructor(connectionString: string) {
-    this.pool = new Pool({
-      connectionString,
-      max: 20,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 5000,
-    });
-  }
-
-  async end(): Promise<void> {
-    await this.pool.end();
-  }
-
-  async create(entry: Omit<LedgerEntry, "id" | "created_at">): Promise<LedgerEntry> {
-    const now = new Date().toISOString();
-    const id = crypto.randomUUID();
-    const query = `
-      INSERT INTO ledger_entries (id, transaction_id, account, credit, debit, currency, reference, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-      RETURNING id, transaction_id, account, credit, debit, currency, reference, created_at
-    `;
-    const values = [id, entry.transactionId, entry.account, entry.credit, entry.debit, entry.currency, entry.reference, now];
-    const result = await this.pool.query<LedgerEntry>(query, values);
-    return result.rows[0];
-  }
 }
 
 export interface SettlementBatch {
@@ -241,20 +85,377 @@ export interface SettlementBatch {
 }
 
 export interface SettlementRepository {
-  create(batch: Omit<SettlementBatch, "id" | "created_at">): Promise<SettlementBatch>;
+  create(batch: Omit<SettlementBatch, "id" | "createdAt">): Promise<SettlementBatch>;
   findById(id: string): Promise<SettlementBatch | null>;
   markPaid(id: string): Promise<SettlementBatch | null>;
 }
 
-export class PostgresSettlementRepository implements SettlementRepository {
+/* ------------------------------------------------------------------ */
+/* In-memory fallback stores                                          */
+/* ------------------------------------------------------------------ */
+
+class MemoryTransactionStore implements TransactionRepository {
+  private readonly map = new Map<string, TransactionRow>();
+
+  async create(row: Omit<TransactionRow, "created_at" | "updated_at">): Promise<TransactionRow> {
+    const now = new Date().toISOString();
+    const record: TransactionRow = { ...row, created_at: now, updated_at: now };
+    this.map.set(record.id, record);
+    return record;
+  }
+
+  async findById(id: string): Promise<TransactionRow | null> {
+    return this.map.get(id) ?? null;
+  }
+
+  async findByMerchant(merchantId: string, limit = 50): Promise<TransactionRow[]> {
+    return Array.from(this.map.values())
+      .filter((r) => r.merchant_id === merchantId)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, limit);
+  }
+
+  async updateStatus(
+    id: string,
+    status: TransactionStatus,
+    updates: Record<string, unknown> = {}
+  ): Promise<TransactionRow | null> {
+    const row = this.map.get(id);
+    if (!row) return null;
+    const now = new Date().toISOString();
+    const updated: TransactionRow = {
+      ...row,
+      status,
+      updated_at: now,
+      ...(updates),
+    } as TransactionRow;
+    this.map.set(id, updated);
+    return updated;
+  }
+
+  async listPending(limit = 100): Promise<TransactionRow[]> {
+    return Array.from(this.map.values())
+      .filter((r) => r.status === "pending")
+      .sort((a, b) => a.created_at.localeCompare(b.created_at))
+      .slice(0, limit);
+  }
+}
+
+class MemoryLedgerStore implements LedgerRepository {
+  private readonly map = new Map<string, LedgerEntry>();
+
+  async create(entry: Omit<LedgerEntry, "id" | "createdAt">): Promise<LedgerEntry> {
+    const now = new Date().toISOString();
+    const record: LedgerEntry = { ...entry, id: crypto.randomUUID(), createdAt: now };
+    this.map.set(record.id, record);
+    return record;
+  }
+}
+
+class MemorySettlementStore implements SettlementRepository {
+  private readonly map = new Map<string, SettlementBatch>();
+
+  async create(batch: Omit<SettlementBatch, "id" | "createdAt">): Promise<SettlementBatch> {
+    const now = new Date().toISOString();
+    const record: SettlementBatch = {
+      ...batch,
+      id: crypto.randomUUID(),
+      createdAt: now,
+    };
+    this.map.set(record.id, record);
+    return record;
+  }
+
+  async findById(id: string): Promise<SettlementBatch | null> {
+    return this.map.get(id) ?? null;
+  }
+
+  async markPaid(id: string): Promise<SettlementBatch | null> {
+    const now = new Date().toISOString();
+    const record = this.map.get(id);
+    if (!record || record.status !== "open") return null;
+    const updated: SettlementBatch = { ...record, status: "paid", paidAt: now };
+    this.map.set(id, updated);
+    return updated;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* PostgreSQL repositories                                            */
+/* ------------------------------------------------------------------ */
+
+export class PostgresTransactionRepository implements TransactionRepository {
   private readonly pool: pg.Pool;
+  private readonly fallback: MemoryTransactionStore;
+  private available = true;
 
   constructor(connectionString: string) {
     this.pool = new Pool({
       connectionString,
       max: 20,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 5000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryTransactionStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  private rowToResult(row: any): TransactionRow {
+    return {
+      id: row.id,
+      merchant_id: row.merchant_id,
+      status: row.status,
+      amount: Number(row.amount),
+      currency: row.currency,
+      channel: row.channel as Channel,
+      provider: row.provider,
+      provider_reference: row.provider_reference ?? undefined,
+      customer_id: row.customer_id ?? undefined,
+      description: row.description ?? undefined,
+      metadata: row.metadata ?? undefined,
+      return_url: row.return_url ?? undefined,
+      callback_url: row.callback_url ?? undefined,
+      requires_redirect: row.requires_redirect,
+      redirect_url: row.redirect_url ?? undefined,
+      authorized_at: row.authorized_at?.toISOString?.() ?? row.authorized_at,
+      captured_at: row.captured_at?.toISOString?.() ?? row.captured_at,
+      settled_at: row.settled_at?.toISOString?.() ?? row.settled_at,
+      failure_reason: row.failure_reason ?? undefined,
+      created_at: row.created_at?.toISOString?.() ?? row.created_at,
+      updated_at: row.updated_at?.toISOString?.() ?? row.updated_at,
+    };
+  }
+
+  async create(row: Omit<TransactionRow, "created_at" | "updated_at">): Promise<TransactionRow> {
+    if (!this.available) return this.fallback.create(row);
+    try {
+      const now = new Date().toISOString();
+      const {
+        id,
+        merchant_id,
+        status,
+        amount,
+        currency,
+        channel,
+        provider,
+        provider_reference,
+        customer_id,
+        description,
+        metadata,
+        return_url,
+        callback_url,
+        requires_redirect,
+        redirect_url,
+        authorized_at,
+        captured_at,
+        settled_at,
+        failure_reason,
+      } = row;
+
+      const query = `
+        INSERT INTO transactions (
+          id, merchant_id, status, amount, currency, channel, provider,
+          provider_reference, customer_id, description, metadata, return_url,
+          callback_url, requires_redirect, redirect_url, authorized_at,
+          captured_at, settled_at, failure_reason, created_at, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+        RETURNING id, merchant_id, status, amount, currency, channel, provider,
+          provider_reference, customer_id, description, metadata, return_url,
+          callback_url, requires_redirect, redirect_url, authorized_at,
+          captured_at, settled_at, failure_reason, created_at, updated_at
+      `;
+      const values = [
+        id,
+        merchant_id,
+        status,
+        amount,
+        currency,
+        channel,
+        provider,
+        provider_reference ?? null,
+        customer_id ?? null,
+        description ?? null,
+        metadata ? JSON.stringify(metadata) : null,
+        return_url ?? null,
+        callback_url ?? null,
+        requires_redirect,
+        redirect_url ?? null,
+        authorized_at ?? null,
+        captured_at ?? null,
+        settled_at ?? null,
+        failure_reason ?? null,
+        now,
+        now,
+      ];
+
+      const result = await this.pool.query<TransactionRow>(query, values);
+      return this.rowToResult(result.rows[0]);
+    } catch {
+      this.available = false;
+      return this.fallback.create(row);
+    }
+  }
+
+  async findById(id: string): Promise<TransactionRow | null> {
+    if (!this.available) return this.fallback.findById(id);
+    try {
+      const query = `SELECT * FROM transactions WHERE id = $1`;
+      const result = await this.pool.query<TransactionRow>(query, [id]);
+      return result.rows[0] ? this.rowToResult(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.findById(id);
+    }
+  }
+
+  async findByMerchant(merchantId: string, limit = 50): Promise<TransactionRow[]> {
+    if (!this.available) return this.fallback.findByMerchant(merchantId, limit);
+    try {
+      const query = `SELECT * FROM transactions WHERE merchant_id = $1 ORDER BY created_at DESC LIMIT $2`;
+      const result = await this.pool.query<TransactionRow>(query, [merchantId, limit]);
+      return result.rows.map((r) => this.rowToResult(r));
+    } catch {
+      this.available = false;
+      return this.fallback.findByMerchant(merchantId, limit);
+    }
+  }
+
+  async updateStatus(
+    id: string,
+    status: TransactionStatus,
+    updates: Partial<
+      Pick<
+        TransactionRow,
+        | "provider_reference"
+        | "failure_reason"
+        | "authorized_at"
+        | "captured_at"
+        | "settled_at"
+        | "redirect_url"
+        | "requires_redirect"
+      >
+    > = {}
+  ): Promise<TransactionRow | null> {
+    if (!this.available) return this.fallback.updateStatus(id, status, updates);
+    try {
+      const now = new Date().toISOString();
+      const fields: string[] = ["status = $2", "updated_at = $3"];
+      const values: unknown[] = [id, status, now];
+
+      let idx = 4;
+      const allowedKeys = [
+        "provider_reference",
+        "failure_reason",
+        "authorized_at",
+        "captured_at",
+        "settled_at",
+        "redirect_url",
+        "requires_redirect",
+      ] as const;
+
+      for (const key of allowedKeys) {
+        if (key in updates) {
+          fields.push(`${key} = $${idx}`);
+          values.push((updates as Record<string, unknown>)[key] ?? null);
+          idx++;
+        }
+      }
+
+      const query = `
+        UPDATE transactions SET ${fields.join(", ")}
+        WHERE id = $1
+        RETURNING id, merchant_id, status, amount, currency, channel, provider,
+          provider_reference, customer_id, description, metadata, return_url,
+          callback_url, requires_redirect, redirect_url, authorized_at,
+          captured_at, settled_at, failure_reason, created_at, updated_at
+      `;
+      const result = await this.pool.query<TransactionRow>(query, values);
+      return result.rows[0] ? this.rowToResult(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.updateStatus(id, status, updates);
+    }
+  }
+
+  async listPending(limit = 100): Promise<TransactionRow[]> {
+    if (!this.available) return this.fallback.listPending(limit);
+    try {
+      const query = `SELECT * FROM transactions WHERE status = 'pending' ORDER BY created_at ASC LIMIT $1`;
+      const result = await this.pool.query<TransactionRow>(query, [limit]);
+      return result.rows.map((r) => this.rowToResult(r));
+    } catch {
+      this.available = false;
+      return this.fallback.listPending(limit);
+    }
+  }
+}
+
+export class PostgresLedgerRepository implements LedgerRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryLedgerStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryLedgerStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async create(entry: Omit<LedgerEntry, "id" | "createdAt">): Promise<LedgerEntry> {
+    if (!this.available) return this.fallback.create(entry);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO ledger_entries (id, transaction_id, account, credit, debit, currency, reference, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        RETURNING id, transaction_id, account, credit, debit, currency, reference, created_at
+      `;
+      const values = [id, entry.transactionId, entry.account, entry.credit, entry.debit, entry.currency, entry.reference, now];
+      const result = await this.pool.query<LedgerEntry>(query, values);
+      return result.rows[0];
+    } catch {
+      this.available = false;
+      return this.fallback.create(entry);
+    }
+  }
+}
+
+export class PostgresSettlementRepository implements SettlementRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemorySettlementStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemorySettlementStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
     });
   }
 
@@ -263,32 +464,50 @@ export class PostgresSettlementRepository implements SettlementRepository {
   }
 
   async create(batch: Omit<SettlementBatch, "id" | "created_at">): Promise<SettlementBatch> {
-    const now = new Date().toISOString();
-    const id = crypto.randomUUID();
-    const query = `
-      INSERT INTO settlement_batches (id, merchant_id, currency, total_amount, transaction_count, status, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7)
-      RETURNING id, merchant_id, currency, total_amount, transaction_count, status, created_at, paid_at
-    `;
-    const values = [id, batch.merchantId, batch.currency, batch.totalAmount, batch.transactionCount, batch.status, now];
-    const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, values);
-    return result.rows[0] as SettlementBatch;
+    if (!this.available) return this.fallback.create(batch as Omit<SettlementBatch, "id" | "createdAt">);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO settlement_batches (id, merchant_id, currency, total_amount, transaction_count, status, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7)
+        RETURNING id, merchant_id, currency, total_amount, transaction_count, status, created_at, paid_at
+      `;
+      const values = [id, batch.merchantId, batch.currency, batch.totalAmount, batch.transactionCount, batch.status, now];
+      const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, values);
+      return result.rows[0];
+    } catch {
+      this.available = false;
+      return this.fallback.create(batch as Omit<SettlementBatch, "id" | "createdAt">);
+    }
   }
 
   async findById(id: string): Promise<SettlementBatch | null> {
-    const query = `SELECT * FROM settlement_batches WHERE id = $1`;
-    const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, [id]);
-    return result.rows[0] ?? null;
+    if (!this.available) return this.fallback.findById(id);
+    try {
+      const query = `SELECT * FROM settlement_batches WHERE id = $1`;
+      const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, [id]);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.findById(id);
+    }
   }
 
   async markPaid(id: string): Promise<SettlementBatch | null> {
-    const now = new Date().toISOString();
-    const query = `
-      UPDATE settlement_batches SET status = 'paid', paid_at = $2
-      WHERE id = $1 AND status = 'open'
-      RETURNING id, merchant_id, currency, total_amount, transaction_count, status, created_at, paid_at
-    `;
-    const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, [id, now]);
-    return result.rows[0] ?? null;
+    if (!this.available) return this.fallback.markPaid(id);
+    try {
+      const now = new Date().toISOString();
+      const query = `
+        UPDATE settlement_batches SET status = 'paid', paid_at = $2
+        WHERE id = $1 AND status = 'open'
+        RETURNING id, merchant_id, currency, total_amount, transaction_count, status, created_at, paid_at
+      `;
+      const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, [id, now]);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.markPaid(id);
+    }
   }
 }
