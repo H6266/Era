@@ -25,6 +25,8 @@ export type TransactionStatus =
 
 export type TransactionType = "payment" | "refund" | "transfer" | "chargeback";
 
+export type SettlementType = "t1" | "instant" | "split";
+
 export interface Money {
   amount: number; // minor units (cents/kobo)
   currency: Currency;
@@ -103,4 +105,82 @@ export interface OutboxEntry {
   createdAt: string;
   publishedAt?: string;
   error?: string;
+}
+
+export interface WebhookEndpoint {
+  id: string;
+  merchantId: string;
+  url: string;
+  secret: string;
+  events: string[];
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WebhookDelivery {
+  id: string;
+  endpointId: string;
+  eventType: string;
+  payload: unknown;
+  signature: string;
+  status: "pending" | "delivered" | "failed" | "dead";
+  attempts: number;
+  lastError?: string;
+  responseCode?: number;
+  responseBody?: string;
+  scheduledAt: string;
+  deliveredAt?: string;
+  createdAt: string;
+}
+
+export interface RefundPolicy {
+  id: string;
+  merchantId: string;
+  maxRefundPercentage: number;
+  maxRefundAmount?: number;
+  allowPartialRefunds: boolean;
+  refundWindowDays: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReconciliationRecord {
+  id: string;
+  transactionId: string;
+  expectedStatus: TransactionStatus;
+  actualStatus: TransactionStatus;
+  expectedAmount: number;
+  actualAmount: number;
+  expectedProviderRef?: string;
+  actualProviderRef?: string;
+  status: "matched" | "mismatched" | "resolved" | "ignored";
+  resolvedBy?: string;
+  resolvedAt?: string;
+  createdAt: string;
+}
+
+export interface SettlementBatch {
+  id: string;
+  merchantId: string;
+  currency: Currency;
+  totalAmount: number;
+  transactionCount: number;
+  status: "open" | "settled" | "paid";
+  settlementType: SettlementType;
+  scheduleAt: string;
+  createdAt: string;
+  paidAt?: string;
+}
+
+export interface SettlementBatchItem {
+  id: string;
+  batchId: string;
+  transactionId: string;
+  merchantId: string;
+  amount: number;
+  currency: Currency;
+  netAmount: number;
+  feeAmount: number;
+  createdAt: string;
 }

@@ -14,6 +14,26 @@ import type {
   PaymentResult,
   LedgerEntry,
   Channel,
+  OutboxEntry,
+  WebhookEndpoint,
+  WebhookDelivery,
+  RefundPolicy,
+  ReconciliationRecord,
+  SettlementBatch,
+  SettlementBatchItem,
+  SettlementType,
+} from "./types.js";
+
+export type {
+  OutboxEntry,
+  WebhookEndpoint,
+  WebhookDelivery,
+  RefundPolicy,
+  ReconciliationRecord,
+  SettlementBatch,
+  SettlementBatchItem,
+  SettlementType,
+  LedgerEntry,
 } from "./types.js";
 
 const { Pool } = pg;
@@ -71,28 +91,52 @@ export interface TransactionRepository {
 
 export interface LedgerRepository {
   create(entry: Omit<LedgerEntry, "id" | "createdAt">): Promise<LedgerEntry>;
+  findByTransaction(transactionId: string): Promise<LedgerEntry[]>;
+  getAccountBalance(account: string, currency: Currency): Promise<{ credit: number; debit: number }>;
 }
 
-export interface SettlementBatch {
-  id: string;
-  merchantId: string;
-  currency: Currency;
-  totalAmount: number;
-  transactionCount: number;
-  status: "open" | "settled" | "paid";
-  createdAt: string;
-  paidAt?: string;
+export interface SettlementRepository {
+  create(batch: Omit<SettlementBatch, "id" | "createdAt">): Promise<SettlementBatch>;
+  findById(id: string): Promise<SettlementBatch | null>;
+  markPaid(id: string): Promise<SettlementBatch | null>;
+  findDueForSettlement(limit?: number): Promise<SettlementBatch[]>;
+  updateStatus(id: string, status: "open" | "settled" | "paid"): Promise<SettlementBatch | null>;
 }
 
-export interface OutboxEntry {
-  id: string;
-  topic: string;
-  payload: unknown;
-  status: "pending" | "published" | "failed";
-  attempts: number;
-  createdAt: string;
-  publishedAt?: string;
-  error?: string;
+export interface SettlementBatchItemRepository {
+  create(item: Omit<SettlementBatchItem, "id" | "createdAt">): Promise<SettlementBatchItem>;
+  findByBatch(batchId: string): Promise<SettlementBatchItem[]>;
+  findByTransaction(transactionId: string): Promise<SettlementBatchItem | null>;
+}
+
+export interface WebhookEndpointRepository {
+  create(endpoint: Omit<WebhookEndpoint, "id" | "createdAt" | "updatedAt">): Promise<WebhookEndpoint>;
+  findById(id: string): Promise<WebhookEndpoint | null>;
+  findByMerchant(merchantId: string): Promise<WebhookEndpoint[]>;
+  findActiveByEvent(eventType: string): Promise<WebhookEndpoint[]>;
+  update(id: string, updates: Partial<Pick<WebhookEndpoint, "url" | "secret" | "events" | "active">>): Promise<WebhookEndpoint | null>;
+  delete(id: string): Promise<void>;
+}
+
+export interface WebhookDeliveryRepository {
+  create(delivery: Omit<WebhookDelivery, "id" | "createdAt">): Promise<WebhookDelivery>;
+  findDue(limit?: number): Promise<WebhookDelivery[]>;
+  markDelivered(id: string, responseCode: number, responseBody: string): Promise<void>;
+  markFailed(id: string, error: string, responseCode?: number, responseBody?: string): Promise<void>;
+  findByEndpoint(endpointId: string, limit?: number): Promise<WebhookDelivery[]>;
+}
+
+export interface RefundPolicyRepository {
+  create(policy: Omit<RefundPolicy, "id" | "createdAt" | "updatedAt">): Promise<RefundPolicy>;
+  findByMerchant(merchantId: string): Promise<RefundPolicy | null>;
+  update(merchantId: string, updates: Partial<Pick<RefundPolicy, "maxRefundPercentage" | "maxRefundAmount" | "allowPartialRefunds" | "refundWindowDays">>): Promise<RefundPolicy | null>;
+}
+
+export interface ReconciliationRepository {
+  create(record: Omit<ReconciliationRecord, "id" | "createdAt">): Promise<ReconciliationRecord>;
+  findByTransaction(transactionId: string): Promise<ReconciliationRecord | null>;
+  findMismatched(limit?: number): Promise<ReconciliationRecord[]>;
+  markResolved(id: string, resolvedBy: string): Promise<void>;
 }
 
 export interface OutboxRepository {
@@ -102,10 +146,9 @@ export interface OutboxRepository {
   markFailed(id: string, error: string): Promise<void>;
 }
 
-export interface SettlementRepository {
-  create(batch: Omit<SettlementBatch, "id" | "createdAt">): Promise<SettlementBatch>;
-  findById(id: string): Promise<SettlementBatch | null>;
-  markPaid(id: string): Promise<SettlementBatch | null>;
+export interface OutboxDLQRepository {
+  moveToDLQ(entry: OutboxEntry, error: string): Promise<void>;
+  list(limit?: number): Promise<OutboxEntry[]>;
 }
 
 /* ------------------------------------------------------------------ */
@@ -168,6 +211,24 @@ class MemoryLedgerStore implements LedgerRepository {
     this.map.set(record.id, record);
     return record;
   }
+
+  async findByTransaction(transactionId: string): Promise<LedgerEntry[]> {
+    return Array.from(this.map.values())
+      .filter((e) => e.transactionId === transactionId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async getAccountBalance(account: string, currency: Currency): Promise<{ credit: number; debit: number }> {
+    let credit = 0;
+    let debit = 0;
+    for (const entry of this.map.values()) {
+      if (entry.account === account && entry.currency === currency) {
+        credit += entry.credit;
+        debit += entry.debit;
+      }
+    }
+    return { credit, debit };
+  }
 }
 
 class MemorySettlementStore implements SettlementRepository {
@@ -195,6 +256,45 @@ class MemorySettlementStore implements SettlementRepository {
     const updated: SettlementBatch = { ...record, status: "paid", paidAt: now };
     this.map.set(id, updated);
     return updated;
+  }
+
+  async findDueForSettlement(limit = 100): Promise<SettlementBatch[]> {
+    const now = new Date().toISOString();
+    return Array.from(this.map.values())
+      .filter((b) => b.status === "open" && b.scheduleAt <= now)
+      .sort((a, b) => a.scheduleAt.localeCompare(b.scheduleAt))
+      .slice(0, limit);
+  }
+
+  async updateStatus(id: string, status: "open" | "settled" | "paid"): Promise<SettlementBatch | null> {
+    const record = this.map.get(id);
+    if (!record) return null;
+    const updated: SettlementBatch = { ...record, status };
+    if (status === "paid") updated.paidAt = new Date().toISOString();
+    this.map.set(id, updated);
+    return updated;
+  }
+}
+
+class MemorySettlementBatchItemStore implements SettlementBatchItemRepository {
+  private readonly map = new Map<string, SettlementBatchItem>();
+
+  async create(item: Omit<SettlementBatchItem, "id" | "createdAt">): Promise<SettlementBatchItem> {
+    const now = new Date().toISOString();
+    const record: SettlementBatchItem = { ...item, id: crypto.randomUUID(), createdAt: now };
+    this.map.set(record.id, record);
+    return record;
+  }
+
+  async findByBatch(batchId: string): Promise<SettlementBatchItem[]> {
+    return Array.from(this.map.values())
+      .filter((i) => i.batchId === batchId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async findByTransaction(transactionId: string): Promise<SettlementBatchItem | null> {
+    return Array.from(this.map.values())
+      .find((i) => i.transactionId === transactionId) ?? null;
   }
 }
 
@@ -238,6 +338,196 @@ class MemoryOutboxStore implements OutboxRepository {
       if (entry.attempts >= 5) {
         entry.status = "failed";
       }
+    }
+  }
+}
+
+class MemoryOutboxDLQStore implements OutboxDLQRepository {
+  private readonly map = new Map<string, OutboxEntry>();
+
+  async moveToDLQ(entry: OutboxEntry, error: string): Promise<void> {
+    const now = new Date().toISOString();
+    const dlqEntry: OutboxEntry = {
+      ...entry,
+      id: crypto.randomUUID(),
+      attempts: entry.attempts + 1,
+      error,
+      createdAt: now,
+    };
+    this.map.set(dlqEntry.id, dlqEntry);
+  }
+
+  async list(limit = 100): Promise<OutboxEntry[]> {
+    return Array.from(this.map.values())
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
+  }
+}
+
+class MemoryWebhookEndpointStore implements WebhookEndpointRepository {
+  private readonly map = new Map<string, WebhookEndpoint>();
+
+  async create(endpoint: Omit<WebhookEndpoint, "id" | "createdAt" | "updatedAt">): Promise<WebhookEndpoint> {
+    const now = new Date().toISOString();
+    const record: WebhookEndpoint = {
+      ...endpoint,
+      id: crypto.randomUUID(),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.map.set(record.id, record);
+    return record;
+  }
+
+  async findById(id: string): Promise<WebhookEndpoint | null> {
+    return this.map.get(id) ?? null;
+  }
+
+  async findByMerchant(merchantId: string): Promise<WebhookEndpoint[]> {
+    return Array.from(this.map.values())
+      .filter((e) => e.merchantId === merchantId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async findActiveByEvent(eventType: string): Promise<WebhookEndpoint[]> {
+    return Array.from(this.map.values())
+      .filter((e) => e.active && e.events.includes(eventType));
+  }
+
+  async update(id: string, updates: Partial<Pick<WebhookEndpoint, "url" | "secret" | "events" | "active">>): Promise<WebhookEndpoint | null> {
+    const record = this.map.get(id);
+    if (!record) return null;
+    const updated: WebhookEndpoint = {
+      ...record,
+      ...updates,
+      updatedAt: new Date().toISOString(),
+    };
+    this.map.set(id, updated);
+    return updated;
+  }
+
+  async delete(id: string): Promise<void> {
+    this.map.delete(id);
+  }
+}
+
+class MemoryWebhookDeliveryStore implements WebhookDeliveryRepository {
+  private readonly map = new Map<string, WebhookDelivery>();
+
+  async create(delivery: Omit<WebhookDelivery, "id" | "createdAt">): Promise<WebhookDelivery> {
+    const now = new Date().toISOString();
+    const record: WebhookDelivery = {
+      ...delivery,
+      id: crypto.randomUUID(),
+      createdAt: now,
+    };
+    this.map.set(record.id, record);
+    return record;
+  }
+
+  async findDue(limit = 100): Promise<WebhookDelivery[]> {
+    const now = new Date().toISOString();
+    return Array.from(this.map.values())
+      .filter((d) => d.status === "pending" && d.scheduledAt <= now)
+      .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+      .slice(0, limit);
+  }
+
+  async markDelivered(id: string, responseCode: number, responseBody: string): Promise<void> {
+    const delivery = this.map.get(id);
+    if (delivery) {
+      delivery.status = "delivered";
+      delivery.deliveredAt = new Date().toISOString();
+      delivery.responseCode = responseCode;
+      delivery.responseBody = responseBody;
+    }
+  }
+
+  async markFailed(id: string, error: string, responseCode?: number, responseBody?: string): Promise<void> {
+    const delivery = this.map.get(id);
+    if (delivery) {
+      delivery.attempts += 1;
+      delivery.lastError = error;
+      delivery.responseCode = responseCode;
+      delivery.responseBody = responseBody;
+      if (delivery.attempts >= 5) {
+        delivery.status = "dead";
+      }
+    }
+  }
+
+  async findByEndpoint(endpointId: string, limit = 100): Promise<WebhookDelivery[]> {
+    return Array.from(this.map.values())
+      .filter((d) => d.endpointId === endpointId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
+  }
+}
+
+class MemoryRefundPolicyStore implements RefundPolicyRepository {
+  private readonly map = new Map<string, RefundPolicy>();
+
+  async create(policy: Omit<RefundPolicy, "id" | "createdAt" | "updatedAt">): Promise<RefundPolicy> {
+    const now = new Date().toISOString();
+    const record: RefundPolicy = {
+      ...policy,
+      id: crypto.randomUUID(),
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.map.set(record.merchantId, record);
+    return record;
+  }
+
+  async findByMerchant(merchantId: string): Promise<RefundPolicy | null> {
+    return this.map.get(merchantId) ?? null;
+  }
+
+  async update(merchantId: string, updates: Partial<Pick<RefundPolicy, "maxRefundPercentage" | "maxRefundAmount" | "allowPartialRefunds" | "refundWindowDays">>): Promise<RefundPolicy | null> {
+    const record = this.map.get(merchantId);
+    if (!record) return null;
+    const updated: RefundPolicy = {
+      ...record,
+      ...updates,
+      updatedAt: new Date().toISOString(),
+    };
+    this.map.set(merchantId, updated);
+    return updated;
+  }
+}
+
+class MemoryReconciliationStore implements ReconciliationRepository {
+  private readonly map = new Map<string, ReconciliationRecord>();
+
+  async create(record: Omit<ReconciliationRecord, "id" | "createdAt">): Promise<ReconciliationRecord> {
+    const now = new Date().toISOString();
+    const rec: ReconciliationRecord = {
+      ...record,
+      id: crypto.randomUUID(),
+      createdAt: now,
+    };
+    this.map.set(rec.id, rec);
+    return rec;
+  }
+
+  async findByTransaction(transactionId: string): Promise<ReconciliationRecord | null> {
+    return Array.from(this.map.values())
+      .find((r) => r.transactionId === transactionId) ?? null;
+  }
+
+  async findMismatched(limit = 100): Promise<ReconciliationRecord[]> {
+    return Array.from(this.map.values())
+      .filter((r) => r.status === "mismatched")
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(0, limit);
+  }
+
+  async markResolved(id: string, resolvedBy: string): Promise<void> {
+    const record = this.map.get(id);
+    if (record) {
+      record.status = "resolved";
+      record.resolvedBy = resolvedBy;
+      record.resolvedAt = new Date().toISOString();
     }
   }
 }
@@ -500,6 +790,39 @@ export class PostgresLedgerRepository implements LedgerRepository {
       return this.fallback.create(entry);
     }
   }
+
+  async findByTransaction(transactionId: string): Promise<LedgerEntry[]> {
+    if (!this.available) return this.fallback.findByTransaction(transactionId);
+    try {
+      const query = `SELECT * FROM ledger_entries WHERE transaction_id = $1 ORDER BY created_at ASC`;
+      const result = await this.pool.query<LedgerEntry>(query, [transactionId]);
+      return result.rows;
+    } catch {
+      this.available = false;
+      return this.fallback.findByTransaction(transactionId);
+    }
+  }
+
+  async getAccountBalance(account: string, currency: Currency): Promise<{ credit: number; debit: number }> {
+    if (!this.available) return this.fallback.getAccountBalance(account, currency);
+    try {
+      const query = `
+        SELECT 
+          COALESCE(SUM(credit), 0) as credit,
+          COALESCE(SUM(debit), 0) as debit
+        FROM ledger_entries
+        WHERE account = $1 AND currency = $2
+      `;
+      const result = await this.pool.query(query, [account, currency]);
+      return {
+        credit: Number(result.rows[0]?.credit ?? 0),
+        debit: Number(result.rows[0]?.debit ?? 0),
+      };
+    } catch {
+      this.available = false;
+      return this.fallback.getAccountBalance(account, currency);
+    }
+  }
 }
 
 export class PostgresSettlementRepository implements SettlementRepository {
@@ -525,17 +848,17 @@ export class PostgresSettlementRepository implements SettlementRepository {
     await this.pool.end();
   }
 
-  async create(batch: Omit<SettlementBatch, "id" | "created_at">): Promise<SettlementBatch> {
+  async create(batch: Omit<SettlementBatch, "id" | "createdAt">): Promise<SettlementBatch> {
     if (!this.available) return this.fallback.create(batch as Omit<SettlementBatch, "id" | "createdAt">);
     try {
       const now = new Date().toISOString();
       const id = crypto.randomUUID();
       const query = `
-        INSERT INTO settlement_batches (id, merchant_id, currency, total_amount, transaction_count, status, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)
-        RETURNING id, merchant_id, currency, total_amount, transaction_count, status, created_at, paid_at
+        INSERT INTO settlement_batches (id, merchant_id, currency, total_amount, transaction_count, status, settlement_type, schedule_at, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        RETURNING id, merchant_id, currency, total_amount, transaction_count, status, settlement_type, schedule_at, created_at, paid_at
       `;
-      const values = [id, batch.merchantId, batch.currency, batch.totalAmount, batch.transactionCount, batch.status, now];
+      const values = [id, batch.merchantId, batch.currency, batch.totalAmount, batch.transactionCount, batch.status, batch.settlementType, batch.scheduleAt, now];
       const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, values);
       return result.rows[0];
     } catch {
@@ -563,13 +886,114 @@ export class PostgresSettlementRepository implements SettlementRepository {
       const query = `
         UPDATE settlement_batches SET status = 'paid', paid_at = $2
         WHERE id = $1 AND status = 'open'
-        RETURNING id, merchant_id, currency, total_amount, transaction_count, status, created_at, paid_at
+        RETURNING id, merchant_id, currency, total_amount, transaction_count, status, settlement_type, schedule_at, created_at, paid_at
       `;
       const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, [id, now]);
       return result.rows[0] ?? null;
     } catch {
       this.available = false;
       return this.fallback.markPaid(id);
+    }
+  }
+
+  async findDueForSettlement(limit = 100): Promise<SettlementBatch[]> {
+    if (!this.available) return this.fallback.findDueForSettlement(limit);
+    try {
+      const now = new Date().toISOString();
+      const query = `
+        SELECT * FROM settlement_batches
+        WHERE status = 'open' AND schedule_at <= $1
+        ORDER BY schedule_at ASC
+        LIMIT $2
+      `;
+      const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, [now, limit]);
+      return result.rows;
+    } catch {
+      this.available = false;
+      return this.fallback.findDueForSettlement(limit);
+    }
+  }
+
+  async updateStatus(id: string, status: "open" | "settled" | "paid"): Promise<SettlementBatch | null> {
+    if (!this.available) return this.fallback.updateStatus(id, status);
+    try {
+      const query = `
+        UPDATE settlement_batches SET status = $2
+        WHERE id = $1
+        RETURNING id, merchant_id, currency, total_amount, transaction_count, status, settlement_type, schedule_at, created_at, paid_at
+      `;
+      const result = await this.pool.query<SettlementBatch & { paid_at?: string }>(query, [id, status]);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.updateStatus(id, status);
+    }
+  }
+}
+
+export class PostgresSettlementBatchItemRepository implements SettlementBatchItemRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemorySettlementBatchItemStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemorySettlementBatchItemStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async create(item: Omit<SettlementBatchItem, "id" | "createdAt">): Promise<SettlementBatchItem> {
+    if (!this.available) return this.fallback.create(item);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO settlement_batch_items (id, batch_id, transaction_id, merchant_id, amount, currency, net_amount, fee_amount, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        RETURNING id, batch_id, transaction_id, merchant_id, amount, currency, net_amount, fee_amount, created_at
+      `;
+      const values = [id, item.batchId, item.transactionId, item.merchantId, item.amount, item.currency, item.netAmount, item.feeAmount, now];
+      const result = await this.pool.query<SettlementBatchItem>(query, values);
+      return result.rows[0];
+    } catch {
+      this.available = false;
+      return this.fallback.create(item);
+    }
+  }
+
+  async findByBatch(batchId: string): Promise<SettlementBatchItem[]> {
+    if (!this.available) return this.fallback.findByBatch(batchId);
+    try {
+      const query = `SELECT * FROM settlement_batch_items WHERE batch_id = $1 ORDER BY created_at ASC`;
+      const result = await this.pool.query<SettlementBatchItem>(query, [batchId]);
+      return result.rows;
+    } catch {
+      this.available = false;
+      return this.fallback.findByBatch(batchId);
+    }
+  }
+
+  async findByTransaction(transactionId: string): Promise<SettlementBatchItem | null> {
+    if (!this.available) return this.fallback.findByTransaction(transactionId);
+    try {
+      const query = `SELECT * FROM settlement_batch_items WHERE transaction_id = $1`;
+      const result = await this.pool.query<SettlementBatchItem>(query, [transactionId]);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.findByTransaction(transactionId);
     }
   }
 }
@@ -659,12 +1083,466 @@ export class PostgresOutboxRepository implements OutboxRepository {
     if (!this.available) return this.fallback.markFailed(id, error);
     try {
       await this.pool.query(
-        `UPDATE outbox SET attempts = attempts + 1, error = $3, status = CASE WHEN attempts + 1 >= 5 THEN 'failed' ELSE 'failed' END WHERE id = $1`,
-        [id, error, error]
+        `UPDATE outbox SET attempts = attempts + 1, error = $2, status = CASE WHEN attempts + 1 >= 5 THEN 'failed' ELSE 'failed' END WHERE id = $1`,
+        [id, error]
       );
     } catch {
       this.available = false;
       this.fallback.markFailed(id, error);
+    }
+  }
+}
+
+export class PostgresOutboxDLQRepository implements OutboxDLQRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryOutboxDLQStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryOutboxDLQStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async moveToDLQ(entry: OutboxEntry, error: string): Promise<void> {
+    if (!this.available) return this.fallback.moveToDLQ(entry, error);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO outbox_dlq (id, original_outbox_id, topic, payload, attempts, last_error, created_at, moved_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+      `;
+      const values = [id, entry.id, entry.topic, JSON.stringify(entry.payload), entry.attempts, error, entry.createdAt, now];
+      await this.pool.query(query, values);
+    } catch {
+      this.available = false;
+      this.fallback.moveToDLQ(entry, error);
+    }
+  }
+
+  async list(limit = 100): Promise<OutboxEntry[]> {
+    if (!this.available) return this.fallback.list(limit);
+    try {
+      const query = `
+        SELECT id, topic, payload, attempts, last_error as error, created_at, moved_at as published_at
+        FROM outbox_dlq
+        ORDER BY moved_at DESC
+        LIMIT $1
+      `;
+      const result = await this.pool.query<OutboxEntry & { payload: any }>(query, [limit]);
+      return result.rows.map((row) => ({
+        ...row,
+        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
+      }));
+    } catch {
+      this.available = false;
+      return this.fallback.list(limit);
+    }
+  }
+}
+
+export class PostgresWebhookEndpointRepository implements WebhookEndpointRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryWebhookEndpointStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryWebhookEndpointStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async create(endpoint: Omit<WebhookEndpoint, "id" | "createdAt" | "updatedAt">): Promise<WebhookEndpoint> {
+    if (!this.available) return this.fallback.create(endpoint);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO webhook_endpoints (id, merchant_id, url, secret, events, active, created_at, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        RETURNING id, merchant_id, url, secret, events, active, created_at, updated_at
+      `;
+      const values = [id, endpoint.merchantId, endpoint.url, endpoint.secret, endpoint.events, endpoint.active, now, now];
+      const result = await this.pool.query<WebhookEndpoint>(query, values);
+      return result.rows[0];
+    } catch {
+      this.available = false;
+      return this.fallback.create(endpoint);
+    }
+  }
+
+  async findById(id: string): Promise<WebhookEndpoint | null> {
+    if (!this.available) return this.fallback.findById(id);
+    try {
+      const query = `SELECT * FROM webhook_endpoints WHERE id = $1`;
+      const result = await this.pool.query<WebhookEndpoint>(query, [id]);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.findById(id);
+    }
+  }
+
+  async findByMerchant(merchantId: string): Promise<WebhookEndpoint[]> {
+    if (!this.available) return this.fallback.findByMerchant(merchantId);
+    try {
+      const query = `SELECT * FROM webhook_endpoints WHERE merchant_id = $1 ORDER BY created_at DESC`;
+      const result = await this.pool.query<WebhookEndpoint>(query, [merchantId]);
+      return result.rows;
+    } catch {
+      this.available = false;
+      return this.fallback.findByMerchant(merchantId);
+    }
+  }
+
+  async findActiveByEvent(eventType: string): Promise<WebhookEndpoint[]> {
+    if (!this.available) return this.fallback.findActiveByEvent(eventType);
+    try {
+      const query = `SELECT * FROM webhook_endpoints WHERE active = TRUE AND $1 = ANY(events)`;
+      const result = await this.pool.query<WebhookEndpoint>(query, [eventType]);
+      return result.rows;
+    } catch {
+      this.available = false;
+      return this.fallback.findActiveByEvent(eventType);
+    }
+  }
+
+  async update(id: string, updates: Partial<Pick<WebhookEndpoint, "url" | "secret" | "events" | "active">>): Promise<WebhookEndpoint | null> {
+    if (!this.available) return this.fallback.update(id, updates);
+    try {
+      const now = new Date().toISOString();
+      const fields: string[] = ["updated_at = $2"];
+      const values: unknown[] = [id, now];
+      let idx = 3;
+
+      for (const [key, value] of Object.entries(updates)) {
+        if (value !== undefined) {
+          fields.push(`${key} = $${idx}`);
+          values.push(value);
+          idx++;
+        }
+      }
+
+      const query = `
+        UPDATE webhook_endpoints SET ${fields.join(", ")}
+        WHERE id = $1
+        RETURNING id, merchant_id, url, secret, events, active, created_at, updated_at
+      `;
+      const result = await this.pool.query<WebhookEndpoint>(query, values);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.update(id, updates);
+    }
+  }
+
+  async delete(id: string): Promise<void> {
+    if (!this.available) return this.fallback.delete(id);
+    try {
+      await this.pool.query(`DELETE FROM webhook_endpoints WHERE id = $1`, [id]);
+    } catch {
+      this.available = false;
+      this.fallback.delete(id);
+    }
+  }
+}
+
+export class PostgresWebhookDeliveryRepository implements WebhookDeliveryRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryWebhookDeliveryStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryWebhookDeliveryStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async create(delivery: Omit<WebhookDelivery, "id" | "createdAt">): Promise<WebhookDelivery> {
+    if (!this.available) return this.fallback.create(delivery);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO webhook_deliveries (id, endpoint_id, event_type, payload, signature, status, attempts, scheduled_at, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+        RETURNING id, endpoint_id, event_type, payload, signature, status, attempts, last_error, response_code, response_body, scheduled_at, delivered_at, created_at
+      `;
+      const values = [id, delivery.endpointId, delivery.eventType, JSON.stringify(delivery.payload), delivery.signature, delivery.status, delivery.attempts, delivery.scheduledAt, now];
+      const result = await this.pool.query<WebhookDelivery & { payload: any }>(query, values);
+      const row = result.rows[0];
+      return {
+        ...row,
+        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
+      };
+    } catch {
+      this.available = false;
+      return this.fallback.create(delivery);
+    }
+  }
+
+  async findDue(limit = 100): Promise<WebhookDelivery[]> {
+    if (!this.available) return this.fallback.findDue(limit);
+    try {
+      const now = new Date().toISOString();
+      const query = `
+        SELECT * FROM webhook_deliveries
+        WHERE status = 'pending' AND scheduled_at <= $1
+        ORDER BY scheduled_at ASC
+        LIMIT $2
+      `;
+      const result = await this.pool.query<WebhookDelivery & { payload: any }>(query, [now, limit]);
+      return result.rows.map((row) => ({
+        ...row,
+        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
+      }));
+    } catch {
+      this.available = false;
+      return this.fallback.findDue(limit);
+    }
+  }
+
+  async markDelivered(id: string, responseCode: number, responseBody: string): Promise<void> {
+    if (!this.available) return this.fallback.markDelivered(id, responseCode, responseBody);
+    try {
+      const now = new Date().toISOString();
+      await this.pool.query(
+        `UPDATE webhook_deliveries SET status = 'delivered', delivered_at = $2, response_code = $3, response_body = $4 WHERE id = $1`,
+        [id, now, responseCode, responseBody]
+      );
+    } catch {
+      this.available = false;
+      this.fallback.markDelivered(id, responseCode, responseBody);
+    }
+  }
+
+  async markFailed(id: string, error: string, responseCode?: number, responseBody?: string): Promise<void> {
+    if (!this.available) return this.fallback.markFailed(id, error, responseCode, responseBody);
+    try {
+      await this.pool.query(
+        `UPDATE webhook_deliveries SET attempts = attempts + 1, last_error = $2, response_code = $3, response_body = $4, status = CASE WHEN attempts + 1 >= 5 THEN 'dead' ELSE 'pending' END WHERE id = $1`,
+        [id, error, responseCode ?? null, responseBody ?? null]
+      );
+    } catch {
+      this.available = false;
+      this.fallback.markFailed(id, error, responseCode, responseBody);
+    }
+  }
+
+  async findByEndpoint(endpointId: string, limit = 100): Promise<WebhookDelivery[]> {
+    if (!this.available) return this.fallback.findByEndpoint(endpointId, limit);
+    try {
+      const query = `SELECT * FROM webhook_deliveries WHERE endpoint_id = $1 ORDER BY created_at DESC LIMIT $2`;
+      const result = await this.pool.query<WebhookDelivery & { payload: any }>(query, [endpointId, limit]);
+      return result.rows.map((row) => ({
+        ...row,
+        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
+      }));
+    } catch {
+      this.available = false;
+      return this.fallback.findByEndpoint(endpointId, limit);
+    }
+  }
+}
+
+export class PostgresRefundPolicyRepository implements RefundPolicyRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryRefundPolicyStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryRefundPolicyStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async create(policy: Omit<RefundPolicy, "id" | "createdAt" | "updatedAt">): Promise<RefundPolicy> {
+    if (!this.available) return this.fallback.create(policy);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO refund_policies (id, merchant_id, max_refund_percentage, max_refund_amount, allow_partial_refunds, refund_window_days, created_at, updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+        RETURNING id, merchant_id, max_refund_percentage, max_refund_amount, allow_partial_refunds, refund_window_days, created_at, updated_at
+      `;
+      const values = [id, policy.merchantId, policy.maxRefundPercentage, policy.maxRefundAmount ?? null, policy.allowPartialRefunds, policy.refundWindowDays, now, now];
+      const result = await this.pool.query<RefundPolicy>(query, values);
+      return result.rows[0];
+    } catch {
+      this.available = false;
+      return this.fallback.create(policy);
+    }
+  }
+
+  async findByMerchant(merchantId: string): Promise<RefundPolicy | null> {
+    if (!this.available) return this.fallback.findByMerchant(merchantId);
+    try {
+      const query = `SELECT * FROM refund_policies WHERE merchant_id = $1`;
+      const result = await this.pool.query<RefundPolicy>(query, [merchantId]);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.findByMerchant(merchantId);
+    }
+  }
+
+  async update(merchantId: string, updates: Partial<Pick<RefundPolicy, "maxRefundPercentage" | "maxRefundAmount" | "allowPartialRefunds" | "refundWindowDays">>): Promise<RefundPolicy | null> {
+    if (!this.available) return this.fallback.update(merchantId, updates);
+    try {
+      const now = new Date().toISOString();
+      const fields: string[] = ["updated_at = $2"];
+      const values: unknown[] = [merchantId, now];
+      let idx = 3;
+
+      for (const [key, value] of Object.entries(updates)) {
+        if (value !== undefined) {
+          fields.push(`${key} = $${idx}`);
+          values.push(value);
+          idx++;
+        }
+      }
+
+      const query = `
+        UPDATE refund_policies SET ${fields.join(", ")}
+        WHERE merchant_id = $1
+        RETURNING id, merchant_id, max_refund_percentage, max_refund_amount, allow_partial_refunds, refund_window_days, created_at, updated_at
+      `;
+      const result = await this.pool.query<RefundPolicy>(query, values);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.update(merchantId, updates);
+    }
+  }
+}
+
+export class PostgresReconciliationRepository implements ReconciliationRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryReconciliationStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryReconciliationStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async create(record: Omit<ReconciliationRecord, "id" | "createdAt">): Promise<ReconciliationRecord> {
+    if (!this.available) return this.fallback.create(record);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO reconciliation_records (id, transaction_id, expected_status, actual_status, expected_amount, actual_amount, expected_provider_ref, actual_provider_ref, status, resolved_by, resolved_at, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        RETURNING id, transaction_id, expected_status, actual_status, expected_amount, actual_amount, expected_provider_ref, actual_provider_ref, status, resolved_by, resolved_at, created_at
+      `;
+      const values = [id, record.transactionId, record.expectedStatus, record.actualStatus, record.expectedAmount, record.actualAmount, record.expectedProviderRef ?? null, record.actualProviderRef ?? null, record.status, record.resolvedBy ?? null, record.resolvedAt ?? null, now];
+      const result = await this.pool.query<ReconciliationRecord>(query, values);
+      return result.rows[0];
+    } catch {
+      this.available = false;
+      return this.fallback.create(record);
+    }
+  }
+
+  async findByTransaction(transactionId: string): Promise<ReconciliationRecord | null> {
+    if (!this.available) return this.fallback.findByTransaction(transactionId);
+    try {
+      const query = `SELECT * FROM reconciliation_records WHERE transaction_id = $1 ORDER BY created_at DESC LIMIT 1`;
+      const result = await this.pool.query<ReconciliationRecord>(query, [transactionId]);
+      return result.rows[0] ?? null;
+    } catch {
+      this.available = false;
+      return this.fallback.findByTransaction(transactionId);
+    }
+  }
+
+  async findMismatched(limit = 100): Promise<ReconciliationRecord[]> {
+    if (!this.available) return this.fallback.findMismatched(limit);
+    try {
+      const query = `SELECT * FROM reconciliation_records WHERE status = 'mismatched' ORDER BY created_at ASC LIMIT $1`;
+      const result = await this.pool.query<ReconciliationRecord>(query, [limit]);
+      return result.rows;
+    } catch {
+      this.available = false;
+      return this.fallback.findMismatched(limit);
+    }
+  }
+
+  async markResolved(id: string, resolvedBy: string): Promise<void> {
+    if (!this.available) return this.fallback.markResolved(id, resolvedBy);
+    try {
+      const now = new Date().toISOString();
+      await this.pool.query(
+        `UPDATE reconciliation_records SET status = 'resolved', resolved_by = $2, resolved_at = $3 WHERE id = $1`,
+        [id, resolvedBy, now]
+      );
+    } catch {
+      this.available = false;
+      this.fallback.markResolved(id, resolvedBy);
     }
   }
 }

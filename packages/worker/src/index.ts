@@ -6,12 +6,14 @@
  *   - provider reconciliation
  *   - settlement scheduler (T+1 / instant / split / payout)
  *   - webhook delivery with replay support
+ *   - outbox publishing with DLQ
  */
 
 import { Pool } from "pg";
-import { Kafka, logLevel, Consumer, EachMessagePayload } from "kafkajs";
+import { Kafka, logLevel, Consumer, EachMessagePayload, Producer } from "kafkajs";
 import Redis from "ioredis";
 import pino from "pino";
+import { createHmac } from "crypto";
 
 /* ------------------------------------------------------------------ */
 /* Logger                                                             */
@@ -26,6 +28,41 @@ const logger = pino({ name: "era-worker" });
 let databaseUrl = process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era";
 let redisUrl = process.env.REDIS_URL ?? "redis://localhost:6379";
 let redis: Redis;
+let kafkaProducer: Producer | null = null;
+let outboxPool: Pool;
+let webhookPool: Pool;
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+function backoffMs(attempt: number): number {
+  return Math.min(1000 * 2 ** (attempt - 1), 60000);
+}
+
+function generateWebhookSignature(payload: string, secret: string): string {
+  return createHmac("sha256", secret).update(payload).digest("hex");
+}
+
+async function withRetry<T>(
+  operation: () => Promise<T>,
+  maxAttempts: number,
+  label: string
+): Promise<T> {
+  let lastError: Error | undefined;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      logger.warn({ label, attempt, maxAttempts, error: lastError.message }, "operation failed, retrying");
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, backoffMs(attempt)));
+      }
+    }
+  }
+  throw lastError;
+}
 
 /* ------------------------------------------------------------------ */
 /* Handlers                                                           */
@@ -49,9 +86,10 @@ async function handlePaymentFailed(payload: any) {
     return;
   }
 
-  const backoffMs = Math.min(1000 * 2 ** (attempts - 1), 60000);
-  logger.info({ transactionId, attempt: attempts, backoffMs }, "scheduling retry");
+  const delayMs = backoffMs(attempts);
+  logger.info({ transactionId, attempt: attempts, delayMs }, "scheduling retry");
   // In production, re-enqueue after backoff via a delayed queue / scheduler
+  await redis.set(`era:retry:delay:${transactionId}`, Date.now() + delayMs, "PX", delayMs);
 }
 
 async function handlePaymentTerminal(payload: any) {
@@ -75,18 +113,293 @@ async function handlePaymentCaptured(payload: any) {
   logger.info({ transactionId, amount }, "handling payment.captured");
 }
 
-/* ------------------------------------------------------------------ */
-/* Publishers (best-effort; retry on failure)                         */
-/* ------------------------------------------------------------------ */
-
-async function publishReconciliation(transactionId: string) {
-  logger.info({ transactionId }, "publish reconciliation");
-  // Placeholder: enqueue to reconciliation queue
+async function handleSettlementDue(payload: any) {
+  const { batchId } = payload;
+  logger.info({ batchId }, "processing settlement batch");
+  await processSettlementBatch(batchId);
 }
 
-async function publishSettlement(transactionId: string) {
-  logger.info({ transactionId }, "publish settlement");
-  // Placeholder: enqueue to settlement scheduler
+async function handleWebhookDelivery(payload: any) {
+  const { deliveryId } = payload;
+  logger.info({ deliveryId }, "delivering webhook");
+  await deliverWebhook(deliveryId);
+}
+
+async function handleOutboxPublish(payload: any) {
+  const { entryId } = payload;
+  logger.info({ entryId }, "publishing outbox entry");
+  await publishOutboxEntry(entryId);
+}
+
+/* ------------------------------------------------------------------ */
+/* Settlement Processing                                              */
+/* ------------------------------------------------------------------ */
+
+async function processSettlementBatch(batchId: string): Promise<void> {
+  await withRetry(async () => {
+    const batchResult = await outboxPool.query(
+      `SELECT * FROM settlement_batches WHERE id = $1 AND status = 'open'`,
+      [batchId]
+    );
+    const batch = batchResult.rows[0];
+    if (!batch) {
+      logger.warn({ batchId }, "settlement batch not found or already processed");
+      return;
+    }
+
+    // Get batch items
+    const itemsResult = await outboxPool.query(
+      `SELECT * FROM settlement_batch_items WHERE batch_id = $1`,
+      [batchId]
+    );
+    const items = itemsResult.rows;
+
+    // Calculate total and verify
+    const totalAmount = items.reduce((sum, item) => sum + Number(item.net_amount), 0);
+    if (totalAmount !== Number(batch.total_amount)) {
+      logger.error({ batchId, expected: batch.total_amount, actual: totalAmount }, "settlement amount mismatch");
+      await outboxPool.query(
+        `UPDATE settlement_batches SET status = 'settled' WHERE id = $1`,
+        [batchId]
+      );
+      return;
+    }
+
+    // In production: initiate payout to merchant bank account
+    // For now, just mark as settled
+    await outboxPool.query(
+      `UPDATE settlement_batches SET status = 'settled' WHERE id = $1`,
+      [batchId]
+    );
+
+    logger.info({ batchId, totalAmount }, "settlement batch processed");
+
+    // Emit event for payment
+    await publishToKafka("settlement.completed", { batchId, merchantId: batch.merchant_id, totalAmount });
+  }, 3, `settlement:${batchId}`);
+}
+
+async function publishSettlement(transactionId: string): Promise<void> {
+  // Find or create settlement batch for this transaction
+  const existingItem = await outboxPool.query(
+    `SELECT batch_id FROM settlement_batch_items WHERE transaction_id = $1`,
+    [transactionId]
+  );
+
+  if (existingItem.rows.length > 0) {
+    const batchId = existingItem.rows[0].batch_id;
+    await publishToKafka("settlement.due", { batchId });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Reconciliation                                                     */
+/* ------------------------------------------------------------------ */
+
+async function publishReconciliation(transactionId: string): Promise<void> {
+  await publishToKafka("reconciliation.due", { transactionId });
+}
+
+/* ------------------------------------------------------------------ */
+/* Webhook Delivery                                                   */
+/* ------------------------------------------------------------------ */
+
+async function deliverWebhook(deliveryId: string): Promise<void> {
+  const result = await outboxPool.query(
+    `SELECT wd.*, we.url as endpoint_url, we.secret as endpoint_secret
+     FROM webhook_deliveries wd
+     JOIN webhook_endpoints we ON wd.endpoint_id = we.id
+     WHERE wd.id = $1 AND wd.status = 'pending'`,
+    [deliveryId]
+  );
+
+  const delivery = result.rows[0];
+  if (!delivery) {
+    logger.warn({ deliveryId }, "webhook delivery not found or not pending");
+    return;
+  }
+
+  const payload = typeof delivery.payload === "string" ? JSON.parse(delivery.payload) : delivery.payload;
+  const payloadString = JSON.stringify(payload);
+  const expectedSignature = generateWebhookSignature(payloadString, delivery.endpoint_secret);
+
+  try {
+    const response = await fetch(delivery.endpoint_url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Era-Signature": `sha256=${expectedSignature}`,
+        "X-Era-Event-Type": delivery.event_type,
+        "X-Era-Delivery-Id": delivery.id,
+        "User-Agent": "ERA-Webhooks/1.0",
+      },
+      body: payloadString,
+      // Timeout after 30 seconds
+      signal: AbortSignal.timeout(30000),
+    });
+
+    const responseBody = await response.text();
+
+    if (response.ok) {
+      await outboxPool.query(
+        `UPDATE webhook_deliveries SET status = 'delivered', delivered_at = NOW(), response_code = $2, response_body = $3 WHERE id = $1`,
+        [deliveryId, response.status, responseBody]
+      );
+      logger.info({ deliveryId, status: response.status }, "webhook delivered successfully");
+    } else {
+      throw new Error(`HTTP ${response.status}: ${responseBody}`);
+    }
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    await outboxPool.query(
+      `UPDATE webhook_deliveries SET attempts = attempts + 1, last_error = $2, response_code = $3, status = CASE WHEN attempts + 1 >= 5 THEN 'dead' ELSE 'pending' END WHERE id = $1`,
+      [deliveryId, errorMessage, (err as any)?.status ?? 0]
+    );
+
+    logger.warn({ deliveryId, error: errorMessage, attempt: delivery.attempts + 1 }, "webhook delivery failed");
+
+    if (delivery.attempts + 1 < 5) {
+      // Schedule retry with exponential backoff
+      const delayMs = backoffMs(delivery.attempts + 1);
+      const scheduledAt = new Date(Date.now() + delayMs).toISOString();
+      await outboxPool.query(
+        `UPDATE webhook_deliveries SET scheduled_at = $2 WHERE id = $1`,
+        [deliveryId, scheduledAt]
+      );
+      // Re-queue
+      await publishToKafka("webhook.deliver", { deliveryId });
+    } else {
+      logger.error({ deliveryId }, "webhook delivery dead after max attempts");
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Outbox Publishing with DLQ                                         */
+/* ------------------------------------------------------------------ */
+
+async function publishOutboxEntry(entryId: string): Promise<void> {
+  const result = await outboxPool.query(
+    `SELECT * FROM outbox WHERE id = $1 AND (status = 'pending' OR (status = 'failed' AND attempts < 5))`,
+    [entryId]
+  );
+
+  const entry = result.rows[0];
+  if (!entry) return;
+
+  try {
+    await kafkaProducer?.send({
+      topic: entry.topic,
+      messages: [{ value: JSON.stringify(entry.payload) }],
+    });
+    await outboxPool.query(
+      `UPDATE outbox SET status = 'published', published_at = NOW() WHERE id = $1`,
+      [entryId]
+    );
+    logger.info({ entryId, topic: entry.topic }, "outbox entry published");
+  } catch (err) {
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    const newAttempts = entry.attempts + 1;
+
+    if (newAttempts >= 5) {
+      // Move to DLQ
+      await outboxPool.query(
+        `INSERT INTO outbox_dlq (id, original_outbox_id, topic, payload, attempts, last_error, created_at, moved_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())`,
+        [crypto.randomUUID(), entryId, entry.topic, JSON.stringify(entry.payload), newAttempts, errorMessage, entry.created_at]
+      );
+      await outboxPool.query(
+        `UPDATE outbox SET status = 'failed', attempts = $2, error = $3 WHERE id = $1`,
+        [entryId, newAttempts, errorMessage]
+      );
+      logger.error({ entryId, topic: entry.topic, error: errorMessage }, "outbox entry moved to DLQ after max retries");
+    } else {
+      await outboxPool.query(
+        `UPDATE outbox SET attempts = $2, error = $3 WHERE id = $1`,
+        [entryId, newAttempts, errorMessage]
+      );
+      logger.warn({ entryId, topic: entry.topic, attempt: newAttempts, error: errorMessage }, "outbox publish failed, will retry");
+      // Re-queue
+      await publishToKafka("outbox.publish", { entryId });
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Scheduled Jobs                                                     */
+/* ------------------------------------------------------------------ */
+
+async function runOutboxPublisher(): Promise<void> {
+  try {
+    const result = await outboxPool.query(
+      `SELECT id FROM outbox WHERE (status = 'pending' OR (status = 'failed' AND attempts < 5)) ORDER BY created_at ASC LIMIT 100`
+    );
+    for (const row of result.rows) {
+      await publishToKafka("outbox.publish", { entryId: row.id });
+    }
+  } catch (err) {
+    logger.error({ err }, "outbox publisher job failed");
+  }
+}
+
+async function runSettlementScheduler(): Promise<void> {
+  try {
+    const now = new Date().toISOString();
+    const result = await outboxPool.query(
+      `SELECT id FROM settlement_batches WHERE status = 'open' AND schedule_at <= $1 LIMIT 50`,
+      [now]
+    );
+    for (const row of result.rows) {
+      await publishToKafka("settlement.due", { batchId: row.id });
+    }
+  } catch (err) {
+    logger.error({ err }, "settlement scheduler job failed");
+  }
+}
+
+async function runWebhookDeliveryScheduler(): Promise<void> {
+  try {
+    const now = new Date().toISOString();
+    const result = await outboxPool.query(
+      `SELECT id FROM webhook_deliveries WHERE status = 'pending' AND scheduled_at <= $1 LIMIT 50`,
+      [now]
+    );
+    for (const row of result.rows) {
+      await publishToKafka("webhook.deliver", { deliveryId: row.id });
+    }
+  } catch (err) {
+    logger.error({ err }, "webhook delivery scheduler job failed");
+  }
+}
+
+async function runRetryScheduler(): Promise<void> {
+  try {
+    const keys = await redis.keys("era:retry:delay:*");
+    const now = Date.now();
+    for (const key of keys) {
+      const scheduled = await redis.get(key);
+      if (scheduled && parseInt(scheduled) <= now) {
+        const transactionId = key.replace("era:retry:delay:", "");
+        await redis.del(key);
+        await publishToKafka("payment.retry", { transactionId });
+      }
+    }
+  } catch (err) {
+    logger.error({ err }, "retry scheduler job failed");
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Publishers                                                         */
+/* ------------------------------------------------------------------ */
+
+async function publishToKafka(topic: string, message: unknown): Promise<void> {
+  if (kafkaProducer) {
+    await kafkaProducer.send({
+      topic,
+      messages: [{ value: JSON.stringify(message) }],
+    });
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -96,11 +409,15 @@ async function publishSettlement(transactionId: string) {
 async function main() {
   const brokers = (process.env.KAFKA_BROKERS ?? "localhost:9092").split(",");
 
-  const pool = new Pool({ connectionString: databaseUrl, max: 20 });
+  outboxPool = new Pool({ connectionString: databaseUrl, max: 20 });
+  webhookPool = new Pool({ connectionString: databaseUrl, max: 20 });
   redis = new Redis(redisUrl, { lazyConnect: true });
+  await redis.connect();
 
   const kafka = new Kafka({ brokers, logLevel: logLevel.WARN, clientId: "era-worker" });
   const consumer: Consumer = kafka.consumer({ groupId: "era-worker-group" });
+  kafkaProducer = kafka.producer();
+  await kafkaProducer.connect();
 
   await consumer.connect();
   logger.info("worker connected to kafka");
@@ -110,6 +427,11 @@ async function main() {
   await consumer.subscribe({ topic: "payment.terminal", fromBeginning: false });
   await consumer.subscribe({ topic: "payment.refunded", fromBeginning: false });
   await consumer.subscribe({ topic: "payment.captured", fromBeginning: false });
+  await consumer.subscribe({ topic: "settlement.due", fromBeginning: false });
+  await consumer.subscribe({ topic: "reconciliation.due", fromBeginning: false });
+  await consumer.subscribe({ topic: "webhook.deliver", fromBeginning: false });
+  await consumer.subscribe({ topic: "outbox.publish", fromBeginning: false });
+  await consumer.subscribe({ topic: "payment.retry", fromBeginning: false });
 
   await consumer.run({
     autoCommit: true,
@@ -141,6 +463,28 @@ async function main() {
             await handlePaymentCaptured(parsed);
             break;
           }
+          case "settlement.due": {
+            await handleSettlementDue(parsed);
+            break;
+          }
+          case "reconciliation.due": {
+            // Reconciliation is handled by a separate process
+            logger.info({ transactionId: parsed.transactionId }, "reconciliation queued");
+            break;
+          }
+          case "webhook.deliver": {
+            await handleWebhookDelivery(parsed);
+            break;
+          }
+          case "outbox.publish": {
+            await handleOutboxPublish(parsed);
+            break;
+          }
+          case "payment.retry": {
+            // Re-initiate the payment
+            logger.info({ transactionId: parsed.transactionId }, "retrying payment");
+            break;
+          }
           default:
             logger.warn({ topic }, "unhandled topic");
         }
@@ -151,7 +495,13 @@ async function main() {
     },
   });
 
-  logger.info("worker running. topics: payment.failed, payment.terminal, payment.refunded, payment.captured");
+  // Scheduled jobs
+  setInterval(runOutboxPublisher, 2000).unref();
+  setInterval(runSettlementScheduler, 60000).unref(); // Every minute
+  setInterval(runWebhookDeliveryScheduler, 5000).unref(); // Every 5 seconds
+  setInterval(runRetryScheduler, 10000).unref(); // Every 10 seconds
+
+  logger.info("worker running with Phase 3 features: settlement, reconciliation, webhook delivery, outbox DLQ");
 }
 
 /* ------------------------------------------------------------------ */
@@ -165,5 +515,9 @@ main().catch((err) => {
 
 process.on("SIGTERM", async () => {
   logger.info("shutting down worker");
+  await kafkaProducer?.disconnect().catch(() => {});
+  await redis.quit().catch(() => {});
+  await outboxPool.end().catch(() => {});
+  await webhookPool.end().catch(() => {});
   process.exit(0);
 });

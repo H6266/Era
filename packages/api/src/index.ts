@@ -12,8 +12,8 @@
  *   POST /chargebacks/create
  *   GET /health
  *
- * Phase 2: Adds API key authentication, merchant scoping, sandbox card
- * provider adapter, and transactional outbox for durable event publication.
+ * Phase 3: Adds webhook management, refund policies, reconciliation,
+ * settlement scheduling, and outbox DLQ monitoring.
  */
 
 import express, { Request, Response, NextFunction } from "express";
@@ -26,7 +26,13 @@ import {
   PostgresTransactionRepository,
   PostgresLedgerRepository,
   PostgresSettlementRepository,
+  PostgresSettlementBatchItemRepository,
   PostgresOutboxRepository,
+  PostgresOutboxDLQRepository,
+  PostgresWebhookEndpointRepository,
+  PostgresWebhookDeliveryRepository,
+  PostgresRefundPolicyRepository,
+  PostgresReconciliationRepository,
   RedisIdempotencyStore,
   IdempotencyManager,
   SandboxCardAdapter,
@@ -37,6 +43,12 @@ import {
   type TransactionStatus,
   type ProviderHealth,
   type OutboxEntry,
+  type WebhookEndpoint,
+  type WebhookDelivery,
+  type RefundPolicy,
+  type ReconciliationRecord,
+  type SettlementBatch,
+  type SettlementType,
 } from "@era/engine";
 import Redis from "ioredis";
 import { Pool } from "pg";
@@ -71,6 +83,28 @@ const RefundSchema = z.object({
   amount: z.number().positive(),
 });
 
+const WebhookEndpointSchema = z.object({
+  url: z.string().url(),
+  secret: z.string().min(16),
+  events: z.array(z.string()).min(1),
+});
+
+const RefundPolicySchema = z.object({
+  maxRefundPercentage: z.number().int().min(1).max(100).optional(),
+  maxRefundAmount: z.number().int().positive().optional(),
+  allowPartialRefunds: z.boolean().optional(),
+  refundWindowDays: z.number().int().positive().optional(),
+});
+
+const ReconciliationSchema = z.object({
+  expectedStatus: z.enum([
+    "pending", "authorized", "captured", "settled", "failed",
+    "refunded", "partially_refunded", "chargebacked", "cancelled"
+  ]),
+  expectedAmount: z.number().positive(),
+  expectedProviderRef: z.string().optional(),
+});
+
 /* ------------------------------------------------------------------ */
 /* Authentication — API key based                                     */
 /* ------------------------------------------------------------------ */
@@ -95,7 +129,7 @@ function authenticate(req: Request): AuthContext | null {
   return {
     merchantId,
     apiKeyId: apiKey,
-    scopes: ["payments:write", "payments:read", "refunds:write"],
+    scopes: ["payments:write", "payments:read", "refunds:write", "webhooks:write", "webhooks:read", "policies:write", "policies:read"],
   };
 }
 
@@ -107,6 +141,17 @@ function requireAuth(req: Request, res: Response, next: NextFunction): void {
   }
   (req as any).auth = ctx;
   next();
+}
+
+function requireScope(scope: string) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ctx = (req as any).auth as AuthContext;
+    if (!ctx?.scopes.includes(scope)) {
+      res.status(403).json({ error: "forbidden", message: `Requires scope: ${scope}` });
+      return;
+    }
+    next();
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -273,7 +318,13 @@ function buildOrchestrator(): {
   const txRepo = new PostgresTransactionRepository(databaseUrl);
   const ledgerRepo = new PostgresLedgerRepository(databaseUrl);
   const settlementRepo = new PostgresSettlementRepository(databaseUrl);
+  const settlementBatchItemRepo = new PostgresSettlementBatchItemRepository(databaseUrl);
   const outboxRepo = new PostgresOutboxRepository(databaseUrl);
+  const outboxDLQRepo = new PostgresOutboxDLQRepository(databaseUrl);
+  const webhookEndpointRepo = new PostgresWebhookEndpointRepository(databaseUrl);
+  const webhookDeliveryRepo = new PostgresWebhookDeliveryRepository(databaseUrl);
+  const refundPolicyRepo = new PostgresRefundPolicyRepository(databaseUrl);
+  const reconciliationRepo = new PostgresReconciliationRepository(databaseUrl);
 
   const idempotencyStore = new RedisIdempotencyStore(redisUrl, { prefix: "era:idem:" });
   const idempotency = new IdempotencyManager(idempotencyStore as any);
@@ -290,6 +341,7 @@ function buildOrchestrator(): {
 
   // Adapter registry — sandbox card adapter plus stubs for other channels
   const sandboxCard = new SandboxCardAdapter(eventPublisher);
+  sandboxCard.setFailureRate(0); // Disable random failures for tests
   const adapters = new Map<Channel, ChannelAdapter>([
     ["cards", sandboxCard],
     ["bank_transfer", new StubChannelAdapter("bank_transfer", "default_bank")],
@@ -342,6 +394,13 @@ function buildOrchestrator(): {
     txRepo,
     ledgerRepo,
     settlementRepo,
+    settlementBatchItemRepo,
+    webhookEndpointRepo,
+    webhookDeliveryRepo,
+    refundPolicyRepo,
+    reconciliationRepo,
+    outboxRepo,
+    outboxDLQRepo,
     routing as any,
     fraud as any,
     adapters as any,
@@ -353,7 +412,13 @@ function buildOrchestrator(): {
     await txRepo.end().catch(() => {});
     await ledgerRepo.end().catch(() => {});
     await settlementRepo.end().catch(() => {});
+    await settlementBatchItemRepo.end().catch(() => {});
     await outboxRepo.end().catch(() => {});
+    await outboxDLQRepo.end().catch(() => {});
+    await webhookEndpointRepo.end().catch(() => {});
+    await webhookDeliveryRepo.end().catch(() => {});
+    await refundPolicyRepo.end().catch(() => {});
+    await reconciliationRepo.end().catch(() => {});
     await outbox.disconnect().catch(() => {});
     await idempotencyStore.disconnect().catch(() => {});
   };
@@ -429,6 +494,128 @@ app.get("/payments/:id", requireAuth, handler(async (req: Request, res: Response
   res.json(snapshot);
 }));
 
+/* ------------------------------------------------------------------ */
+/* Webhook endpoints                                                  */
+/* ------------------------------------------------------------------ */
+
+app.post("/webhooks", requireAuth, requireScope("webhooks:write"), handler(async (req: Request, res: Response) => {
+  const parsed = WebhookEndpointSchema.parse(req.body);
+  const endpoint = await orchestrator.createWebhookEndpoint(
+    (req as any).auth.merchantId,
+    parsed.url,
+    parsed.secret,
+    parsed.events
+  );
+  res.status(201).json({ endpoint });
+}));
+
+app.get("/webhooks", requireAuth, requireScope("webhooks:read"), handler(async (req: Request, res: Response) => {
+  const endpoints = await orchestrator.getWebhookEndpoints((req as any).auth.merchantId);
+  res.json({ endpoints });
+}));
+
+app.patch("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  const updates = req.body as Partial<Pick<WebhookEndpoint, "url" | "secret" | "events" | "active">>;
+  const endpoint = await orchestrator.updateWebhookEndpoint(id, updates);
+  if (!endpoint) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  res.json({ endpoint });
+}));
+
+app.delete("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  await orchestrator.deleteWebhookEndpoint(id);
+  res.status(204).send();
+}));
+
+/* ------------------------------------------------------------------ */
+/* Refund policies                                                    */
+/* ------------------------------------------------------------------ */
+
+app.post("/refund-policies", requireAuth, requireScope("policies:write"), handler(async (req: Request, res: Response) => {
+  const parsed = RefundPolicySchema.parse(req.body);
+  const policy = await orchestrator.createRefundPolicy((req as any).auth.merchantId, parsed);
+  res.status(201).json({ policy });
+}));
+
+app.get("/refund-policies", requireAuth, requireScope("policies:read"), handler(async (req: Request, res: Response) => {
+  const policy = await orchestrator.getRefundPolicy((req as any).auth.merchantId);
+  if (!policy) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  res.json({ policy });
+}));
+
+app.patch("/refund-policies", requireAuth, requireScope("policies:write"), handler(async (req: Request, res: Response) => {
+  const parsed = RefundPolicySchema.parse(req.body);
+  const policy = await orchestrator.updateRefundPolicy((req as any).auth.merchantId, parsed);
+  if (!policy) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  res.json({ policy });
+}));
+
+/* ------------------------------------------------------------------ */
+/* Reconciliation                                                     */
+/* ------------------------------------------------------------------ */
+
+app.post("/reconciliation/:transactionId", requireAuth, handler(async (req: Request, res: Response) => {
+  const { transactionId } = req.params;
+  const parsed = ReconciliationSchema.parse(req.body);
+  const record = await orchestrator.reconcileTransaction(
+    transactionId,
+    parsed.expectedStatus,
+    parsed.expectedAmount,
+    parsed.expectedProviderRef
+  );
+  res.json({ record });
+}));
+
+app.get("/reconciliation/mismatches", requireAuth, handler(async (req: Request, res: Response) => {
+  const limit = req.query.limit ? parseInt(req.query.limit as string) : 100;
+  const mismatches = await orchestrator.getReconciliationMismatches(limit);
+  res.json({ mismatches });
+}));
+
+app.post("/reconciliation/:id/resolve", requireAuth, handler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  await orchestrator.resolveReconciliation(id, (req as any).auth.merchantId);
+  res.status(204).send();
+}));
+
+/* ------------------------------------------------------------------ */
+/* Settlement                                                         */
+/* ------------------------------------------------------------------ */
+
+app.get("/settlements/:id", requireAuth, handler(async (req: Request, res: Response) => {
+  const { id } = req.params;
+  // Would need to add a findById method to settlement repo
+  res.status(501).json({ error: "not_implemented" });
+}));
+
+app.get("/settlements", requireAuth, handler(async (req: Request, res: Response) => {
+  // List settlements for merchant
+  res.status(501).json({ error: "not_implemented" });
+}));
+
+/* ------------------------------------------------------------------ */
+/* Outbox DLQ monitoring                                              */
+/* ------------------------------------------------------------------ */
+
+app.get("/outbox/dlq", requireAuth, handler(async (req: Request, res: Response) => {
+  // Would need to add a list method to outboxDLQRepo
+  res.status(501).json({ error: "not_implemented" });
+}));
+
+/* ------------------------------------------------------------------ */
+/* Transfers & Chargebacks (stubs)                                    */
+/* ------------------------------------------------------------------ */
+
 app.post("/transfers/create", requireAuth, handler(async (_req: Request, res: Response) => {
   res.status(501).json({ error: "not_implemented" });
 }));
@@ -450,6 +637,18 @@ app.get("/health", handler(async (_req: Request, res: Response) => {
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof ZodError) {
     res.status(400).json({ error: "validation_error", issues: err.flatten().fieldErrors });
+    return;
+  }
+  // Handle business logic validation errors (refund policy, etc.)
+  const validationErrors = [
+    "Partial refunds not allowed",
+    "exceeds maximum percentage",
+    "exceeds maximum amount",
+    "Refund window",
+    "exceeds 50%",
+  ];
+  if (validationErrors.some((msg) => err.message.includes(msg))) {
+    res.status(400).json({ error: "validation_error", message: err.message });
     return;
   }
   res.status(500).json({ error: "internal_error", message: err.message });

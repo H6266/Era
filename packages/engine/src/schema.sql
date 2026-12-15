@@ -54,11 +54,30 @@ CREATE TABLE IF NOT EXISTS settlement_batches (
   total_amount BIGINT NOT NULL,
   transaction_count INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL CHECK (status IN ('open','settled','paid')) DEFAULT 'open',
+  settlement_type TEXT NOT NULL CHECK (settlement_type IN ('t1', 'instant', 'split')) DEFAULT 't1',
+  schedule_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   paid_at TIMESTAMPTZ
 );
 
 CREATE INDEX IF NOT EXISTS idx_settlement_merchant ON settlement_batches(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_settlement_schedule ON settlement_batches(schedule_at, status);
+
+-- Settlement batch items for split settlements
+CREATE TABLE IF NOT EXISTS settlement_batch_items (
+  id TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL REFERENCES settlement_batches(id) ON DELETE CASCADE,
+  transaction_id TEXT NOT NULL,
+  merchant_id TEXT NOT NULL,
+  amount BIGINT NOT NULL,
+  currency TEXT NOT NULL,
+  net_amount BIGINT NOT NULL, -- amount after fees
+  fee_amount BIGINT NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_settlement_items_batch ON settlement_batch_items(batch_id);
+CREATE INDEX IF NOT EXISTS idx_settlement_items_transaction ON settlement_batch_items(transaction_id);
 
 -- Idempotency records live in Redis (see idempotency.ts). This table is a
 -- durable fallback if you prefer PostgreSQL-backed idempotency.
@@ -86,3 +105,84 @@ CREATE TABLE IF NOT EXISTS outbox (
 
 CREATE INDEX IF NOT EXISTS idx_outbox_status_topic ON outbox(status, topic);
 CREATE INDEX IF NOT EXISTS idx_outbox_created_at ON outbox(created_at ASC);
+
+-- Dead letter queue for outbox entries that exceed max retries
+CREATE TABLE IF NOT EXISTS outbox_dlq (
+  id TEXT PRIMARY KEY,
+  original_outbox_id TEXT NOT NULL,
+  topic TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  attempts INTEGER NOT NULL,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  moved_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_dlq_created ON outbox_dlq(moved_at DESC);
+
+-- Webhook endpoints for merchant webhook delivery
+CREATE TABLE IF NOT EXISTS webhook_endpoints (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  secret TEXT NOT NULL, -- HMAC signing secret
+  events TEXT[] NOT NULL, -- array of event types to subscribe to
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_merchant ON webhook_endpoints(merchant_id);
+
+-- Webhook delivery attempts with retry logic
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id TEXT PRIMARY KEY,
+  endpoint_id TEXT NOT NULL REFERENCES webhook_endpoints(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  signature TEXT NOT NULL, -- HMAC-SHA256 signature
+  status TEXT NOT NULL CHECK (status IN ('pending','delivered','failed','dead')) DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  response_code INTEGER,
+  response_body TEXT,
+  scheduled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  delivered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_scheduled ON webhook_deliveries(scheduled_at, status);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint ON webhook_deliveries(endpoint_id, created_at DESC);
+
+-- Merchant refund limits and policies
+CREATE TABLE IF NOT EXISTS refund_policies (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL UNIQUE,
+  max_refund_percentage INTEGER NOT NULL DEFAULT 100, -- max % of original amount that can be refunded
+  max_refund_amount BIGINT, -- absolute cap in minor units (optional)
+  allow_partial_refunds BOOLEAN NOT NULL DEFAULT TRUE,
+  refund_window_days INTEGER NOT NULL DEFAULT 180, -- days after capture to allow refund
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_refund_policy_merchant ON refund_policies(merchant_id);
+
+-- Reconciliation records for financial audit
+CREATE TABLE IF NOT EXISTS reconciliation_records (
+  id TEXT PRIMARY KEY,
+  transaction_id TEXT NOT NULL,
+  expected_status TEXT NOT NULL,
+  actual_status TEXT NOT NULL,
+  expected_amount BIGINT NOT NULL,
+  actual_amount BIGINT NOT NULL,
+  expected_provider_ref TEXT,
+  actual_provider_ref TEXT,
+  status TEXT NOT NULL CHECK (status IN ('matched','mismatched','resolved','ignored')) DEFAULT 'mismatched',
+  resolved_by TEXT,
+  resolved_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_reconciliation_txn ON reconciliation_records(transaction_id);
+CREATE INDEX IF NOT EXISTS idx_reconciliation_status ON reconciliation_records(status);

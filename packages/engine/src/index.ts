@@ -21,6 +21,13 @@ export type {
   FraudDecision,
   IdempotencyRecord,
   OutboxEntry,
+  WebhookEndpoint,
+  WebhookDelivery,
+  RefundPolicy,
+  ReconciliationRecord,
+  SettlementBatch,
+  SettlementBatchItem,
+  SettlementType,
 } from "./types.js";
 
 export {
@@ -41,13 +48,24 @@ export type {
   LedgerRepository,
   SettlementRepository,
   OutboxRepository,
-  SettlementBatch,
+  SettlementBatchItemRepository,
+  WebhookEndpointRepository,
+  WebhookDeliveryRepository,
+  RefundPolicyRepository,
+  ReconciliationRepository,
+  OutboxDLQRepository,
 } from "./repository.js";
 export {
   PostgresTransactionRepository,
   PostgresLedgerRepository,
   PostgresSettlementRepository,
   PostgresOutboxRepository,
+  PostgresSettlementBatchItemRepository,
+  PostgresWebhookEndpointRepository,
+  PostgresWebhookDeliveryRepository,
+  PostgresRefundPolicyRepository,
+  PostgresReconciliationRepository,
+  PostgresOutboxDLQRepository,
 } from "./repository.js";
 
 export { SandboxCardAdapter } from "./sandbox-adapter.js";

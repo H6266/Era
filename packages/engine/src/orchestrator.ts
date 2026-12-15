@@ -17,10 +17,30 @@ import type {
   FraudDecision,
   Money,
   LedgerEntry,
+  SettlementBatch,
+  SettlementBatchItem,
+  SettlementType,
+  WebhookEndpoint,
+  WebhookDelivery,
+  RefundPolicy,
+  ReconciliationRecord,
+  OutboxEntry,
 } from "./types.js";
 import { canTransition, transition, isTerminal, applyProviderResult, type TransactionSnapshot } from "./state-machine.js";
 import { IdempotencyManager } from "./idempotency.js";
-import type { TransactionRepository, TransactionRow, LedgerRepository, SettlementRepository, SettlementBatch } from "./repository.js";
+import type {
+  TransactionRepository,
+  TransactionRow,
+  LedgerRepository,
+  SettlementRepository,
+  SettlementBatchItemRepository,
+  WebhookEndpointRepository,
+  WebhookDeliveryRepository,
+  RefundPolicyRepository,
+  ReconciliationRepository,
+  OutboxRepository,
+  OutboxDLQRepository,
+} from "./repository.js";
 
 /* ------------------------------------------------------------------ */
 /* Ports / Interfaces                                                 */
@@ -49,6 +69,19 @@ export interface EventPublisher {
 }
 
 /* ------------------------------------------------------------------ */
+/* Internal types                                                     */
+/* ------------------------------------------------------------------ */
+
+interface LedgerOperation {
+  transactionId: string;
+  account: string;
+  credit: number;
+  debit: number;
+  currency: Currency;
+  reference: string;
+}
+
+/* ------------------------------------------------------------------ */
 /* Orchestrator                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -57,6 +90,13 @@ export class PaymentOrchestrator {
     private readonly txRepo: TransactionRepository,
     private readonly ledgerRepo: LedgerRepository,
     private readonly settlementRepo: SettlementRepository,
+    private readonly settlementBatchItemRepo: SettlementBatchItemRepository,
+    private readonly webhookEndpointRepo: WebhookEndpointRepository,
+    private readonly webhookDeliveryRepo: WebhookDeliveryRepository,
+    private readonly refundPolicyRepo: RefundPolicyRepository,
+    private readonly reconciliationRepo: ReconciliationRepository,
+    private readonly outboxRepo: OutboxRepository,
+    private readonly outboxDLQRepo: OutboxDLQRepository,
     private readonly routing: RoutingEngine,
     private readonly fraud: FraudEngine,
     private readonly adapters: Map<Channel, ChannelAdapter>,
@@ -228,23 +268,28 @@ export class PaymentOrchestrator {
       captured_at: result.capturedAt ?? new Date().toISOString(),
     } as any);
 
-    // Ledger: debit merchant, credit settlement account
-    await this.ledgerRepo.create({
-      transactionId,
-      account: `merchant:${row.merchant_id}`,
-      credit: 0,
-      debit: amount,
-      currency: row.currency as Currency,
-      reference: `capture:${transactionId}`,
-    });
-    await this.ledgerRepo.create({
-      transactionId,
-      account: `settlement:${row.currency}`,
-      credit: amount,
-      debit: 0,
-      currency: row.currency as Currency,
-      reference: `capture:${transactionId}`,
-    });
+    // Atomic ledger entries for capture
+    await this.writeLedgerAtomically([
+      {
+        transactionId,
+        account: `merchant:${row.merchant_id}`,
+        credit: 0,
+        debit: amount,
+        currency: row.currency as Currency,
+        reference: `capture:${transactionId}`,
+      },
+      {
+        transactionId,
+        account: `settlement:${row.currency}`,
+        credit: amount,
+        debit: 0,
+        currency: row.currency as Currency,
+        reference: `capture:${transactionId}`,
+      },
+    ]);
+
+    // Schedule settlement based on merchant policy
+    await this.scheduleSettlement(row, amount);
 
     await this.events.publish("payment.captured", { transactionId, amount });
 
@@ -252,12 +297,18 @@ export class PaymentOrchestrator {
   }
 
   /* -------------------------------------------------------------- */
-  /* 4. Refund                                                        */
+  /* 4. Refund with policy validation                                 */
   /* -------------------------------------------------------------- */
 
   async refund(transactionId: string, amount: number): Promise<PaymentResult> {
     const row = await this.txRepo.findById(transactionId);
     if (!row) throw new Error(`Transaction not found: ${transactionId}`);
+
+    // Validate against refund policy
+    const policy = await this.refundPolicyRepo.findByMerchant(row.merchant_id);
+    if (policy) {
+      await this.validateRefundPolicy(row, amount, policy);
+    }
 
     const adapter = this.adapters.get(row.channel as Channel);
     if (!adapter) throw new Error(`No adapter for channel ${row.channel}`);
@@ -271,23 +322,28 @@ export class PaymentOrchestrator {
       provider_reference: result.providerReference,
     } as any);
 
-    // Ledger reversal
-    await this.ledgerRepo.create({
-      transactionId,
-      account: `settlement:${row.currency}`,
-      credit: 0,
-      debit: amount,
-      currency: row.currency as Currency,
-      reference: `refund:${transactionId}`,
-    });
-    await this.ledgerRepo.create({
-      transactionId,
-      account: `merchant:${row.merchant_id}`,
-      credit: amount,
-      debit: 0,
-      currency: row.currency as Currency,
-      reference: `refund:${transactionId}`,
-    });
+    // Atomic ledger reversal
+    await this.writeLedgerAtomically([
+      {
+        transactionId,
+        account: `settlement:${row.currency}`,
+        credit: 0,
+        debit: amount,
+        currency: row.currency as Currency,
+        reference: `refund:${transactionId}`,
+      },
+      {
+        transactionId,
+        account: `merchant:${row.merchant_id}`,
+        credit: amount,
+        debit: 0,
+        currency: row.currency as Currency,
+        reference: `refund:${transactionId}`,
+      },
+    ]);
+
+    // Queue reconciliation
+    await this.queueReconciliation(transactionId);
 
     await this.events.publish("payment.refunded", { transactionId, amount, status: next });
 
@@ -321,8 +377,238 @@ export class PaymentOrchestrator {
   }
 
   /* -------------------------------------------------------------- */
+  /* 7. Webhook endpoint management                                   */
+  /* -------------------------------------------------------------- */
+
+  async createWebhookEndpoint(
+    merchantId: string,
+    url: string,
+    secret: string,
+    events: string[]
+  ): Promise<WebhookEndpoint> {
+    return this.webhookEndpointRepo.create({
+      merchantId,
+      url,
+      secret,
+      events,
+      active: true,
+    });
+  }
+
+  async getWebhookEndpoints(merchantId: string): Promise<WebhookEndpoint[]> {
+    return this.webhookEndpointRepo.findByMerchant(merchantId);
+  }
+
+  async updateWebhookEndpoint(
+    id: string,
+    updates: Partial<Pick<WebhookEndpoint, "url" | "secret" | "events" | "active">>
+  ): Promise<WebhookEndpoint | null> {
+    return this.webhookEndpointRepo.update(id, updates);
+  }
+
+  async deleteWebhookEndpoint(id: string): Promise<void> {
+    return this.webhookEndpointRepo.delete(id);
+  }
+
+  /* -------------------------------------------------------------- */
+  /* 8. Refund policy management                                      */
+  /* -------------------------------------------------------------- */
+
+  async createRefundPolicy(
+    merchantId: string,
+    policy: Partial<Pick<RefundPolicy, "maxRefundPercentage" | "maxRefundAmount" | "allowPartialRefunds" | "refundWindowDays">>
+  ): Promise<RefundPolicy> {
+    return this.refundPolicyRepo.create({
+      merchantId,
+      maxRefundPercentage: policy.maxRefundPercentage ?? 100,
+      maxRefundAmount: policy.maxRefundAmount,
+      allowPartialRefunds: policy.allowPartialRefunds ?? true,
+      refundWindowDays: policy.refundWindowDays ?? 180,
+    });
+  }
+
+  async getRefundPolicy(merchantId: string): Promise<RefundPolicy | null> {
+    return this.refundPolicyRepo.findByMerchant(merchantId);
+  }
+
+  async updateRefundPolicy(
+    merchantId: string,
+    updates: Partial<Pick<RefundPolicy, "maxRefundPercentage" | "maxRefundAmount" | "allowPartialRefunds" | "refundWindowDays">>
+  ): Promise<RefundPolicy | null> {
+    return this.refundPolicyRepo.update(merchantId, updates);
+  }
+
+  /* -------------------------------------------------------------- */
+  /* 9. Reconciliation                                                */
+  /* -------------------------------------------------------------- */
+
+  async reconcileTransaction(
+    transactionId: string,
+    expectedStatus: TransactionStatus,
+    expectedAmount: number,
+    expectedProviderRef?: string
+  ): Promise<ReconciliationRecord> {
+    const row = await this.txRepo.findById(transactionId);
+    if (!row) throw new Error(`Transaction not found: ${transactionId}`);
+
+    const actualStatus = row.status as TransactionStatus;
+    const actualAmount = row.amount;
+    const actualProviderRef = row.provider_reference;
+
+    const statusMatch = expectedStatus === actualStatus;
+    const amountMatch = expectedAmount === actualAmount;
+    const refMatch = !expectedProviderRef || expectedProviderRef === actualProviderRef;
+
+    const status = statusMatch && amountMatch && refMatch ? "matched" : "mismatched";
+
+    const record = await this.reconciliationRepo.create({
+      transactionId,
+      expectedStatus,
+      actualStatus,
+      expectedAmount,
+      actualAmount,
+      expectedProviderRef,
+      actualProviderRef,
+      status,
+    });
+
+    if (status === "mismatched") {
+      await this.events.publish("reconciliation.mismatched", { transactionId, record });
+    }
+
+    return record;
+  }
+
+  async getReconciliationMismatches(limit = 100): Promise<ReconciliationRecord[]> {
+    return this.reconciliationRepo.findMismatched(limit);
+  }
+
+  async resolveReconciliation(id: string, resolvedBy: string): Promise<void> {
+    return this.reconciliationRepo.markResolved(id, resolvedBy);
+  }
+
+  /* -------------------------------------------------------------- */
+  /* 10. Outbox with DLQ handling                                     */
+  /* -------------------------------------------------------------- */
+
+  async publishOutboxEvents(maxRetries = 5): Promise<void> {
+    const pending = await this.outboxRepo.listPending(100);
+    for (const entry of pending) {
+      try {
+        await this.events.publish(entry.topic, entry.payload);
+        await this.outboxRepo.markPublished(entry.id);
+      } catch (err) {
+        await this.outboxRepo.markFailed(entry.id, err instanceof Error ? err.message : String(err));
+        if (entry.attempts + 1 >= maxRetries) {
+          await this.outboxDLQRepo.moveToDLQ(entry, err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
+  }
+
+  /* -------------------------------------------------------------- */
   /* Helpers                                                        */
-/* -------------------------------------------------------------- */
+  /* -------------------------------------------------------------- */
+
+  private async writeLedgerAtomically(operations: LedgerOperation[]): Promise<void> {
+    // Validate double-entry balance: sum of credits must equal sum of debits per currency
+    const byCurrency = new Map<Currency, { credit: number; debit: number }>();
+    for (const op of operations) {
+      const entry = byCurrency.get(op.currency) ?? { credit: 0, debit: 0 };
+      entry.credit += op.credit;
+      entry.debit += op.debit;
+      byCurrency.set(op.currency, entry);
+    }
+    for (const [, totals] of byCurrency) {
+      if (totals.credit !== totals.debit) {
+        throw new Error(`Ledger imbalance: credit ${totals.credit} != debit ${totals.debit}`);
+      }
+    }
+
+    // Write all entries
+    for (const op of operations) {
+      await this.ledgerRepo.create(op);
+    }
+  }
+
+  private async scheduleSettlement(row: TransactionRow, amount: number): Promise<void> {
+    // Determine settlement type from merchant config (default T+1)
+    const settlementType = "t1" as SettlementType; // Could be configured per merchant
+    const scheduleAt = new Date();
+    switch (settlementType) {
+      case "instant":
+        // Immediate
+        break;
+      case "t1":
+        scheduleAt.setDate(scheduleAt.getDate() + 1);
+        scheduleAt.setHours(0, 0, 0, 0);
+        break;
+      case "split":
+        // Handled separately
+        break;
+      default:
+        const _exhaustive: never = settlementType;
+        break;
+    }
+
+    const batch = await this.settlementRepo.create({
+      merchantId: row.merchant_id,
+      currency: row.currency as Currency,
+      totalAmount: amount,
+      transactionCount: 1,
+      status: "open",
+      settlementType,
+      scheduleAt: scheduleAt.toISOString(),
+    });
+
+    await this.settlementBatchItemRepo.create({
+      batchId: batch.id,
+      transactionId: row.id,
+      merchantId: row.merchant_id,
+      amount,
+      currency: row.currency as Currency,
+      netAmount: amount, // Would deduct fees in real implementation
+      feeAmount: 0,
+    });
+
+    await this.events.publish("settlement.scheduled", { batchId: batch.id, transactionId: row.id });
+  }
+
+  private async queueReconciliation(transactionId: string): Promise<void> {
+    await this.events.publish("reconciliation.queued", { transactionId });
+  }
+
+  private async validateRefundPolicy(
+    row: TransactionRow,
+    amount: number,
+    policy: RefundPolicy
+  ): Promise<void> {
+    // Check partial refunds allowed
+    const isPartial = amount < row.amount;
+    if (isPartial && !policy.allowPartialRefunds) {
+      throw new Error("Partial refunds not allowed for this merchant");
+    }
+
+    // Check max refund percentage
+    const percentage = (amount / row.amount) * 100;
+    if (percentage > policy.maxRefundPercentage) {
+      throw new Error(`Refund exceeds maximum percentage of ${policy.maxRefundPercentage}%`);
+    }
+
+    // Check max refund amount
+    if (policy.maxRefundAmount && amount > policy.maxRefundAmount) {
+      throw new Error(`Refund exceeds maximum amount of ${policy.maxRefundAmount}`);
+    }
+
+    // Check refund window (would need captured_at timestamp)
+    if (row.captured_at) {
+      const capturedAt = new Date(row.captured_at);
+      const windowEnd = new Date(capturedAt.getTime() + policy.refundWindowDays * 24 * 60 * 60 * 1000);
+      if (new Date() > windowEnd) {
+        throw new Error(`Refund window of ${policy.refundWindowDays} days has expired`);
+      }
+    }
+  }
 
   private rowToResult(row: TransactionRow): PaymentResult {
     return {
