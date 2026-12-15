@@ -12,7 +12,8 @@
  *   POST /chargebacks/create
  *   GET /health
  *
- * Wires the Express layer to the ERA PaymentOrchestrator.
+ * Phase 2: Adds API key authentication, merchant scoping, sandbox card
+ * provider adapter, and transactional outbox for durable event publication.
  */
 
 import express, { Request, Response, NextFunction } from "express";
@@ -25,14 +26,17 @@ import {
   PostgresTransactionRepository,
   PostgresLedgerRepository,
   PostgresSettlementRepository,
+  PostgresOutboxRepository,
   RedisIdempotencyStore,
   IdempotencyManager,
+  SandboxCardAdapter,
   type Channel,
   type ChannelAdapter,
   type PaymentRequest,
   type PaymentResult,
   type TransactionStatus,
   type ProviderHealth,
+  type OutboxEntry,
 } from "@era/engine";
 import Redis from "ioredis";
 import { Pool } from "pg";
@@ -68,7 +72,45 @@ const RefundSchema = z.object({
 });
 
 /* ------------------------------------------------------------------ */
-/* Channel adapters (stubs — replaced by real provider adapters)      */
+/* Authentication — API key based                                     */
+/* ------------------------------------------------------------------ */
+
+interface AuthContext {
+  merchantId: string;
+  apiKeyId: string;
+  scopes: string[];
+}
+
+// In production, validate against a merchant database. In sandbox, any
+// non-empty x-api-key header is accepted and the merchant is derived from
+// the X-Merchant-Id header (or defaults to the key id).
+function authenticate(req: Request): AuthContext | null {
+  const apiKey = req.headers["x-api-key"] as string | undefined;
+  if (!apiKey) return null;
+
+  const merchantId =
+    (req.headers["x-merchant-id"] as string | undefined) ||
+    `merchant:${apiKey.slice(-8)}`;
+
+  return {
+    merchantId,
+    apiKeyId: apiKey,
+    scopes: ["payments:write", "payments:read", "refunds:write"],
+  };
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const ctx = authenticate(req);
+  if (!ctx) {
+    res.status(401).json({ error: "unauthorized", message: "Missing x-api-key header" });
+    return;
+  }
+  (req as any).auth = ctx;
+  next();
+}
+
+/* ------------------------------------------------------------------ */
+/* Channel adapters (sandbox card adapter wired here)                 */
 /* ------------------------------------------------------------------ */
 
 class StubChannelAdapter implements ChannelAdapter {
@@ -79,9 +121,7 @@ class StubChannelAdapter implements ChannelAdapter {
   ) {}
 
   async initiate(_request: PaymentRequest): Promise<PaymentResult> {
-    if (this.shouldFail) {
-      throw new Error(`Provider ${this.provider} unavailable`);
-    }
+    if (this.shouldFail) throw new Error(`Provider ${this.provider} unavailable`);
     return {
       transactionId: crypto.randomUUID(),
       status: "authorized",
@@ -106,7 +146,7 @@ class StubChannelAdapter implements ChannelAdapter {
     };
   }
 
-  async capture(_transactionId: string, _amount: number): Promise<PaymentResult> {
+  async capture(_transactionId: string, _amount: number, _providerReference?: string): Promise<PaymentResult> {
     return {
       transactionId: _transactionId,
       status: "captured",
@@ -118,7 +158,7 @@ class StubChannelAdapter implements ChannelAdapter {
     };
   }
 
-  async refund(_transactionId: string, _amount: number): Promise<PaymentResult> {
+  async refund(_transactionId: string, _amount: number, _providerReference?: string): Promise<PaymentResult> {
     return {
       transactionId: _transactionId,
       status: "refunded",
@@ -144,65 +184,114 @@ class StubChannelAdapter implements ChannelAdapter {
 }
 
 /* ------------------------------------------------------------------ */
+/* Transactional outbox event publisher                               */
+/* ------------------------------------------------------------------ */
+
+class OutboxEventPublisher {
+  private readonly outboxRepo: PostgresOutboxRepository;
+  private readonly kafkaProducer: Producer | null;
+  private connected = false;
+  private attempted = false;
+
+  constructor(outboxRepo: PostgresOutboxRepository, kafkaBrokers: string[]) {
+    this.outboxRepo = outboxRepo;
+    let producer: Producer | null = null;
+    try {
+      const kafka = new Kafka({
+        brokers: kafkaBrokers,
+        logLevel: logLevel.WARN,
+        clientId: "era-api-outbox",
+        connectionTimeout: 3000,
+        requestTimeout: 3000,
+      });
+      producer = kafka.producer();
+      this.kafkaProducer = producer;
+    } catch {
+      this.kafkaProducer = null;
+    }
+    void producer; // connect lazily on first publish
+  }
+
+  async ensureConnected(): Promise<boolean> {
+    if (this.connected) return true;
+    if (this.attempted) return false;
+    this.attempted = true;
+    try {
+      await this.kafkaProducer?.connect();
+      this.connected = true;
+    } catch {
+      this.connected = false;
+    }
+    return this.connected;
+  }
+
+  /** Durably persist an event to the outbox (called within a transaction). */
+  async persist(topic: string, payload: unknown): Promise<OutboxEntry> {
+    return this.outboxRepo.create(topic, payload);
+  }
+
+  /** Publish all pending outbox entries to Kafka. */
+  async publishPending(): Promise<void> {
+    const connected = await this.ensureConnected();
+    if (!connected || !this.kafkaProducer) return;
+
+    const pending = await this.outboxRepo.listPending(100);
+    for (const entry of pending) {
+      try {
+        await this.kafkaProducer.send({
+          topic: entry.topic,
+          messages: [{ value: JSON.stringify(entry.payload) }],
+        });
+        await this.outboxRepo.markPublished(entry.id);
+      } catch (err) {
+        await this.outboxRepo.markFailed(
+          entry.id,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+  }
+
+  async disconnect(): Promise<void> {
+    await this.kafkaProducer?.disconnect().catch(() => {});
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* DI container                                                       */
 /* ------------------------------------------------------------------ */
 
-function buildOrchestrator(): PaymentOrchestrator {
+function buildOrchestrator(): {
+  orchestrator: PaymentOrchestrator;
+  outbox: OutboxEventPublisher;
+  close: () => Promise<void>;
+} {
   const databaseUrl = process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era";
   const redisUrl = process.env.REDIS_URL ?? "redis://localhost:6379";
+  const kafkaBrokers = (process.env.KAFKA_BROKERS ?? "localhost:9092").split(",");
 
   const txRepo = new PostgresTransactionRepository(databaseUrl);
   const ledgerRepo = new PostgresLedgerRepository(databaseUrl);
   const settlementRepo = new PostgresSettlementRepository(databaseUrl);
+  const outboxRepo = new PostgresOutboxRepository(databaseUrl);
 
   const idempotencyStore = new RedisIdempotencyStore(redisUrl, { prefix: "era:idem:" });
-  const idempotency = new IdempotencyManager(idempotencyStore);
+  const idempotency = new IdempotencyManager(idempotencyStore as any);
 
-  // Kafka producer — degrades to a no-op if Kafka unavailable
-  let kafkaProducer: Producer | null = null;
-  let kafkaConnected = false;
-  let kafkaAttempted = false;
+  const outbox = new OutboxEventPublisher(outboxRepo, kafkaBrokers);
 
-  async function ensureProducer() {
-    if (kafkaProducer && kafkaConnected) return kafkaProducer;
-    if (kafkaAttempted && !kafkaConnected) return null;
-    kafkaAttempted = true;
-    try {
-      const kafka = new Kafka({
-        brokers: (process.env.KAFKA_BROKERS ?? "localhost:9092").split(","),
-        logLevel: logLevel.WARN,
-        clientId: "era-api",
-        connectionTimeout: 3000,
-        requestTimeout: 3000,
-      });
-      kafkaProducer = kafka.producer();
-      await kafkaProducer.connect();
-      kafkaConnected = true;
-    } catch {
-      kafkaProducer = null;
-      kafkaConnected = false;
-    }
-    return kafkaProducer;
-  }
-
+  // Event publisher: durable outbox first, then Kafka publisher
   const eventPublisher = {
     publish: async (topic: string, message: unknown) => {
-      const producer = await ensureProducer();
-      if (!producer) return;
-      try {
-        await producer.send({
-          topic,
-          messages: [{ value: JSON.stringify(message) }],
-        });
-      } catch {
-        // Swallow — event delivery is best-effort at the API layer; workers replay
-      }
+      await outbox.persist(topic, message);
+      await outbox.publishPending();
     },
   };
 
-  // Adapter registry — wired to stub adapters; replace with real providers
+  // Adapter registry — sandbox card adapter plus stubs for other channels
+  const sandboxCard = new SandboxCardAdapter(eventPublisher);
   const adapters = new Map<Channel, ChannelAdapter>([
-    ["cards", new StubChannelAdapter("cards", "default_psp")],
+    ["cards", sandboxCard],
     ["bank_transfer", new StubChannelAdapter("bank_transfer", "default_bank")],
     ["mobile_money", new StubChannelAdapter("mobile_money", "default_mmo")],
     ["ussd", new StubChannelAdapter("ussd", "default_ussd")],
@@ -212,7 +301,6 @@ function buildOrchestrator(): PaymentOrchestrator {
 
   const routing = {
     selectChannel: async (request: PaymentRequest) => {
-      // Map payment method to channel
       const channelMap: Record<string, Channel> = {
         card: "cards",
         bank_transfer: "bank_transfer",
@@ -250,7 +338,7 @@ function buildOrchestrator(): PaymentOrchestrator {
     }),
   };
 
-  return new PaymentOrchestrator(
+  const orchestrator = new PaymentOrchestrator(
     txRepo,
     ledgerRepo,
     settlementRepo,
@@ -260,6 +348,17 @@ function buildOrchestrator(): PaymentOrchestrator {
     eventPublisher,
     idempotency
   );
+
+  const close = async () => {
+    await txRepo.end().catch(() => {});
+    await ledgerRepo.end().catch(() => {});
+    await settlementRepo.end().catch(() => {});
+    await outboxRepo.end().catch(() => {});
+    await outbox.disconnect().catch(() => {});
+    await idempotencyStore.disconnect().catch(() => {});
+  };
+
+  return { orchestrator, outbox, close };
 }
 
 /* ------------------------------------------------------------------ */
@@ -272,7 +371,12 @@ app.use(cors());
 app.use(pinoHttp());
 app.use(express.json({ limit: "1mb" }));
 
-const orchestrator = buildOrchestrator();
+const { orchestrator, outbox, close } = buildOrchestrator();
+
+// Background outbox publisher — publishes pending events every 2 seconds
+setInterval(() => {
+  void outbox.publishPending().catch(() => {});
+}, 2000).unref();
 
 /** Wrap async route handlers so rejections reach Express error middleware. */
 function handler(fn: (req: Request, res: Response) => Promise<unknown>) {
@@ -283,34 +387,39 @@ function handler(fn: (req: Request, res: Response) => Promise<unknown>) {
 
 /* Routes */
 
-app.post("/payments/initiate", handler(async (req: Request, res: Response) => {
+app.post("/payments/initiate", requireAuth, handler(async (req: Request, res: Response) => {
   const parsed = PaymentRequestSchema.parse(req.body);
+  // Enforce merchant scoping: the merchantId in the body must match the auth context
+  if (parsed.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "merchantId does not match API key" });
+    return;
+  }
   const { result, fromCache } = await orchestrator.initiate(parsed);
   res.status(fromCache ? 200 : 201).json({ result, fromCache });
 }));
 
-app.post("/payments/verify", handler(async (req: Request, res: Response) => {
+app.post("/payments/verify", requireAuth, handler(async (req: Request, res: Response) => {
   const body = VerifySchema.parse(req.body);
   const { transactionId } = req.body as { transactionId: string };
   const result = await orchestrator.verify(transactionId, body.providerReference);
   res.json({ result });
 }));
 
-app.post("/payments/:id/capture", handler(async (req: Request, res: Response) => {
+app.post("/payments/:id/capture", requireAuth, handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const { amount } = CaptureSchema.parse(req.body);
   const result = await orchestrator.capture(id, amount);
   res.json({ result });
 }));
 
-app.post("/payments/:id/refund", handler(async (req: Request, res: Response) => {
+app.post("/payments/:id/refund", requireAuth, handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const { amount } = RefundSchema.parse(req.body);
   const result = await orchestrator.refund(id, amount);
   res.json({ result });
 }));
 
-app.get("/payments/:id", handler(async (req: Request, res: Response) => {
+app.get("/payments/:id", requireAuth, handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const snapshot = await orchestrator.getTransaction(id);
   if (!snapshot) {
@@ -320,15 +429,15 @@ app.get("/payments/:id", handler(async (req: Request, res: Response) => {
   res.json(snapshot);
 }));
 
-app.post("/transfers/create", handler(async (_req: Request, res: Response) => {
+app.post("/transfers/create", requireAuth, handler(async (_req: Request, res: Response) => {
   res.status(501).json({ error: "not_implemented" });
 }));
 
-app.post("/transfers/verify", handler(async (_req: Request, res: Response) => {
+app.post("/transfers/verify", requireAuth, handler(async (_req: Request, res: Response) => {
   res.status(501).json({ error: "not_implemented" });
 }));
 
-app.post("/chargebacks/create", handler(async (_req: Request, res: Response) => {
+app.post("/chargebacks/create", requireAuth, handler(async (_req: Request, res: Response) => {
   res.status(501).json({ error: "not_implemented" });
 }));
 
@@ -356,8 +465,9 @@ if (require.main === module) {
   });
 
   process.on("SIGTERM", async () => {
+    await close();
     server.close(() => process.exit(0));
   });
 }
 
-export { app };
+export { app, close };

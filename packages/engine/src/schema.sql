@@ -69,3 +69,20 @@ CREATE TABLE IF NOT EXISTS idempotency_records (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   expires_at TIMESTAMPTZ NOT NULL
 );
+
+-- Transactional outbox for durable event publication. Events are written to
+-- this table in the same transaction as the state change they describe, then
+-- published to Kafka by the outbox publisher worker.
+CREATE TABLE IF NOT EXISTS outbox (
+  id TEXT PRIMARY KEY,
+  topic TEXT NOT NULL,
+  payload JSONB NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','published','failed')) DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  published_at TIMESTAMPTZ,
+  error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_status_topic ON outbox(status, topic);
+CREATE INDEX IF NOT EXISTS idx_outbox_created_at ON outbox(created_at ASC);

@@ -2,7 +2,8 @@
  * ERA Payment Engine — Public API
  *
  * Re-exports the domain model, state machine, idempotency layer, repositories,
- * and orchestrator. Everything a service needs to run the payment engine.
+ * sandbox adapter, transactional outbox, and orchestrator. Everything a service
+ * needs to run the payment engine.
  */
 
 export type {
@@ -19,6 +20,7 @@ export type {
   LedgerEntry,
   FraudDecision,
   IdempotencyRecord,
+  OutboxEntry,
 } from "./types.js";
 
 export {
@@ -38,12 +40,17 @@ export type {
   TransactionRow,
   LedgerRepository,
   SettlementRepository,
+  OutboxRepository,
+  SettlementBatch,
 } from "./repository.js";
 export {
   PostgresTransactionRepository,
   PostgresLedgerRepository,
   PostgresSettlementRepository,
+  PostgresOutboxRepository,
 } from "./repository.js";
+
+export { SandboxCardAdapter } from "./sandbox-adapter.js";
 
 export {
   PaymentOrchestrator,

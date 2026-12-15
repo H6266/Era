@@ -93,3 +93,14 @@ export interface IdempotencyRecord {
   createdAt: string;
   expiresAt: string;
 }
+
+export interface OutboxEntry {
+  id: string;
+  topic: string;
+  payload: unknown;
+  status: "pending" | "published" | "failed";
+  attempts: number;
+  createdAt: string;
+  publishedAt?: string;
+  error?: string;
+}

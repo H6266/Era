@@ -39,8 +39,8 @@ export interface ChannelAdapter {
   readonly provider: string;
   initiate(request: PaymentRequest): Promise<PaymentResult>;
   verify(transactionId: string, providerReference?: string): Promise<PaymentResult>;
-  capture(transactionId: string, amount: number): Promise<PaymentResult>;
-  refund(transactionId: string, amount: number): Promise<PaymentResult>;
+  capture(transactionId: string, amount: number, providerReference?: string): Promise<PaymentResult>;
+  refund(transactionId: string, amount: number, providerReference?: string): Promise<PaymentResult>;
   handleWebhook(payload: unknown): Promise<PaymentResult>;
 }
 
@@ -172,7 +172,7 @@ export class PaymentOrchestrator {
     const adapter = this.adapters.get(row.channel as Channel);
     if (!adapter) throw new Error(`No adapter for channel ${row.channel}`);
 
-    const result = await adapter.verify(transactionId, providerReference);
+    const result = await adapter.verify(transactionId, providerReference ?? row.provider_reference);
 
     const current = row.status as TransactionStatus;
     let next: TransactionStatus;
@@ -221,7 +221,7 @@ export class PaymentOrchestrator {
     const adapter = this.adapters.get(row.channel as Channel);
     if (!adapter) throw new Error(`No adapter for channel ${row.channel}`);
 
-    const result = await adapter.capture(transactionId, amount);
+    const result = await adapter.capture(transactionId, amount, row.provider_reference);
 
     await this.txRepo.updateStatus(transactionId, next, {
       provider_reference: result.providerReference,
@@ -259,14 +259,13 @@ export class PaymentOrchestrator {
     const row = await this.txRepo.findById(transactionId);
     if (!row) throw new Error(`Transaction not found: ${transactionId}`);
 
-    const current = row.status as TransactionStatus;
-    const isRefund = current === "refunded" || current === "partially_refunded";
-    const next = isRefund ? transition(transactionId, current, "partially_refunded") : transition(transactionId, current, "refunded");
-
     const adapter = this.adapters.get(row.channel as Channel);
     if (!adapter) throw new Error(`No adapter for channel ${row.channel}`);
 
-    const result = await adapter.refund(transactionId, amount);
+    const result = await adapter.refund(transactionId, amount, row.provider_reference);
+
+    // Trust the adapter's computed status (it knows partial vs full refund)
+    const next = result.status as TransactionStatus;
 
     await this.txRepo.updateStatus(transactionId, next, {
       provider_reference: result.providerReference,

@@ -84,6 +84,24 @@ export interface SettlementBatch {
   paidAt?: string;
 }
 
+export interface OutboxEntry {
+  id: string;
+  topic: string;
+  payload: unknown;
+  status: "pending" | "published" | "failed";
+  attempts: number;
+  createdAt: string;
+  publishedAt?: string;
+  error?: string;
+}
+
+export interface OutboxRepository {
+  create(topic: string, payload: unknown): Promise<OutboxEntry>;
+  listPending(limit?: number): Promise<OutboxEntry[]>;
+  markPublished(id: string): Promise<void>;
+  markFailed(id: string, error: string): Promise<void>;
+}
+
 export interface SettlementRepository {
   create(batch: Omit<SettlementBatch, "id" | "createdAt">): Promise<SettlementBatch>;
   findById(id: string): Promise<SettlementBatch | null>;
@@ -177,6 +195,50 @@ class MemorySettlementStore implements SettlementRepository {
     const updated: SettlementBatch = { ...record, status: "paid", paidAt: now };
     this.map.set(id, updated);
     return updated;
+  }
+}
+
+class MemoryOutboxStore implements OutboxRepository {
+  private readonly map = new Map<string, OutboxEntry>();
+
+  async create(topic: string, payload: unknown): Promise<OutboxEntry> {
+    const now = new Date().toISOString();
+    const entry: OutboxEntry = {
+      id: crypto.randomUUID(),
+      topic,
+      payload,
+      status: "pending",
+      attempts: 0,
+      createdAt: now,
+    };
+    this.map.set(entry.id, entry);
+    return entry;
+  }
+
+  async listPending(limit = 100): Promise<OutboxEntry[]> {
+    return Array.from(this.map.values())
+      .filter((e) => e.status === "pending" || (e.status === "failed" && e.attempts < 5))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(0, limit);
+  }
+
+  async markPublished(id: string): Promise<void> {
+    const entry = this.map.get(id);
+    if (entry) {
+      entry.status = "published";
+      entry.publishedAt = new Date().toISOString();
+    }
+  }
+
+  async markFailed(id: string, error: string): Promise<void> {
+    const entry = this.map.get(id);
+    if (entry) {
+      entry.attempts += 1;
+      entry.error = error;
+      if (entry.attempts >= 5) {
+        entry.status = "failed";
+      }
+    }
   }
 }
 
@@ -508,6 +570,101 @@ export class PostgresSettlementRepository implements SettlementRepository {
     } catch {
       this.available = false;
       return this.fallback.markPaid(id);
+    }
+  }
+}
+
+export class PostgresOutboxRepository implements OutboxRepository {
+  private readonly pool: pg.Pool;
+  private readonly fallback: MemoryOutboxStore;
+  private available = true;
+
+  constructor(connectionString: string) {
+    this.pool = new Pool({
+      connectionString,
+      max: 20,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 3000,
+    });
+    this.fallback = new MemoryOutboxStore();
+
+    this.pool.on("error", () => {
+      this.available = false;
+    });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async create(topic: string, payload: unknown): Promise<OutboxEntry> {
+    if (!this.available) return this.fallback.create(topic, payload);
+    try {
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const query = `
+        INSERT INTO outbox (id, topic, payload, status, attempts, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6)
+        RETURNING id, topic, payload, status, attempts, created_at, published_at, error
+      `;
+      const values = [id, topic, JSON.stringify(payload), "pending", 0, now];
+      const result = await this.pool.query<OutboxEntry & { payload: any }>(query, values);
+      const row = result.rows[0];
+      return {
+        ...row,
+        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
+      };
+    } catch {
+      this.available = false;
+      return this.fallback.create(topic, payload);
+    }
+  }
+
+  async listPending(limit = 100): Promise<OutboxEntry[]> {
+    if (!this.available) return this.fallback.listPending(limit);
+    try {
+      const query = `
+        SELECT id, topic, payload, status, attempts, created_at, published_at, error
+        FROM outbox
+        WHERE (status = 'pending' OR (status = 'failed' AND attempts < 5))
+        ORDER BY created_at ASC
+        LIMIT $1
+      `;
+      const result = await this.pool.query<OutboxEntry & { payload: any }>(query, [limit]);
+      return result.rows.map((row) => ({
+        ...row,
+        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
+      }));
+    } catch {
+      this.available = false;
+      return this.fallback.listPending(limit);
+    }
+  }
+
+  async markPublished(id: string): Promise<void> {
+    if (!this.available) return this.fallback.markPublished(id);
+    try {
+      const now = new Date().toISOString();
+      await this.pool.query(
+        `UPDATE outbox SET status = 'published', published_at = $2 WHERE id = $1`,
+        [id, now]
+      );
+    } catch {
+      this.available = false;
+      this.fallback.markPublished(id);
+    }
+  }
+
+  async markFailed(id: string, error: string): Promise<void> {
+    if (!this.available) return this.fallback.markFailed(id, error);
+    try {
+      await this.pool.query(
+        `UPDATE outbox SET attempts = attempts + 1, error = $3, status = CASE WHEN attempts + 1 >= 5 THEN 'failed' ELSE 'failed' END WHERE id = $1`,
+        [id, error, error]
+      );
+    } catch {
+      this.available = false;
+      this.fallback.markFailed(id, error);
     }
   }
 }
