@@ -160,10 +160,14 @@ Exit criteria:
 
 **Goal:** Make ERA integrable and operable without direct database access.
 
+An initial TypeScript client for payment lifecycle endpoints now exists in
+`packages/sdk`; publishing, broader API coverage, and a complete merchant
+integration journey remain planned.
+
 Scope:
 
 - Publish versioned, accurate OpenAPI docs and API migration/versioning policy.
-- Build and publish the first supported SDK (recommended: TypeScript/Node).
+- Complete and publish the first supported SDK (recommended: TypeScript/Node).
 - Add merchant-facing webhook delivery history, replay controls, and signing
   guidance.
 - Add metrics, structured redacted logs, distributed tracing, dashboards,

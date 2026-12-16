@@ -1,0 +1,20 @@
+{
+  "name": "@era/sdk",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ERA Payment SDK — TypeScript client for the ERA Payment API",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "test": "node --test dist/__tests__/client.test.js",
+    "lint": "tsc --noEmit",
+    "clean": "rm -rf dist"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "typescript": "^5.4.0"
+  },
+  "files": ["dist"]
+}

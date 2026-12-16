@@ -9,7 +9,7 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "test": "npx tsx src/__tests__/api.test.ts 2>/dev/null || echo 'No API tests yet'",
+    "test": "node dist/__tests__/api.test.js && node dist/__tests__/phase3.test.js",
     "test:watch": "node --test --watch dist/__tests__",
     "lint": "tsc --noEmit",
     "clean": "rm -rf dist"
@@ -25,7 +25,7 @@
     "pino": "^8.17.0",
     "pino-http": "^10.2.0",
     "ulid": "^3.0.0",
-    "zod": "^3.22.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

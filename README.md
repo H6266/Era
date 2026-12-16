@@ -1,8 +1,8 @@
 # ERA — Unified Payment Engine
 
-ERA is a production-grade payment platform that normalizes payments across cards,
-bank transfers, mobile money, USSD, QR, tap-to-pay, POS, settlements, fraud
-detection, and multi-country routing.
+ERA is a payment platform under active development to normalize payments across
+cards, bank transfers, mobile money, USSD, QR, tap-to-pay, POS, settlements,
+fraud detection, and multi-country routing. It is not yet production-certified.
 
 ## Architecture
 
@@ -10,6 +10,25 @@ See [docs/era-architecture.md](docs/era-architecture.md) for the full system
 design, payment flow, core boundaries, reliability, security, and API surface.
 See [docs/roadmap.md](docs/roadmap.md) for completed work, active hardening,
 planned phases, and delivery exit criteria.
+
+## Delivery Status and Remaining Work
+
+Phases 1–4 are implemented milestones. Phase 5 runtime and security hardening is
+in progress; the TypeScript SDK is an initial client baseline, not yet published.
+Before a production launch, the main remaining work is:
+
+- Finish API-key issuance, rotation, revocation, audit, complete scope checks,
+  rate limiting, and fail-closed persistence behavior.
+- Certify real provider integrations and routing for a deliberately narrow
+  launch scope.
+- Make ledger updates atomic and immutable, and require verified payout and
+  reconciliation outcomes.
+- Complete merchant risk and dispute operations, observability, security and
+  compliance reviews, and production recovery runbooks.
+- Validate the launch through integration, contract, load, recovery, and pilot
+  testing.
+
+See the [delivery roadmap](docs/roadmap.md) for details and phase exit criteria.
 
 ## Monorepo Structure
 
@@ -19,6 +38,7 @@ packages/
                               idempotency layer, PostgreSQL repositories
   api/      @era/api      — Express REST surface (payments, verify, capture, refund)
   worker/   @era/worker   — Retry, reconciliation, settlement, webhook consumers
+  sdk/      @era/sdk      — Initial TypeScript client for payment lifecycle endpoints
 ```
 
 ## Requirements
@@ -76,7 +96,8 @@ Services expose:
 | `POST /chargebacks/create` | Record or initiate a chargeback |
 | `GET /health` | Health check |
 
-All mutating endpoints accept an idempotency key.
+Payment initiation and transfer creation use idempotency keys. Idempotency
+coverage for all mutations remains part of the planned financial-workflow work.
 
 ## Scripts
 

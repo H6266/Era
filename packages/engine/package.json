@@ -9,7 +9,7 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "test": "npx tsx src/__tests__/engine.test.ts",
+    "test": "node dist/__tests__/engine.test.js && node dist/__tests__/phase3.test.js",
     "test:watch": "node --test --watch dist/__tests__",
     "lint": "tsc --noEmit",
     "clean": "rm -rf dist"
@@ -17,7 +17,7 @@
   "dependencies": {
     "ioredis": "^5.3.0",
     "pg": "^8.11.0",
-    "zod": "^3.22.0",
+    "zod": "^4.6.7",
     "ulid": "^3.0.0",
     "pino": "^8.17.0",
     "pino-pretty": "^10.2.0"

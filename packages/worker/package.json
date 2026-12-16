@@ -9,7 +9,7 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "test": "npx tsx src/__tests__/worker.test.ts 2>/dev/null || echo 'No worker tests yet'",
+    "test": "node dist/__tests__/worker.test.js && node dist/__tests__/phase3.test.js",
     "test:watch": "node --test --watch dist/__tests__",
     "lint": "tsc --noEmit",
     "clean": "rm -rf dist"
@@ -20,7 +20,7 @@
     "pg": "^8.11.0",
     "pino": "^8.17.0",
     "kafkajs": "^2.2.4",
-    "zod": "^3.22.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/pg": "^8.11.0",

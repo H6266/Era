@@ -74,7 +74,7 @@ const PaymentRequestSchema = z.object({
   paymentMethod: z.enum(["card", "bank_transfer", "mobile_money", "ussd", "qr", "tap"]),
   description: z.string().optional(),
   customerId: z.string().optional(),
-  metadata: z.record(z.string()).optional(),
+  metadata: z.record(z.string(), z.string()).optional(),
   returnUrl: z.string().url().optional(),
   callbackUrl: z.string().url().optional(),
 });
@@ -121,7 +121,7 @@ const TransferCreateSchema = z.object({
   amount: z.number().positive(),
   currency: z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]),
   description: z.string().optional(),
-  metadata: z.record(z.string()).optional(),
+  metadata: z.record(z.string(), z.string()).optional(),
 });
 
 const TransferVerifySchema = z.object({
@@ -134,7 +134,7 @@ const ChargebackCreateSchema = z.object({
   amount: z.number().positive(),
   currency: z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]),
   reason: z.enum(["fraud", "not_received", "duplicate", "product_not_as_described", "credit_not_processed", "general"]),
-  evidence: z.record(z.unknown()).optional(),
+  evidence: z.record(z.string(), z.unknown()).optional(),
 });
 
 /* ------------------------------------------------------------------ */

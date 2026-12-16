@@ -708,6 +708,7 @@ async function main() {
   console.log("PASS: state machine");
 
   console.log("\nAll Phase 3 core engine tests passed!");
+  process.exit(0);
 }
 
 main().catch(err => {
