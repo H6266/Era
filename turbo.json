@@ -12,7 +12,13 @@
       "cache": false
     },
     "test": {
-      "dependsOn": ["build"]
+      "dependsOn": ["build"],
+      "env": [
+        "DATABASE_URL",
+        "REDIS_URL",
+        "KAFKA_BROKERS",
+        "ERA_ALLOW_SANDBOX_AUTH"
+      ]
     },
     "lint": {
       "dependsOn": ["^build"]

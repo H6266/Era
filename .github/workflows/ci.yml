@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 env:
   NODE_VERSION: "20"
   DATABASE_URL: "postgres://era:era@localhost:5432/era"
@@ -30,6 +33,43 @@ jobs:
 
       - name: Type-check all packages
         run: npm run lint -- --concurrency=2
+
+      - name: Validate OpenAPI
+        run: npx --yes @redocly/cli@2.93.0 lint docs/openapi.yaml --extends=minimal --skip-rule=no-server-example.com
+
+      - name: Set up Go for OpenAPI compatibility checks
+        if: github.event_name == 'pull_request'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.x"
+
+      - name: Check OpenAPI backward compatibility
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch origin "$BASE_REF" --depth=1
+          git show "FETCH_HEAD:docs/openapi.yaml" > "$RUNNER_TEMP/openapi-base.yaml"
+          go run github.com/oasdiff/oasdiff@v1.45.0 breaking \
+            "$RUNNER_TEMP/openapi-base.yaml" docs/openapi.yaml
+
+  security:
+    name: Dependency security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
 
   test:
     name: Run tests
@@ -56,18 +96,20 @@ jobs:
           --health-timeout 5s
           --health-retries 5
       kafka:
-        image: bitnami/kafka:3
+        image: apache/kafka:3.9.1
         env:
-          KAFKA_CFG_NODE_ID: 0
-          KAFKA_CFG_PROCESS_ROLES: controller,broker
-          KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-          KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
-          KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@:9093
-          KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
-          ALLOW_PLAINTEXT_LISTENER: "yes"
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
         ports: ["9092:9092"]
         options: >-
-          --health-cmd "kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
           --health-interval 15s
           --health-timeout 10s
           --health-retries 5
@@ -85,7 +127,9 @@ jobs:
         run: npm ci
 
       - name: Initialize database
-        run: psql "$DATABASE_URL" -f packages/engine/src/schema.sql
+        run: |
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/engine/src/schema.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/engine/src/schema.sql
         env:
           DATABASE_URL: ${{ env.DATABASE_URL }}
 
@@ -98,12 +142,24 @@ jobs:
           DATABASE_URL: ${{ env.DATABASE_URL }}
           REDIS_URL: ${{ env.REDIS_URL }}
           KAFKA_BROKERS: ${{ env.KAFKA_BROKERS }}
+          ERA_ALLOW_SANDBOX_AUTH: "true"
+
+      - name: Verify PostgreSQL backup and restore
+        run: |
+          backup_file="$RUNNER_TEMP/era-ci-backup.dump"
+          restore_url="postgres://era:era@localhost:5432/era_restore_check"
+          pg_dump --format=custom --file="$backup_file" "$DATABASE_URL"
+          psql "postgres://era:era@localhost:5432/postgres" -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE era_restore_check'
+          pg_restore --no-owner --exit-on-error --dbname="$restore_url" "$backup_file"
+          restored_table=$(psql "$restore_url" -At -v ON_ERROR_STOP=1 \
+            -c "SELECT to_regclass('public.transactions')")
+          test "$restored_table" = "transactions"
 
   build:
     name: Build Docker image
     runs-on: ubuntu-latest
-    needs: [lint, test]
-    if: github.ref == 'refs/heads/main'
+    needs: [lint, security, test]
     strategy:
       matrix:
         package: [api, worker]

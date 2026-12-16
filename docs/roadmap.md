@@ -18,7 +18,7 @@ milestones, not previously approved delivery dates.
 | 7 | Ledger, settlement, payouts, and reconciliation | In progress |
 | 8 | Merchant operations and financial risk controls | In progress |
 | 9 | Developer experience and operational visibility | In progress |
-| 10 | Production readiness and launch | Planned |
+| 10 | Production readiness and launch | In progress |
 
 “Complete” means the phase's initial code milestone exists; it does not mean
 the platform is production-certified or that every feature in the architecture
@@ -254,19 +254,38 @@ Exit criteria:
 
 **Goal:** Demonstrate that the selected launch scope is safe and supportable.
 
-Scope:
+Implemented in the repository readiness slice:
 
-- Establish CI checks for type-check, tests, migrations, container builds,
-  dependency/security scanning, and OpenAPI compatibility.
-- Add integration, contract, load, soak, and recovery tests for the launch
-  topology.
-- Define production secrets management, TLS/network boundaries, least
-  privilege, backups, restore drills, and data retention.
-- Write incident response, on-call, rollback, provider outage, and disaster
-  recovery runbooks.
-- Run a limited pilot, measure agreed reliability and financial correctness
-  targets, and resolve launch-blocking defects before expanding countries or
-  channels.
+- CI now runs dependency auditing, OpenAPI linting, repeatable schema
+  initialization, workspace checks/tests, and API/worker container builds on
+  pull requests.
+- API and worker images run as a non-root user and prune development
+  dependencies from the runtime image.
+- The Compose development/test topology binds host ports to loopback and is
+  explicitly documented as unsuitable for production.
+- CI exercises PostgreSQL dump/restore mechanics against an isolated
+  synthetic database. Operational release, incident, and recovery procedures
+  are documented in `docs/production-readiness.md`.
+
+These are engineering controls, not production approval. The production
+readiness review, provider certification, recovery exercises, reliability
+targets, and pilot still require a selected launch scope and accountable
+owners.
+
+Still required before launch:
+
+- Select the launch topology and extend integration/contract checks to it;
+  run load, soak, provider-outage, and recovery exercises against that
+  topology. CI's disposable-database restore check is not a production drill.
+- Configure and verify the production secret manager, TLS/network boundaries,
+  least-privilege service identities, backup retention, restore objectives,
+  and data-retention controls.
+- Assign on-call owners and review/exercise the documented incident, rollback,
+  provider outage, and disaster recovery procedures.
+- Agree on launch SLOs and financial correctness targets with accountable
+  owners, then run a limited pilot and resolve launch-blocking defects.
+- Obtain engineering, operations, security, compliance, provider, and
+  business sign-off before processing live payments.
 
 Exit criteria:
 

@@ -40,6 +40,7 @@ paths:
       tags: [health]
       summary: Readiness check for PostgreSQL and Redis
       operationId: getReadiness
+      security: []
       responses:
         '200':
           description: Dependencies are ready
@@ -169,6 +170,7 @@ paths:
       tags: [health]
       summary: Health check
       operationId: getHealth
+      security: []
       responses:
         '200':
           description: Service is healthy

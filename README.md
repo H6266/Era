@@ -13,8 +13,10 @@ planned phases, and delivery exit criteria.
 
 ## Delivery Status and Remaining Work
 
-Phases 1–4 are implemented milestones. Phase 5 runtime and security hardening is
-in progress; the TypeScript SDK is an initial client baseline, not yet published.
+Phases 1–4 are implemented milestones. Phases 5–10 remain in progress; the
+TypeScript SDK is an initial client baseline, not yet published. Phase 10 now
+has CI dependency/OpenAPI checks and a synthetic database restore test, but
+there is no production approval, provider certification, or pilot sign-off.
 Before a production launch, the main remaining work is:
 
 - Finish API-key issuance, rotation, revocation, audit, complete scope checks,
@@ -58,13 +60,18 @@ npm run build
 npm run dev
 ```
 
-For a complete container stack:
+For the local container stack:
 
 ```bash
 cp .env.example .env
-# Set ERA_BOOTSTRAP_API_KEY and STRIPE_API_KEY for a real provider deployment.
+# Set local bootstrap and test-mode Stripe credentials if needed.
 docker compose up --build
 ```
+
+Docker Compose and `.env.example` are for isolated local/test use only, not a
+production deployment. See the [production readiness procedures](docs/production-readiness.md)
+for release gates and operational runbooks; ERA has not been approved for live
+payment processing.
 
 Services expose:
 - API: `http://localhost:8080`
