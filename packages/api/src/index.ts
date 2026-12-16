@@ -40,12 +40,15 @@ import {
   IdempotencyManager,
   SandboxCardAdapter,
   StripeAdapter,
+  NoProviderAvailableError,
+  ProviderRouter,
   type Channel,
   type ChannelAdapter,
+  type Currency,
+  type PaymentMethod,
   type PaymentRequest,
   type PaymentResult,
   type TransactionStatus,
-  type ProviderHealth,
   type OutboxEntry,
   type WebhookEndpoint,
   type WebhookDelivery,
@@ -66,11 +69,14 @@ import { Kafka, logLevel, Producer } from "kafkajs";
 /* Validation schemas                                                 */
 /* ------------------------------------------------------------------ */
 
+const CurrencySchema = z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]);
+const SUPPORTED_CURRENCIES: readonly Currency[] = ["USD", "NGN", "GHS", "KES", "UGX", "ZAR"];
+
 const PaymentRequestSchema = z.object({
   idempotencyKey: z.string().min(1),
   merchantId: z.string().min(1),
   amount: z.number().positive(),
-  currency: z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]),
+  currency: CurrencySchema,
   paymentMethod: z.enum(["card", "bank_transfer", "mobile_money", "ussd", "qr", "tap"]),
   description: z.string().optional(),
   customerId: z.string().optional(),
@@ -119,7 +125,7 @@ const TransferCreateSchema = z.object({
   sourceAccount: z.string().min(1),
   destinationAccount: z.string().min(1),
   amount: z.number().positive(),
-  currency: z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]),
+  currency: CurrencySchema,
   description: z.string().optional(),
   metadata: z.record(z.string(), z.string()).optional(),
 });
@@ -132,7 +138,7 @@ const ChargebackCreateSchema = z.object({
   transactionId: z.string().uuid(),
   merchantId: z.string().min(1),
   amount: z.number().positive(),
-  currency: z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]),
+  currency: CurrencySchema,
   reason: z.enum(["fraud", "not_received", "duplicate", "product_not_as_described", "credit_not_processed", "general"]),
   evidence: z.record(z.string(), z.unknown()).optional(),
 });
@@ -204,13 +210,6 @@ class RateLimitStoreError extends Error {
   constructor(options?: ErrorOptions) {
     super("Rate limiting is temporarily unavailable", options);
     this.name = "RateLimitStoreError";
-  }
-}
-
-class PaymentMethodUnavailableError extends Error {
-  constructor() {
-    super("Payment method is not enabled");
-    this.name = "PaymentMethodUnavailableError";
   }
 }
 
@@ -512,6 +511,7 @@ function buildOrchestrator(): {
   orchestrator: PaymentOrchestrator;
   outbox: OutboxEventPublisher;
   stripeAdapter: StripeAdapter | null;
+  routing: ProviderRouter;
   close: () => Promise<void>;
 } {
   const databaseUrl = process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era";
@@ -572,37 +572,24 @@ function buildOrchestrator(): {
     adapters.set("tap", new StubChannelAdapter("tap", "default_pos"));
   }
 
-  const routing = {
-    selectChannel: async (request: PaymentRequest) => {
-      const channelMap: Partial<Record<string, Channel>> = {
-        card: "cards",
-        bank_transfer: "bank_transfer",
-        mobile_money: "mobile_money",
-        ussd: "ussd",
-        qr: "qr",
-        tap: "tap",
-      };
-      const channel = channelMap[request.paymentMethod];
-      if (!channel) throw new PaymentMethodUnavailableError();
-      const adapter = adapters.get(channel);
-      if (!adapter) {
-        throw new PaymentMethodUnavailableError();
-      }
-      return {
-        channel,
-        provider: adapter.provider,
-        health: {
-          provider: adapter.provider,
-          channel,
-          healthy: true,
-          successRate: 0.97,
-          avgLatencyMs: 320,
-          lastCheckedAt: new Date().toISOString(),
-          consecutiveFailures: 0,
-        },
-      };
-    },
+  const methodByChannel: Record<Channel, PaymentMethod> = {
+    cards: "card",
+    bank_transfer: "bank_transfer",
+    mobile_money: "mobile_money",
+    ussd: "ussd",
+    qr: "qr",
+    tap: "tap",
   };
+  const stripeCurrencies = (process.env.STRIPE_SUPPORTED_CURRENCIES ?? "USD")
+    .split(",")
+    .map((currency) => CurrencySchema.parse(currency.trim()));
+  const routes = [...adapters.values()].map((adapter) => ({
+    adapter,
+    paymentMethods: [methodByChannel[adapter.channel]],
+    currencies: adapter.provider === "stripe" ? [...new Set(stripeCurrencies)] : SUPPORTED_CURRENCIES,
+    priority: adapter.provider === "stripe" ? 10 : 100,
+  }));
+  const routing = new ProviderRouter(routes);
 
   const fraud = {
     score: async (_request: PaymentRequest) => ({
@@ -625,9 +612,9 @@ function buildOrchestrator(): {
     outboxDLQRepo,
     transferRepo,
     chargebackRepo,
-    routing as any,
+    routing,
     fraud as any,
-    adapters as any,
+    [...adapters.values()],
     eventPublisher,
     idempotency
   );
@@ -651,7 +638,7 @@ function buildOrchestrator(): {
     rateLimitRedis.disconnect();
   };
 
-  return { orchestrator, outbox, stripeAdapter, close };
+  return { orchestrator, outbox, stripeAdapter, routing, close };
 }
 
 /* ------------------------------------------------------------------ */
@@ -680,7 +667,7 @@ app.use(express.json({
   },
 }));
 
-const { orchestrator, outbox, stripeAdapter, close } = buildOrchestrator();
+const { orchestrator, outbox, stripeAdapter, routing, close } = buildOrchestrator();
 
 // Background outbox publisher — publishes pending events every 2 seconds
 setInterval(() => {
@@ -1286,10 +1273,22 @@ app.get("/ready", handler(async (_req: Request, res: Response) => {
   }
 }));
 
+app.get(
+  "/providers/health",
+  requireAuth,
+  requireScope("operations:read"),
+  handler(async (_req: Request, res: Response) => {
+    res.json({ providers: routing.getProviderHealth() });
+  })
+);
+
 /* Error handler (must be after all routes) */
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-  if (err instanceof PaymentMethodUnavailableError) {
-    res.status(503).json({ error: "payment_method_unavailable", message: err.message });
+  if (err instanceof NoProviderAvailableError) {
+    res.status(503).json({
+      error: err.reason === "unsupported" ? "payment_method_unavailable" : "provider_unavailable",
+      message: err.message,
+    });
     return;
   }
   if (err instanceof RateLimitStoreError) {

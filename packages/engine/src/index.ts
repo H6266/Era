@@ -84,3 +84,9 @@ export {
   type ChannelAdapter,
   type EventPublisher,
 } from "./orchestrator.js";
+export {
+  NoProviderAvailableError,
+  ProviderRouter,
+  type ProviderRoute,
+  type ProviderRouterOptions,
+} from "./routing.js";

@@ -55,7 +55,19 @@ import type {
 /* ------------------------------------------------------------------ */
 
 export interface RoutingEngine {
-  selectChannel(request: PaymentRequest): Promise<{ channel: Channel; provider: string; health: ProviderHealth }>;
+  selectChannel(request: PaymentRequest): Promise<{
+    channel: Channel;
+    provider: string;
+    health: ProviderHealth;
+    adapter?: ChannelAdapter;
+  }>;
+  recordResult?(
+    channel: Channel,
+    provider: string,
+    succeeded: boolean,
+    latencyMs: number
+  ): void | Promise<void>;
+  getProviderHealth?(): ProviderHealth[];
 }
 
 export interface FraudEngine {
@@ -109,10 +121,51 @@ export class PaymentOrchestrator {
     private readonly chargebackRepo: ChargebackRepository,
     private readonly routing: RoutingEngine,
     private readonly fraud: FraudEngine,
-    private readonly adapters: Map<Channel, ChannelAdapter>,
+    private readonly adapters: Map<Channel, ChannelAdapter> | readonly ChannelAdapter[],
     private readonly events: EventPublisher,
     private readonly idempotency: IdempotencyManager
   ) {}
+
+  private getAdapter(channel: Channel, provider?: string): ChannelAdapter | undefined {
+    if (this.adapters instanceof Map) {
+      if (provider) {
+        const matchingAdapter = Array.from(this.adapters.values()).find(
+          (adapter) => adapter.channel === channel && adapter.provider === provider
+        );
+        if (matchingAdapter) return matchingAdapter;
+      }
+      return this.adapters.get(channel);
+    }
+
+    return this.adapters.find((adapter) =>
+      adapter.channel === channel && (!provider || adapter.provider === provider)
+    );
+  }
+
+  private async callProvider(
+    adapter: ChannelAdapter,
+    operation: () => Promise<PaymentResult>
+  ): Promise<PaymentResult> {
+    const startedAt = Date.now();
+    try {
+      const result = await operation();
+      await this.routing.recordResult?.(
+        adapter.channel,
+        adapter.provider,
+        true,
+        Date.now() - startedAt
+      );
+      return result;
+    } catch (error) {
+      await this.routing.recordResult?.(
+        adapter.channel,
+        adapter.provider,
+        false,
+        Date.now() - startedAt
+      );
+      throw error;
+    }
+  }
 
   /* -------------------------------------------------------------- */
   /* 1. Initiate a payment                                            */
@@ -145,7 +198,7 @@ export class PaymentOrchestrator {
 
       // Routing decision
       const routing = await this.routing.selectChannel(request);
-      const adapter = this.adapters.get(routing.channel);
+      const adapter = routing.adapter ?? this.getAdapter(routing.channel, routing.provider);
       if (!adapter) {
         throw new Error(`No channel adapter for ${routing.channel}`);
       }
@@ -170,10 +223,10 @@ export class PaymentOrchestrator {
       // Execute via channel adapter
       let result: PaymentResult;
       try {
-        result = await adapter.initiate({
+        result = await this.callProvider(adapter, () => adapter.initiate({
           ...request,
           idempotencyKey: `${request.idempotencyKey}:${pending.id}`,
-        });
+        }));
 
         // Apply provider result through state machine
         const { next, terminal } = applyProviderResult(pending.id, "pending", result.status);
@@ -219,10 +272,13 @@ export class PaymentOrchestrator {
     const row = await this.txRepo.findById(transactionId);
     if (!row) throw new Error(`Transaction not found: ${transactionId}`);
 
-    const adapter = this.adapters.get(row.channel as Channel);
+    const adapter = this.getAdapter(row.channel as Channel, row.provider);
     if (!adapter) throw new Error(`No adapter for channel ${row.channel}`);
 
-    const result = await adapter.verify(transactionId, providerReference ?? row.provider_reference);
+    const result = await this.callProvider(
+      adapter,
+      () => adapter.verify(transactionId, providerReference ?? row.provider_reference)
+    );
 
     const current = row.status as TransactionStatus;
     let next: TransactionStatus;
@@ -268,10 +324,13 @@ export class PaymentOrchestrator {
     const current = row.status as TransactionStatus;
     const next = transition(transactionId, current, "captured");
 
-    const adapter = this.adapters.get(row.channel as Channel);
+    const adapter = this.getAdapter(row.channel as Channel, row.provider);
     if (!adapter) throw new Error(`No adapter for channel ${row.channel}`);
 
-    const result = await adapter.capture(transactionId, amount, row.provider_reference);
+    const result = await this.callProvider(
+      adapter,
+      () => adapter.capture(transactionId, amount, row.provider_reference)
+    );
 
     await this.txRepo.updateStatus(transactionId, next, {
       provider_reference: result.providerReference,
@@ -320,10 +379,13 @@ export class PaymentOrchestrator {
       await this.validateRefundPolicy(row, amount, policy);
     }
 
-    const adapter = this.adapters.get(row.channel as Channel);
+    const adapter = this.getAdapter(row.channel as Channel, row.provider);
     if (!adapter) throw new Error(`No adapter for channel ${row.channel}`);
 
-    const result = await adapter.refund(transactionId, amount, row.provider_reference);
+    const result = await this.callProvider(
+      adapter,
+      () => adapter.refund(transactionId, amount, row.provider_reference)
+    );
 
     // Trust the adapter's computed status (it knows partial vs full refund)
     const next = result.status as TransactionStatus;

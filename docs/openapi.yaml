@@ -187,6 +187,52 @@ paths:
                     type: string
                     format: date-time
 
+  /providers/health:
+    get:
+      tags: [health]
+      summary: Report provider route health and circuit-breaker state
+      operationId: getProviderHealth
+      security:
+        - apiKey: []
+      responses:
+        '200':
+          description: Health summaries for configured provider routes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [providers]
+                properties:
+                  providers:
+                    type: array
+                    items:
+                      type: object
+                      required: [provider, channel, healthy, circuitState, successRate, avgLatencyMs, lastCheckedAt, consecutiveFailures]
+                      properties:
+                        provider:
+                          type: string
+                        channel:
+                          type: string
+                          enum: [cards, bank_transfer, mobile_money, ussd, qr, tap]
+                        healthy:
+                          type: boolean
+                        circuitState:
+                          type: string
+                          enum: [closed, open, half_open]
+                        successRate:
+                          type: number
+                        avgLatencyMs:
+                          type: number
+                        lastCheckedAt:
+                          type: string
+                          format: date-time
+                        consecutiveFailures:
+                          type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
   /payments/initiate:
     post:
       tags: [payments]

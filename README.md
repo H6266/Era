@@ -92,6 +92,11 @@ Services expose:
   `POST /webhooks/providers/stripe`.
 - Stripe API calls time out after 10 seconds by default; configure
   `STRIPE_TIMEOUT_MS` to change this positive-integer timeout.
+- Stripe routing allows USD only by default. Configure
+  `STRIPE_SUPPORTED_CURRENCIES` as a comma-separated allowlist only for
+  currencies and flows confirmed for your Stripe account.
+- `GET /providers/health` requires an API key with `operations:read` and
+  reports each configured route's rolling outcomes and circuit-breaker state.
 
 ### Recommended API Surface
 
@@ -106,6 +111,7 @@ Services expose:
 | `POST /transfers/verify` | Verify a transfer |
 | `POST /chargebacks/create` | Record or initiate a chargeback |
 | `GET /health` | Health check |
+| `GET /providers/health` | Provider routing health (requires `operations:read`) |
 
 Payment initiation and transfer creation use idempotency keys. Idempotency
 coverage for all mutations remains part of the planned financial-workflow work.

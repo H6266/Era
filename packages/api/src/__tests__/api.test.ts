@@ -93,6 +93,13 @@ async function main() {
     "x-merchant-id": "merchant_sandbox_1",
   };
 
+  const providerHealthUnauthorized = await get("/providers/health");
+  assert.equal(providerHealthUnauthorized.status, 401);
+  const providerHealth = await get("/providers/health", authHeaders);
+  assert.equal(providerHealth.status, 200);
+  assert.ok(Array.isArray(providerHealth.json.providers));
+  console.log("PASS: provider health is authenticated and reported");
+
   /* --- Authentication --- */
   const noAuth = await post("/payments/initiate", {
     idempotencyKey: `${testRunId}-idem-auth`,

@@ -65,6 +65,7 @@ export interface ProviderHealth {
   provider: string;
   channel: Channel;
   healthy: boolean;
+  circuitState?: "closed" | "open" | "half_open";
   successRate: number; // 0..1
   avgLatencyMs: number;
   lastCheckedAt: string;

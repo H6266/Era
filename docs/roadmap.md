@@ -14,7 +14,7 @@ milestones, not previously approved delivery dates.
 | 3 | Reliable financial workflows | Complete as an implementation milestone; production operations remain |
 | 4 | API surface and Stripe adapter | Complete as an implementation milestone; live provider certification remains |
 | 5 | Runtime, authentication, and security hardening | In progress |
-| 6 | Real provider integrations and routing | Planned |
+| 6 | Real provider integrations and routing | In progress |
 | 7 | Ledger, settlement, payouts, and reconciliation | Planned |
 | 8 | Merchant operations and financial risk controls | Planned |
 | 9 | Developer experience and operational visibility | Planned |
@@ -104,6 +104,18 @@ provider errors, and tested payment/capture/refund status mapping. Local
 contract tests verify idempotency, error sanitization, and timeout behavior;
 they do not replace official sandbox verification.
 
+Implemented in this routing slice:
+
+- Replaced the fixed channel lookup with method/currency-capability routing,
+  priority ordering, provider result samples, and per-provider circuit
+  breakers with cooldown and a single half-open probe.
+- Wired the selected adapter through initiate, verify, capture, and refund.
+- Added an authenticated `GET /providers/health` endpoint requiring
+  `operations:read`; unsupported or temporarily unhealthy routes return 503.
+- Stripe routing defaults to USD only. Set `STRIPE_SUPPORTED_CURRENCIES` to a
+  comma-separated allowlist only after confirming support for the specific
+  Stripe account and payment flow.
+
 Scope:
 
 - Choose initial launch countries, currencies, payment methods, and provider
@@ -112,8 +124,8 @@ Scope:
   with the launch card provider and one non-card method.
 - Implement provider configuration, credential rotation, webhook setup,
   timeout handling, idempotency propagation, and normalized error mapping.
-- Replace the fixed channel lookup with explainable routing rules and provider
-  health/circuit-breaker data.
+- Expand the capability-aware routing rules with reviewed, provider-specific
+  configuration and launch-specific health policies.
 - Remove production availability of stub adapters and test each provider
   against its official sandbox. Production now fails closed for unconfigured
   methods; real provider coverage still requires the selected integration
