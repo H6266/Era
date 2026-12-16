@@ -1,0 +1,351 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import App from "./App";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("merchant portal overview", () => {
+  it("does not invent financial values when summary data cannot be loaded", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(
+          JSON.stringify({
+            user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+            memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "owner" }],
+            selectedMerchantId: "merchant-1",
+            scopes: ["payments:read", "refunds:read", "refunds:write", "webhooks:read", "webhooks:write", "api_keys:read", "api_keys:write"],
+            csrfToken: "csrf-token",
+            environment: "unknown"
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(JSON.stringify({
+        error: "service_unavailable",
+        message: path === "/merchant/summary"
+          ? "Financial summary unavailable for this test."
+          : "Recent transactions unavailable for this test."
+      }), { status: 503, headers: { "Content-Type": "application/json" } });
+    }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByText("Financial summary unavailable for this test.")).toBeInTheDocument();
+    expect(screen.getByText("ENVIRONMENT NOT SET")).toBeInTheDocument();
+    expect(screen.queryByText("$12,450.00")).not.toBeInTheDocument();
+  });
+
+  it("creates an API key through the session API and clears its one-time secret when closed", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+          memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "owner" }],
+          selectedMerchantId: "merchant-1",
+          scopes: ["payments:read", "refunds:read", "refunds:write", "webhooks:read", "webhooks:write", "api_keys:read", "api_keys:write"],
+          csrfToken: "csrf-test-token",
+          environment: "sandbox"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/api-keys/audit") {
+        return new Response(JSON.stringify({ events: [] }), { status: 200 });
+      }
+      if (path === "/api-keys" && init?.method === "POST") {
+        return new Response(JSON.stringify({
+          apiKey: {
+            id: "key-1",
+            key: "era_test_one-time-secret",
+            prefix: "era_test_",
+            name: "Checkout service",
+            scopes: ["payments:read"],
+            expiresAt: null
+          }
+        }), { status: 201, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/api-keys") {
+        return new Response(JSON.stringify({ apiKeys: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/api-keys"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Create API key" }));
+    fireEvent.change(screen.getByLabelText("Key name"), { target: { value: "Checkout service" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create key" }));
+    expect(await screen.findByDisplayValue("era_test_one-time-secret")).toBeInTheDocument();
+
+    const createCall = fetchMock.mock.calls.find(([input, init]) =>
+      String(input) === "/api-keys" && init?.method === "POST"
+    );
+    expect(createCall).toBeDefined();
+    const createOptions = createCall?.[1] as RequestInit;
+    expect(new Headers(createOptions.headers).get("X-CSRF-Token")).toBe("csrf-test-token");
+    expect(JSON.parse(String(createOptions.body))).toMatchObject({
+      name: "Checkout service",
+      scopes: ["payments:read"]
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Close and clear secret" }));
+    await waitFor(() => {
+      expect(screen.queryByDisplayValue("era_test_one-time-secret")).not.toBeInTheDocument();
+    });
+    expect(window.localStorage.length).toBe(0);
+  });
+
+  it("creates a webhook endpoint with an explicit HTTPS URL, selected event, and CSRF token", async () => {
+    const endpoint = {
+      id: "webhook-1",
+      merchantId: "merchant-1",
+      url: "https://merchant.example/events",
+      events: ["payment.captured"],
+      active: true,
+      createdAt: "2025-01-01T00:00:00.000Z",
+      updatedAt: "2025-01-01T00:00:00.000Z"
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+          memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "owner" }],
+          selectedMerchantId: "merchant-1",
+          scopes: ["payments:read", "refunds:read", "refunds:write", "webhooks:read", "webhooks:write", "api_keys:read", "api_keys:write"],
+          csrfToken: "csrf-test-token",
+          environment: "sandbox"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/webhooks" && init?.method === "POST") {
+        return new Response(JSON.stringify({ endpoint }), { status: 201, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/webhooks") {
+        return new Response(JSON.stringify({ endpoints: [endpoint] }), { status: 200 });
+      }
+      if (path === "/webhooks/webhook-1/deliveries?limit=50") {
+        return new Response(JSON.stringify({ deliveries: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/webhooks"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add endpoint" }));
+    fireEvent.change(screen.getByLabelText("HTTPS endpoint URL"), {
+      target: { value: "https://merchant.example/events" }
+    });
+    fireEvent.change(screen.getByLabelText("Signing secret"), {
+      target: { value: "test-signing-secret-with-adequate-length" }
+    });
+    fireEvent.click(screen.getByLabelText(/payment\.captured/));
+    fireEvent.click(screen.getByRole("button", { name: "Create endpoint" }));
+
+    await screen.findByText("https://merchant.example/events");
+    const createCall = fetchMock.mock.calls.find(([input, init]) =>
+      String(input) === "/webhooks" && init?.method === "POST"
+    );
+    expect(createCall).toBeDefined();
+    const createOptions = createCall?.[1] as RequestInit;
+    expect(new Headers(createOptions.headers).get("X-CSRF-Token")).toBe("csrf-test-token");
+    expect(JSON.parse(String(createOptions.body))).toEqual({
+      url: "https://merchant.example/events",
+      secret: "test-signing-secret-with-adequate-length",
+      events: ["payment.captured"]
+    });
+  });
+
+  it("does not fetch refunds when the session lacks refund-read permission", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+        memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "developer" }],
+        selectedMerchantId: "merchant-1",
+        scopes: ["payments:read"],
+        csrfToken: "csrf-test-token",
+        environment: "sandbox"
+      }), { status: 200, headers: { "Content-Type": "application/json" } })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/refunds"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByText("Your merchant role does not grant this view")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe("/auth/session");
+  });
+
+  it("loads settlement batches and explicitly distinguishes batch status from payout confirmation", async () => {
+    const settlement = {
+      id: "settlement-1",
+      merchantId: "merchant-1",
+      currency: "USD",
+      totalAmount: 12500,
+      totalAmountMinor: "12500",
+      transactionCount: 3,
+      status: "settled",
+      settlementType: "t1",
+      scheduleAt: "2025-01-03T00:00:00.000Z",
+      createdAt: "2025-01-02T00:00:00.000Z"
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+          memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "finance" }],
+          selectedMerchantId: "merchant-1",
+          scopes: ["payments:read", "settlements:read"],
+          csrfToken: "csrf-test-token",
+          environment: "sandbox"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/settlements?limit=50") {
+        return new Response(JSON.stringify({ settlements: [settlement] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (path === "/settlements/settlement-1") {
+        return new Response(JSON.stringify({ settlement }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/settlements"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    fireEvent.click(await screen.findByRole("link", { name: "settlement-1" }));
+    expect(await screen.findByText("Recorded batch amount")).toBeInTheDocument();
+    expect(screen.getByText("Batch status is not payout confirmation")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith("/settlements/settlement-1", expect.any(Object));
+  });
+
+  it("does not retry or permit another refund after an unresolved provider outcome", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+          memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "finance" }],
+          selectedMerchantId: "merchant-1",
+          scopes: ["payments:read", "refunds:read", "refunds:write"],
+          csrfToken: "csrf-test-token",
+          environment: "sandbox"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/payments/txn-refund") {
+        return new Response(JSON.stringify({
+          id: "txn-refund",
+          merchantId: "merchant-1",
+          status: "captured",
+          amount: 1000,
+          amountMinor: "1000",
+          currency: "USD",
+          paymentMethod: "card",
+          provider: "sandbox",
+          providerReference: "provider-ref",
+          customerId: null,
+          description: "Test payment",
+          createdAt: "2025-01-01T00:00:00.000Z",
+          updatedAt: "2025-01-01T00:00:00.000Z",
+          authorizedAt: null,
+          capturedAt: "2025-01-01T00:00:00.000Z",
+          settledAt: null,
+          failureReason: null,
+          refundedAmountMinor: "0",
+          reservedRefundAmountMinor: "0",
+          refundableAmountMinor: "1000"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/payments/txn-refund/refund" && init?.method === "POST") {
+        return new Response(JSON.stringify({
+          error: "refund_outcome_unknown",
+          message: "Verify provider outcome before retrying."
+        }), { status: 503, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/transactions/txn-refund"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    await screen.findByText("Refund capacity");
+    fireEvent.change(screen.getByLabelText("Refund amount (minor units)"), { target: { value: "250" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit refund" }));
+
+    expect(await screen.findByText("The refund outcome is unresolved. Do not retry; verify the provider status before taking further action.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Verification required" })).toBeDisabled();
+    const refundCalls = fetchMock.mock.calls.filter(([input, init]) =>
+      String(input) === "/payments/txn-refund/refund" && init?.method === "POST"
+    );
+    expect(refundCalls).toHaveLength(1);
+    expect(new Headers(refundCalls[0][1]?.headers).get("Idempotency-Key")).toBeTruthy();
+    expect(new Headers(refundCalls[0][1]?.headers).get("X-CSRF-Token")).toBe("csrf-test-token");
+  });
+});

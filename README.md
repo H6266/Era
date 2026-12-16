@@ -14,17 +14,22 @@ planned phases, and delivery exit criteria.
 ## Delivery Status and Remaining Work
 
 Phases 1–4 are implemented milestones. Phases 5–10 remain in progress; the
-TypeScript SDK is an initial client baseline, not yet published. Phase 10 now
-has CI dependency/OpenAPI checks and a synthetic database restore test, but
+TypeScript SDK is an initial client baseline, not yet published. The separate
+Merchant Portal now connects its overview, transactions, refunds, settlement
+records, API-key, and webhook workflows to merchant-scoped APIs. It is not production-ready; see
+[docs/merchant-portal.md](docs/merchant-portal.md) for its API readiness matrix,
+authentication configuration, and limitations.
+Phase 10 now has CI dependency/OpenAPI checks and a synthetic database restore test, but
 there is no production approval, provider certification, or pilot sign-off.
 Before a production launch, the main remaining work is:
 
-- Finish API-key issuance, rotation, revocation, audit, complete scope checks,
-  rate limiting, and fail-closed persistence behavior.
 - Certify real provider integrations and routing for a deliberately narrow
   launch scope.
 - Make ledger updates atomic and immutable, and require verified payout and
   reconciliation outcomes.
+- Configure and review the portal identity-provider policy, resolve unknown
+  refund outcomes through an audited workflow, and complete security,
+  accessibility, and end-to-end testing.
 - Complete merchant risk and dispute operations, observability, security and
   compliance reviews, and production recovery runbooks.
 - Validate the launch through integration, contract, load, recovery, and pilot
@@ -41,11 +46,13 @@ packages/
   api/      @era/api      — Express REST surface (payments, verify, capture, refund)
   worker/   @era/worker   — Retry, reconciliation, settlement, webhook consumers
   sdk/      @era/sdk      — Initial TypeScript client for payment lifecycle endpoints
+apps/
+  merchant-portal/        — React/TypeScript merchant portal foundation
 ```
 
 ## Requirements
 
-- Node.js >= 20
+- Node.js >= 20.19
 - PostgreSQL 16
 - Redis 7
 - Kafka 3 (Bitnami image)

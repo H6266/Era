@@ -12,7 +12,7 @@
 
 import { createServer } from "node:http";
 import assert from "node:assert";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { app, close } from "../index.js";
 
@@ -23,7 +23,7 @@ async function main() {
   const testApiKey = "sk_test_era_sandbox_key";
   const testRunId = randomUUID();
   const allScopes = [
-    "payments:write", "payments:read", "refunds:write",
+    "payments:write", "payments:read", "refunds:read", "refunds:write",
     "webhooks:write", "webhooks:read", "policies:write", "policies:read",
     "transfers:write", "transfers:read", "chargebacks:write",
     "reconciliation:write", "reconciliation:read", "settlements:read",
@@ -72,7 +72,7 @@ async function main() {
     });
     return {
       status: res.status,
-      json: await res.json(),
+      json: res.status === 204 ? null : await res.json(),
       requestId: res.headers.get("x-request-id"),
       exposedHeaders: res.headers.get("access-control-expose-headers"),
     };
@@ -92,6 +92,13 @@ async function main() {
     "x-api-key": "sk_test_era_sandbox_key",
     "x-merchant-id": "merchant_sandbox_1",
   };
+  const settlementId = randomUUID();
+  await testDatabase.query(
+    `INSERT INTO settlement_batches
+       (id, merchant_id, currency, total_amount, transaction_count, status, settlement_type, schedule_at)
+     VALUES ($1, 'merchant_sandbox_1', 'USD', 9007199254740993, 3, 'settled', 't1', NOW())`,
+    [settlementId]
+  );
 
   const providerHealthUnauthorized = await get("/providers/health");
   assert.equal(providerHealthUnauthorized.status, 401);
@@ -99,6 +106,23 @@ async function main() {
   assert.equal(providerHealth.status, 200);
   assert.ok(Array.isArray(providerHealth.json.providers));
   console.log("PASS: provider health is authenticated and reported");
+
+  const settlementList = await get("/settlements?limit=100", authHeaders);
+  assert.equal(settlementList.status, 200);
+  const listedSettlement = settlementList.json.settlements.find(
+    (settlement: { id: string }) => settlement.id === settlementId
+  );
+  assert.ok(listedSettlement);
+  assert.equal(listedSettlement.merchantId, "merchant_sandbox_1");
+  assert.equal(listedSettlement.totalAmountMinor, "9007199254740993");
+  assert.equal(listedSettlement.totalAmount, undefined);
+  const settlementDetail = await get(`/settlements/${settlementId}`, authHeaders);
+  assert.equal(settlementDetail.status, 200);
+  assert.equal(settlementDetail.json.settlement.id, settlementId);
+  assert.equal(settlementDetail.json.settlement.totalAmountMinor, "9007199254740993");
+  const invalidSettlementLimit = await get("/settlements?limit=-1", authHeaders);
+  assert.equal(invalidSettlementLimit.status, 400);
+  console.log("PASS: settlement serialization, exact minor units, and limit validation");
 
   /* --- Authentication --- */
   const noAuth = await post("/payments/initiate", {
@@ -212,6 +236,63 @@ async function main() {
   const lookup = await get(`/payments/${txnId}`, authHeaders);
   assert.equal(lookup.status, 200);
   assert.equal(lookup.json.id, txnId);
+  assert.equal(lookup.json.amount, 5000);
+  assert.equal(lookup.json.merchantId, "merchant_sandbox_1");
+  assert.equal(lookup.json.refundedAmountMinor, "5000");
+  assert.equal(lookup.json.reservedRefundAmountMinor, "0");
+  assert.equal(lookup.json.refundableAmountMinor, "0");
+
+  const merchantSummary = await get("/merchant/summary", authHeaders);
+  assert.equal(merchantSummary.status, 200);
+  const ngnSummary = merchantSummary.json.currencies.find(
+    (currency: { currency: string }) => currency.currency === "NGN"
+  );
+  assert.ok(ngnSummary);
+  assert.ok(BigInt(ngnSummary.capturedGrossMinor) >= 5000n);
+  assert.ok(BigInt(ngnSummary.refundedMinor) >= 5000n);
+  assert.equal(
+    BigInt(ngnSummary.netCapturedMinor),
+    BigInt(ngnSummary.capturedGrossMinor) - BigInt(ngnSummary.refundedMinor)
+  );
+
+  const filteredPayments = await get(
+    `/payments?status=refunded&search=${encodeURIComponent(txnId)}&page=1&limit=1`,
+    authHeaders
+  );
+  assert.equal(filteredPayments.status, 200);
+  assert.equal(filteredPayments.json.transactions.length, 1);
+  assert.equal(filteredPayments.json.transactions[0].id, txnId);
+  assert.equal(filteredPayments.json.pagination.total, 1);
+  assert.equal(filteredPayments.json.pagination.totalPages, 1);
+  const amountFilteredPayments = await get(
+    `/payments?minAmount=5000&maxAmount=5000&search=${encodeURIComponent(txnId)}`,
+    authHeaders
+  );
+  assert.equal(amountFilteredPayments.status, 200);
+  assert.equal(amountFilteredPayments.json.transactions[0].id, txnId);
+
+  const refundFeed = await get("/refunds?page=1&limit=1", authHeaders);
+  assert.equal(refundFeed.status, 200);
+  assert.equal(refundFeed.json.refunds.length, 1);
+  assert.ok(refundFeed.json.pagination.total >= 2);
+  assert.equal(refundFeed.json.pagination.totalPages, refundFeed.json.pagination.total);
+
+  const unresolvedRefundId = randomUUID();
+  await testDatabase.query(
+    `INSERT INTO refunds
+       (id, merchant_id, transaction_id, idempotency_key_hash, amount, currency, status)
+     VALUES ($1, 'merchant_sandbox_1', $2, $3, 1, 'NGN', 'unknown')`,
+    [unresolvedRefundId, txnId, createHash("sha256").update(`unknown-${testRunId}`).digest("hex")]
+  );
+  const unresolvedDetails = await get(`/payments/${txnId}`, authHeaders);
+  assert.equal(unresolvedDetails.json.reservedRefundAmountMinor, "1");
+  const blockedRefund = await post(`/payments/${txnId}/refund`, { amount: 1 }, {
+    ...authHeaders,
+    "Idempotency-Key": `blocked-${testRunId}`,
+  });
+  assert.equal(blockedRefund.status, 409);
+  assert.equal(blockedRefund.json.error, "refund_outcome_unknown");
+  await testDatabase.query(`DELETE FROM refunds WHERE id = $1`, [unresolvedRefundId]);
   console.log("PASS: lookup");
 
   /* --- Provider failure path --- */
@@ -311,6 +392,148 @@ async function main() {
      WHERE merchant_id = 'merchant_sandbox_1' AND name = 'API integration test key'`
   );
   console.log("PASS: API key creation, rotation, revocation, audit, and scope delegation");
+
+  /* --- Portal session authentication, CSRF, and merchant isolation --- */
+  const portalUserId = randomUUID();
+  const portalMembershipId = randomUUID();
+  const secondaryMerchantId = `portal-test-${testRunId}`;
+  const sessionToken = randomBytes(32).toString("base64url");
+  const sessionSecret = randomBytes(32).toString("base64url");
+  const portalOrigin = "http://localhost:5173";
+  const originalPortalEnvironment = {
+    ERA_OIDC_ISSUER: process.env.ERA_OIDC_ISSUER,
+    ERA_OIDC_CLIENT_ID: process.env.ERA_OIDC_CLIENT_ID,
+    ERA_OIDC_CLIENT_SECRET: process.env.ERA_OIDC_CLIENT_SECRET,
+    ERA_OIDC_REDIRECT_URI: process.env.ERA_OIDC_REDIRECT_URI,
+    ERA_SESSION_SECRET: process.env.ERA_SESSION_SECRET,
+    ERA_PORTAL_ORIGIN: process.env.ERA_PORTAL_ORIGIN,
+  };
+  process.env.ERA_OIDC_ISSUER = "http://localhost:9000";
+  process.env.ERA_OIDC_CLIENT_ID = "portal-integration-test";
+  process.env.ERA_OIDC_CLIENT_SECRET = "test-client-secret";
+  process.env.ERA_OIDC_REDIRECT_URI = `${portalOrigin}/auth/oidc/callback`;
+  process.env.ERA_SESSION_SECRET = sessionSecret;
+  process.env.ERA_PORTAL_ORIGIN = portalOrigin;
+  await testDatabase.query(
+    `INSERT INTO merchants (id, name, status) VALUES ($1, 'Portal test merchant', 'active')`,
+    [secondaryMerchantId]
+  );
+  await testDatabase.query(
+    `INSERT INTO portal_users (id, issuer, subject, email, display_name)
+     VALUES ($1, 'http://localhost:9000/', $2, $3, $4)`,
+    [portalUserId, `sub-${testRunId}`, `portal-${testRunId}@example.test`, "Portal Test User"]
+  );
+  await testDatabase.query(
+    `INSERT INTO merchant_portal_memberships (id, user_id, merchant_id, invited_email, role)
+     VALUES
+       ($1, $2, 'merchant_sandbox_1', $3, 'owner'),
+       ($4, $2, $5, $3, 'owner')`,
+    [
+      portalMembershipId,
+      portalUserId,
+      `portal-${testRunId}@example.test`,
+      randomUUID(),
+      secondaryMerchantId,
+    ]
+  );
+  await testDatabase.query(
+    `INSERT INTO merchant_portal_sessions (id, token_hash, user_id, selected_merchant_id, expires_at)
+     VALUES ($1, $2, $3, 'merchant_sandbox_1', NOW() + INTERVAL '1 hour')`,
+    [randomUUID(), createHash("sha256").update(sessionToken).digest("hex"), portalUserId]
+  );
+
+  const sessionCookie = `era_portal_session=${sessionToken}`;
+  const portalSession = await get("/auth/session", { Cookie: sessionCookie });
+  assert.equal(portalSession.status, 200);
+  assert.equal(portalSession.json.selectedMerchantId, "merchant_sandbox_1");
+  assert.equal(portalSession.json.memberships.length, 2);
+  assert.ok(portalSession.json.scopes.includes("refunds:write"));
+  assert.equal(portalSession.json.environment, "unknown");
+  const csrfToken = createHmac("sha256", sessionSecret).update(sessionToken).digest("base64url");
+
+  const missingCsrf = await post("/api-keys", {
+    name: `Portal test key ${testRunId}`,
+    scopes: ["payments:read"],
+  }, { Cookie: sessionCookie, Origin: portalOrigin });
+  assert.equal(missingCsrf.status, 403);
+  const wrongOrigin = await post("/api-keys", {
+    name: `Portal test key ${testRunId}`,
+    scopes: ["payments:read"],
+  }, {
+    Cookie: sessionCookie,
+    Origin: "https://attacker.example",
+    "X-CSRF-Token": csrfToken,
+  });
+  assert.equal(wrongOrigin.status, 403);
+  const portalKey = await post("/api-keys", {
+    name: `Portal test key ${testRunId}`,
+    scopes: ["payments:read"],
+  }, {
+    Cookie: sessionCookie,
+    Origin: portalOrigin,
+    "X-CSRF-Token": csrfToken,
+  });
+  assert.equal(portalKey.status, 201);
+  const portalAudit = await get("/api-keys/audit", { Cookie: sessionCookie });
+  assert.ok(portalAudit.json.events.some(
+    (event: { actor_user_id: string | null }) => event.actor_user_id === portalUserId
+  ));
+  const operationsDenied = await get("/providers/health", { Cookie: sessionCookie });
+  assert.equal(operationsDenied.status, 403);
+
+  const unassignedMerchant = await post("/auth/merchant", { merchantId: "not-a-member" }, {
+    Cookie: sessionCookie,
+    Origin: portalOrigin,
+    "X-CSRF-Token": csrfToken,
+  });
+  assert.equal(unassignedMerchant.status, 404);
+  const selectedMerchant = await post("/auth/merchant", { merchantId: secondaryMerchantId }, {
+    Cookie: sessionCookie,
+    Origin: portalOrigin,
+    "X-CSRF-Token": csrfToken,
+  });
+  assert.equal(selectedMerchant.status, 200);
+  assert.equal(selectedMerchant.json.selectedMerchantId, secondaryMerchantId);
+  const isolatedTransactions = await get("/payments", { Cookie: sessionCookie });
+  assert.equal(isolatedTransactions.status, 200);
+  assert.equal(isolatedTransactions.json.pagination.total, 0);
+  const crossMerchantTransaction = await get(`/payments/${txnId}`, { Cookie: sessionCookie });
+  assert.equal(crossMerchantTransaction.status, 403);
+  const isolatedSettlements = await get("/settlements", { Cookie: sessionCookie });
+  assert.equal(isolatedSettlements.status, 200);
+  assert.equal(isolatedSettlements.json.settlements.length, 0);
+  const crossMerchantSettlement = await get(`/settlements/${settlementId}`, { Cookie: sessionCookie });
+  assert.equal(crossMerchantSettlement.status, 403);
+
+  const loggedOut = await post("/auth/logout", {}, {
+    Cookie: sessionCookie,
+    Origin: portalOrigin,
+    "X-CSRF-Token": csrfToken,
+  });
+  assert.equal(loggedOut.status, 204);
+  const expiredSession = await get("/auth/session", { Cookie: sessionCookie });
+  assert.equal(expiredSession.status, 401);
+
+  await testDatabase.query(
+    `DELETE FROM merchant_portal_audit_events WHERE user_id = $1`,
+    [portalUserId]
+  );
+  await testDatabase.query(
+    `DELETE FROM api_keys WHERE merchant_id = 'merchant_sandbox_1' AND name = $1`,
+    [`Portal test key ${testRunId}`]
+  );
+  await testDatabase.query(
+    `DELETE FROM merchant_portal_memberships WHERE user_id = $1`,
+    [portalUserId]
+  );
+  await testDatabase.query(`DELETE FROM portal_users WHERE id = $1`, [portalUserId]);
+  await testDatabase.query(`DELETE FROM merchants WHERE id = $1`, [secondaryMerchantId]);
+  await testDatabase.query(`DELETE FROM settlement_batches WHERE id = $1`, [settlementId]);
+  for (const [key, value] of Object.entries(originalPortalEnvironment)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  console.log("PASS: portal sessions, CSRF protection, membership isolation, and user audit");
 
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await testDatabase.end();

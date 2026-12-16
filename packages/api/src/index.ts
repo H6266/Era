@@ -21,7 +21,17 @@ import helmet from "helmet";
 import cors from "cors";
 import pinoHttp from "pino-http";
 import { z, ZodError } from "zod";
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  authorizationCodeGrant,
+  buildAuthorizationUrl,
+  calculatePKCECodeChallenge,
+  discovery,
+  randomNonce,
+  randomPKCECodeVerifier,
+  randomState,
+  type Configuration as OidcConfiguration,
+} from "openid-client";
 import {
   PaymentOrchestrator,
   PostgresTransactionRepository,
@@ -90,19 +100,57 @@ const VerifySchema = z.object({
   providerReference: z.string().optional(),
 });
 
+const PaymentStatusSchema = z.enum([
+  "pending", "authorized", "captured", "settled", "failed",
+  "refunded", "partially_refunded", "chargebacked", "cancelled",
+]);
+const MerchantPageQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).max(10_000).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+}).strict();
+const SettlementListQuerySchema = z.object({
+  limit: z.coerce.number().int().safe().min(1).default(50),
+}).strict();
+const PaymentListQuerySchema = MerchantPageQuerySchema.extend({
+  status: PaymentStatusSchema.optional(),
+  currency: CurrencySchema.optional(),
+  search: z.string().trim().min(1).max(100).optional(),
+  from: z.string().datetime().optional(),
+  to: z.string().datetime().optional(),
+  minAmount: z.coerce.number().int().nonnegative().safe().optional(),
+  maxAmount: z.coerce.number().int().nonnegative().safe().optional(),
+}).strict().refine(
+  (value) => !value.from || !value.to || value.from <= value.to,
+  { message: "from must be earlier than or equal to to", path: ["from"] }
+).refine(
+  (value) => value.minAmount === undefined || value.maxAmount === undefined ||
+    value.minAmount <= value.maxAmount,
+  { message: "minAmount must be less than or equal to maxAmount", path: ["minAmount"] }
+);
+
 const CaptureSchema = z.object({
   amount: z.number().positive(),
 });
 
 const RefundSchema = z.object({
-  amount: z.number().positive(),
-});
+  amount: z.number().int().positive().safe(),
+}).strict();
+const IdempotencyKeySchema = z.string().trim().min(1).max(255);
 
 const WebhookEndpointSchema = z.object({
   url: z.string().url(),
   secret: z.string().min(16),
   events: z.array(z.string()).min(1),
 });
+const WebhookEndpointUpdateSchema = z.object({
+  url: z.string().url().optional(),
+  secret: z.string().min(16).optional(),
+  events: z.array(z.string()).min(1).optional(),
+  active: z.boolean().optional(),
+}).strict().refine(
+  (value) => Object.keys(value).length > 0,
+  { message: "At least one webhook endpoint field must be provided" }
+);
 const WebhookDeliveryLimitSchema = z.coerce.number().int().min(1).max(100).default(50);
 
 const RefundPolicySchema = z.object({
@@ -151,7 +199,15 @@ const ChargebackCreateSchema = z.object({
 
 interface AuthContext {
   merchantId: string;
-  apiKeyId: string;
+  apiKeyId?: string;
+  userId?: string;
+  sessionId?: string;
+  sessionToken?: string;
+  portalUser?: {
+    email: string;
+    displayName: string;
+  };
+  authType: "api_key" | "portal_session";
   scopes: ApiScope[];
 }
 
@@ -185,9 +241,46 @@ function publicWebhookDelivery(delivery: WebhookDelivery) {
   };
 }
 
+function publicSettlementBatch(batch: SettlementBatch) {
+  const row = batch as SettlementBatch & Partial<{
+    merchant_id: string;
+    total_amount: string | number;
+    transaction_count: string | number;
+    settlement_type: SettlementType;
+    schedule_at: string | Date;
+    created_at: string | Date;
+    paid_at: string | Date | null;
+  }>;
+  const totalAmountMinor = String(row.total_amount ?? row.totalAmount);
+  if (!/^\d+$/.test(totalAmountMinor)) {
+    throw new Error("Settlement batch has an invalid total amount");
+  }
+  const totalAmount = Number(totalAmountMinor);
+  const scheduleAt = row.schedule_at ?? row.scheduleAt;
+  const createdAt = row.created_at ?? row.createdAt;
+  const paidAt = row.paid_at ?? row.paidAt;
+  const formatDate = (value: string | Date): string =>
+    value instanceof Date ? value.toISOString() : value;
+
+  return {
+    id: row.id,
+    merchantId: row.merchant_id ?? row.merchantId,
+    currency: row.currency,
+    ...(Number.isSafeInteger(totalAmount) ? { totalAmount } : {}),
+    totalAmountMinor,
+    transactionCount: Number(row.transaction_count ?? row.transactionCount),
+    status: row.status,
+    settlementType: row.settlement_type ?? row.settlementType,
+    scheduleAt: formatDate(scheduleAt),
+    createdAt: formatDate(createdAt),
+    ...(paidAt == null ? {} : { paidAt: formatDate(paidAt) }),
+  };
+}
+
 const API_SCOPES = [
   "payments:write",
   "payments:read",
+  "refunds:read",
   "refunds:write",
   "webhooks:write",
   "webhooks:read",
@@ -206,6 +299,48 @@ const API_SCOPES = [
 ] as const;
 type ApiScope = (typeof API_SCOPES)[number];
 const API_KEY_SCOPES = [...API_SCOPES];
+const PortalRoleSchema = z.enum(["owner", "admin", "developer", "finance", "viewer"]);
+type PortalRole = z.infer<typeof PortalRoleSchema>;
+
+const PORTAL_ROLE_SCOPES: Record<PortalRole, ApiScope[]> = {
+  owner: [
+    "payments:read", "payments:write", "refunds:read", "refunds:write", "webhooks:read", "webhooks:write",
+    "policies:read", "policies:write", "transfers:read", "transfers:write",
+    "chargebacks:write", "reconciliation:read", "reconciliation:write",
+    "settlements:read", "api_keys:read", "api_keys:write",
+  ],
+  admin: [
+    "payments:read", "payments:write", "refunds:read", "refunds:write", "webhooks:read", "webhooks:write",
+    "policies:read", "policies:write", "transfers:read", "transfers:write",
+    "chargebacks:write", "reconciliation:read", "reconciliation:write",
+    "settlements:read", "api_keys:read", "api_keys:write",
+  ],
+  developer: [
+    "payments:read", "payments:write", "webhooks:read", "webhooks:write",
+    "api_keys:read", "api_keys:write",
+  ],
+  finance: [
+    "payments:read", "refunds:read", "refunds:write", "transfers:read", "chargebacks:write",
+    "reconciliation:read", "reconciliation:write", "settlements:read",
+  ],
+  viewer: [
+    "payments:read", "refunds:read", "webhooks:read", "reconciliation:read", "settlements:read",
+  ],
+};
+
+interface PortalSettings {
+  issuer: URL;
+  clientId: string;
+  clientSecret: string;
+  redirectUri: URL;
+  portalOrigin: string;
+  sessionSecret: string;
+}
+
+const PORTAL_SESSION_COOKIE = "era_portal_session";
+const OIDC_STATE_COOKIE = "era_oidc_state";
+const PORTAL_SESSION_DURATION_SECONDS = 8 * 60 * 60;
+let oidcConfigurationPromise: Promise<OidcConfiguration> | undefined;
 
 const ApiKeyCreateSchema = z.object({
   name: z.string().trim().min(1).max(100),
@@ -247,6 +382,122 @@ class RateLimitStoreError extends Error {
 
 function hashApiKey(apiKey: string): string {
   return createHash("sha256").update(apiKey).digest("hex");
+}
+
+function getPortalSettings(): PortalSettings | null {
+  const issuer = process.env.ERA_OIDC_ISSUER;
+  const clientId = process.env.ERA_OIDC_CLIENT_ID;
+  const clientSecret = process.env.ERA_OIDC_CLIENT_SECRET;
+  const redirectUri = process.env.ERA_OIDC_REDIRECT_URI;
+  const sessionSecret = process.env.ERA_SESSION_SECRET;
+  const configuredValues = [issuer, clientId, clientSecret, redirectUri, sessionSecret];
+  if (configuredValues.every((value) => !value)) return null;
+  if (configuredValues.some((value) => !value)) {
+    throw new Error("All ERA dashboard authentication settings must be configured together");
+  }
+  if (!issuer || !clientId || !clientSecret || !redirectUri || !sessionSecret) return null;
+
+  const issuerUrl = new URL(issuer);
+  const callbackUrl = new URL(redirectUri);
+  const portalOriginUrl = process.env.ERA_PORTAL_ORIGIN
+    ? new URL(process.env.ERA_PORTAL_ORIGIN)
+    : callbackUrl;
+  const allowLocalHttp = process.env.NODE_ENV !== "production" &&
+    ["localhost", "127.0.0.1", "::1"].includes(issuerUrl.hostname) &&
+    ["localhost", "127.0.0.1", "::1"].includes(callbackUrl.hostname) &&
+    ["localhost", "127.0.0.1", "::1"].includes(portalOriginUrl.hostname);
+  if (
+    (issuerUrl.protocol !== "https:" && !allowLocalHttp) ||
+    (callbackUrl.protocol !== "https:" && !allowLocalHttp) ||
+    (portalOriginUrl.protocol !== "https:" && !allowLocalHttp) ||
+    issuerUrl.username ||
+    issuerUrl.password ||
+    issuerUrl.search ||
+    issuerUrl.hash ||
+    callbackUrl.username ||
+    callbackUrl.password ||
+    callbackUrl.search ||
+    callbackUrl.hash ||
+    callbackUrl.pathname !== "/auth/oidc/callback" ||
+    portalOriginUrl.username ||
+    portalOriginUrl.password ||
+    portalOriginUrl.pathname !== "/" ||
+    portalOriginUrl.search ||
+    portalOriginUrl.hash ||
+    Buffer.byteLength(sessionSecret) < 32
+  ) {
+    throw new Error("Invalid secure portal authentication configuration");
+  }
+  return {
+    issuer: issuerUrl,
+    clientId,
+    clientSecret,
+    redirectUri: callbackUrl,
+    portalOrigin: portalOriginUrl.origin,
+    sessionSecret,
+  };
+}
+
+async function getOidcConfiguration(settings: PortalSettings): Promise<OidcConfiguration> {
+  if (!oidcConfigurationPromise) {
+    oidcConfigurationPromise = discovery(
+      settings.issuer,
+      settings.clientId,
+      { client_secret: settings.clientSecret }
+    ).catch((error: unknown) => {
+      oidcConfigurationPromise = undefined;
+      throw error;
+    });
+  }
+  return oidcConfigurationPromise;
+}
+
+function getCookieValue(req: Request, name: string): string | undefined {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return undefined;
+  for (const part of cookieHeader.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator < 0 || part.slice(0, separator).trim() !== name) continue;
+    return part.slice(separator + 1).trim();
+  }
+  return undefined;
+}
+
+function portalCsrfToken(sessionToken: string, sessionSecret: string): string {
+  return createHmac("sha256", sessionSecret).update(sessionToken).digest("base64url");
+}
+
+function validPortalCsrf(req: Request, sessionToken: string, settings: PortalSettings): boolean {
+  const supplied = req.headers["x-csrf-token"];
+  const origin = req.headers.origin;
+  if (typeof supplied !== "string" || origin !== settings.portalOrigin) return false;
+  const expected = Buffer.from(portalCsrfToken(sessionToken, settings.sessionSecret));
+  const actual = Buffer.from(supplied);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function setAuthCookie(
+  res: Response,
+  name: string,
+  value: string,
+  maxAgeSeconds: number
+): void {
+  res.cookie(name, value, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+    maxAge: maxAgeSeconds * 1000,
+  });
+}
+
+function clearAuthCookie(res: Response, name: string): void {
+  res.clearCookie(name, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    path: "/",
+  });
 }
 
 async function ensureBootstrapApiKey(): Promise<void> {
@@ -299,6 +550,7 @@ async function authenticate(req: Request): Promise<AuthContext | null> {
     return {
       merchantId: row.merchant_id,
       apiKeyId: row.id,
+      authType: "api_key",
       scopes: z.array(z.enum(API_SCOPES)).parse(row.scopes),
     };
   } catch (err) {
@@ -319,11 +571,47 @@ async function authenticate(req: Request): Promise<AuthContext | null> {
           process.env.ERA_BOOTSTRAP_MERCHANT_ID ??
           "merchant_sandbox_1",
         apiKeyId: "sandbox",
+        authType: "api_key",
         scopes: API_KEY_SCOPES,
       };
     }
   }
   return null;
+}
+
+async function authenticatePortalSession(req: Request): Promise<AuthContext | null> {
+  const settings = getPortalSettings();
+  const token = getCookieValue(req, PORTAL_SESSION_COOKIE);
+  if (!settings || !token || !/^[A-Za-z0-9_-]{40,}$/.test(token)) return null;
+
+  const result = await authPool.query(
+    `SELECT s.id AS session_id, s.user_id, s.selected_merchant_id,
+            u.email, u.display_name, mp.role
+     FROM merchant_portal_sessions s
+     JOIN portal_users u ON u.id = s.user_id AND u.status = 'active'
+     JOIN merchant_portal_memberships mp
+       ON mp.user_id = u.id
+      AND mp.merchant_id = s.selected_merchant_id
+      AND mp.status = 'active'
+     JOIN merchants m ON m.id = mp.merchant_id AND m.status = 'active'
+     WHERE s.token_hash = $1 AND s.expires_at > NOW()`,
+    [hashApiKey(token)]
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  const role = PortalRoleSchema.parse(row.role);
+  return {
+    merchantId: row.selected_merchant_id,
+    userId: row.user_id,
+    sessionId: row.session_id,
+    sessionToken: token,
+    authType: "portal_session",
+    scopes: PORTAL_ROLE_SCOPES[role],
+    portalUser: {
+      email: row.email,
+      displayName: row.display_name,
+    },
+  };
 }
 
 function getAuthContext(req: Request): AuthContext {
@@ -351,23 +639,47 @@ async function insertApiKeyAudit(
   client: PoolClient,
   merchantId: string,
   apiKeyId: string,
-  actorApiKeyId: string,
+  actor: AuthContext,
   action: ApiKeyAuditAction,
   correlationId: string
 ): Promise<void> {
   await client.query(
-    `INSERT INTO api_key_audit_events (id, merchant_id, api_key_id, actor_api_key_id, action, correlation_id)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
-    [randomUUID(), merchantId, apiKeyId, actorApiKeyId, action, correlationId]
+    `INSERT INTO api_key_audit_events
+       (id, merchant_id, api_key_id, actor_api_key_id, actor_user_id, action, correlation_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      randomUUID(),
+      merchantId,
+      apiKeyId,
+      actor.apiKeyId ?? null,
+      actor.userId ?? null,
+      action,
+      correlationId,
+    ]
   );
 }
 
 async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
   try {
-    const ctx = await authenticate(req);
+    const apiKey = req.headers["x-api-key"];
+    const ctx = typeof apiKey === "string"
+      ? await authenticate(req)
+      : await authenticatePortalSession(req);
     if (!ctx) {
-      res.status(401).json({ error: "unauthorized", message: "Missing or invalid x-api-key header" });
+      res.status(401).json({ error: "unauthorized", message: "Missing or invalid authentication" });
       return;
+    }
+    if (ctx.authType === "portal_session") {
+      const settings = getPortalSettings();
+      if (
+        !settings ||
+        !ctx.sessionToken ||
+        (!["GET", "HEAD", "OPTIONS"].includes(req.method) &&
+          !validPortalCsrf(req, ctx.sessionToken, settings))
+      ) {
+        res.status(403).json({ error: "csrf_validation_failed" });
+        return;
+      }
     }
     (req as Request & { auth?: AuthContext }).auth = ctx;
     next();
@@ -705,7 +1017,14 @@ app.use(pinoHttp({
     return requestId;
   },
   redact: {
-    paths: ["req.headers.x-api-key", "req.headers.stripe-signature"],
+    paths: [
+      "req.headers.x-api-key",
+      "req.headers.idempotency-key",
+      "req.headers.stripe-signature",
+      "req.headers.cookie",
+      "req.headers.x-csrf-token",
+      "req.headers.authorization",
+    ],
     censor: "[REDACTED]",
   },
 }));
@@ -782,10 +1101,531 @@ async function rateLimitMiddleware(
 
 /* Routes */
 
+app.get("/auth/oidc/status", handler(async (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ configured: getPortalSettings() !== null });
+}));
+
+app.get("/auth/oidc/start", handler(async (_req, res) => {
+  const settings = getPortalSettings();
+  res.setHeader("Cache-Control", "no-store");
+  if (!settings) {
+    res.status(503).json({
+      error: "authentication_not_configured",
+      message: "Secure merchant sign-in is not configured",
+    });
+    return;
+  }
+
+  const state = randomState();
+  const nonce = randomNonce();
+  const verifier = randomPKCECodeVerifier();
+  const challenge = await calculatePKCECodeChallenge(verifier);
+  await authPool.query(
+    `DELETE FROM portal_oidc_requests WHERE expires_at <= NOW()`
+  );
+  await authPool.query(
+    `INSERT INTO portal_oidc_requests (state_hash, nonce, pkce_verifier, expires_at)
+     VALUES ($1, $2, $3, NOW() + INTERVAL '5 minutes')`,
+    [hashApiKey(state), nonce, verifier]
+  );
+
+  setAuthCookie(res, OIDC_STATE_COOKIE, state, 5 * 60);
+  const configuration = await getOidcConfiguration(settings);
+  const authorizationUrl = buildAuthorizationUrl(configuration, {
+    redirect_uri: settings.redirectUri.href,
+    response_type: "code",
+    scope: "openid email profile",
+    state,
+    nonce,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  });
+  res.redirect(302, authorizationUrl.href);
+}));
+
+app.get("/auth/oidc/callback", handler(async (req, res) => {
+  const settings = getPortalSettings();
+  res.setHeader("Cache-Control", "no-store");
+  clearAuthCookie(res, OIDC_STATE_COOKIE);
+  if (!settings) {
+    res.status(503).json({ error: "authentication_not_configured" });
+    return;
+  }
+
+  const state = typeof req.query.state === "string" ? req.query.state : "";
+  const stateCookie = getCookieValue(req, OIDC_STATE_COOKIE);
+  const code = typeof req.query.code === "string" ? req.query.code : "";
+  if (
+    !state ||
+    !stateCookie ||
+    !code ||
+    Buffer.byteLength(state) !== Buffer.byteLength(stateCookie) ||
+    !timingSafeEqual(Buffer.from(state), Buffer.from(stateCookie))
+  ) {
+    res.redirect(303, "/login?error=sign_in_failed");
+    return;
+  }
+
+  const stateResult = await authPool.query(
+    `DELETE FROM portal_oidc_requests
+     WHERE state_hash = $1 AND expires_at > NOW()
+     RETURNING nonce, pkce_verifier`,
+    [hashApiKey(state)]
+  );
+  const oidcRequest = stateResult.rows[0];
+  if (!oidcRequest) {
+    res.redirect(303, "/login?error=sign_in_expired");
+    return;
+  }
+
+  const callbackUrl = new URL(req.originalUrl, settings.redirectUri);
+  if (callbackUrl.pathname !== settings.redirectUri.pathname) {
+    res.redirect(303, "/login?error=sign_in_failed");
+    return;
+  }
+  const configuration = await getOidcConfiguration(settings);
+  const tokens = await authorizationCodeGrant(configuration, callbackUrl, {
+    expectedState: state,
+    expectedNonce: oidcRequest.nonce,
+    pkceCodeVerifier: oidcRequest.pkce_verifier,
+  });
+  const claims = tokens.claims();
+  if (
+    !claims ||
+    typeof claims.sub !== "string" ||
+    typeof claims.email !== "string" ||
+    claims.email_verified !== true
+  ) {
+    res.redirect(303, "/login?error=verified_email_required");
+    return;
+  }
+
+  const email = claims.email.trim().toLowerCase();
+  if (!email || email.length > 320) {
+    res.redirect(303, "/login?error=verified_email_required");
+    return;
+  }
+
+  const client = await authPool.connect();
+  let sessionToken: string | undefined;
+  try {
+    await client.query("BEGIN");
+    const invitation = await client.query(
+      `SELECT 1
+       FROM merchant_portal_memberships mp
+       JOIN merchants m ON m.id = mp.merchant_id AND m.status = 'active'
+       WHERE LOWER(mp.invited_email) = $1 AND mp.status = 'active'
+       LIMIT 1`,
+      [email]
+    );
+    if (!invitation.rows[0]) {
+      await client.query("ROLLBACK");
+      res.redirect(303, "/login?error=access_not_provisioned");
+      return;
+    }
+
+    const displayName = typeof claims.name === "string" && claims.name.trim()
+      ? claims.name.trim().slice(0, 200)
+      : email.split("@")[0];
+    const userResult = await client.query(
+      `INSERT INTO portal_users (id, issuer, subject, email, display_name)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (issuer, subject) DO UPDATE SET
+         email = EXCLUDED.email,
+         display_name = EXCLUDED.display_name,
+         updated_at = NOW()
+       RETURNING id, status`,
+      [randomUUID(), settings.issuer.href, claims.sub, email, displayName]
+    );
+    const user = userResult.rows[0];
+    if (user.status !== "active") {
+      await client.query("ROLLBACK");
+      res.redirect(303, "/login?error=access_not_provisioned");
+      return;
+    }
+
+    await client.query(
+      `UPDATE merchant_portal_memberships mp
+       SET user_id = $1
+       FROM merchants m
+       WHERE m.id = mp.merchant_id
+         AND m.status = 'active'
+         AND mp.user_id IS NULL
+         AND LOWER(mp.invited_email) = $2
+         AND mp.status = 'active'`,
+      [user.id, email]
+    );
+    const membershipResult = await client.query(
+      `SELECT mp.merchant_id, m.name AS merchant_name
+       FROM merchant_portal_memberships mp
+       JOIN merchants m ON m.id = mp.merchant_id AND m.status = 'active'
+       WHERE mp.user_id = $1 AND mp.status = 'active'
+       ORDER BY m.name, mp.merchant_id`,
+      [user.id]
+    );
+    const membership = membershipResult.rows[0];
+    if (!membership) {
+      await client.query("ROLLBACK");
+      res.redirect(303, "/login?error=access_not_provisioned");
+      return;
+    }
+
+    sessionToken = randomBytes(32).toString("base64url");
+    await client.query(
+      `INSERT INTO merchant_portal_sessions
+         (id, token_hash, user_id, selected_merchant_id, expires_at)
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '8 hours')`,
+      [
+        randomUUID(),
+        hashApiKey(sessionToken),
+        user.id,
+        membership.merchant_id,
+      ]
+    );
+    await client.query(
+      `INSERT INTO merchant_portal_audit_events (id, user_id, merchant_id, action, request_id)
+       VALUES ($1, $2, $3, 'login', $4)`,
+      [randomUUID(), user.id, membership.merchant_id, getRequestId(req)]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  if (!sessionToken) throw new Error("Portal session was not created");
+  setAuthCookie(res, PORTAL_SESSION_COOKIE, sessionToken, PORTAL_SESSION_DURATION_SECONDS);
+  res.redirect(303, "/");
+}));
+
+app.get("/auth/session", handler(async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const context = await authenticatePortalSession(req);
+  const settings = getPortalSettings();
+  if (
+    !settings ||
+    !context ||
+    !context.userId ||
+    !context.sessionId ||
+    !context.sessionToken ||
+    !context.portalUser
+  ) {
+    clearAuthCookie(res, PORTAL_SESSION_COOKIE);
+    res.status(401).json({ error: "unauthorized" });
+    return;
+  }
+
+  const result = await authPool.query(
+    `SELECT mp.merchant_id, m.name AS merchant_name, mp.role
+     FROM merchant_portal_memberships mp
+     JOIN merchants m ON m.id = mp.merchant_id AND m.status = 'active'
+     WHERE mp.user_id = $1 AND mp.status = 'active'
+     ORDER BY m.name, mp.merchant_id`,
+    [context.userId]
+  );
+  res.json({
+    user: context.portalUser,
+    memberships: result.rows.map((row) => ({
+      merchantId: row.merchant_id,
+      merchantName: row.merchant_name,
+      role: PortalRoleSchema.parse(row.role),
+    })),
+    selectedMerchantId: context.merchantId,
+    scopes: context.scopes,
+    csrfToken: portalCsrfToken(context.sessionToken, settings.sessionSecret),
+    environment: process.env.ERA_ENVIRONMENT === "sandbox" || process.env.ERA_ENVIRONMENT === "live"
+      ? process.env.ERA_ENVIRONMENT
+      : "unknown",
+  });
+}));
+
+app.post("/auth/merchant", handler(async (req, res) => {
+  const context = await authenticatePortalSession(req);
+  const settings = getPortalSettings();
+  if (!context || !context.userId || !context.sessionId || !context.sessionToken || !settings) {
+    res.status(401).json({ error: "unauthorized" });
+    return;
+  }
+  if (!validPortalCsrf(req, context.sessionToken, settings)) {
+    res.status(403).json({ error: "csrf_validation_failed" });
+    return;
+  }
+  const { merchantId } = z.object({ merchantId: z.string().min(1) }).strict().parse(req.body);
+  const membership = await authPool.query(
+    `SELECT m.id
+     FROM merchant_portal_memberships mp
+     JOIN merchants m ON m.id = mp.merchant_id AND m.status = 'active'
+     WHERE mp.user_id = $1 AND mp.merchant_id = $2 AND mp.status = 'active'`,
+    [context.userId, merchantId]
+  );
+  if (!membership.rows[0]) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `UPDATE merchant_portal_sessions
+       SET selected_merchant_id = $1, last_seen_at = NOW()
+       WHERE id = $2 AND user_id = $3 AND expires_at > NOW()`,
+      [merchantId, context.sessionId, context.userId]
+    );
+    await client.query(
+      `INSERT INTO merchant_portal_audit_events (id, user_id, merchant_id, action, request_id)
+       VALUES ($1, $2, $3, 'merchant_selected', $4)`,
+      [randomUUID(), context.userId, merchantId, getRequestId(req)]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  res.json({ selectedMerchantId: merchantId });
+}));
+
+app.post("/auth/logout", handler(async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const context = await authenticatePortalSession(req);
+  if (!context) {
+    clearAuthCookie(res, PORTAL_SESSION_COOKIE);
+    res.status(204).send();
+    return;
+  }
+  const settings = getPortalSettings();
+  if (!context.sessionToken || !settings || !validPortalCsrf(req, context.sessionToken, settings)) {
+    res.status(403).json({ error: "csrf_validation_failed" });
+    return;
+  }
+
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `DELETE FROM merchant_portal_sessions WHERE id = $1 AND user_id = $2`,
+      [context.sessionId, context.userId]
+    );
+    await client.query(
+      `INSERT INTO merchant_portal_audit_events (id, user_id, merchant_id, action, request_id)
+       VALUES ($1, $2, $3, 'logout', $4)`,
+      [randomUUID(), context.userId, context.merchantId, getRequestId(req)]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  clearAuthCookie(res, PORTAL_SESSION_COOKIE);
+  res.status(204).send();
+}));
+
+app.get("/merchant/summary", requireAuth, requireScope("payments:read"), handler(async (req, res) => {
+  const { merchantId } = getAuthContext(req);
+  const [transactions, ledger] = await Promise.all([
+    authPool.query(
+      `SELECT currency,
+              COUNT(*)::TEXT AS transaction_count,
+              COUNT(*) FILTER (WHERE status IN ('pending', 'authorized'))::TEXT AS pending_count,
+              COALESCE(SUM(amount) FILTER (WHERE status IN ('pending', 'authorized')), 0)::TEXT AS pending_amount_minor,
+              COUNT(*) FILTER (WHERE status = 'failed')::TEXT AS failed_count,
+              COUNT(*) FILTER (WHERE status = 'settled')::TEXT AS settled_count
+       FROM transactions
+       WHERE merchant_id = $1
+       GROUP BY currency
+       ORDER BY currency`,
+      [merchantId]
+    ),
+    authPool.query(
+      `SELECT t.currency,
+              COUNT(DISTINCT le.transaction_id) FILTER (
+                WHERE le.account = 'settlement:' || t.currency
+                  AND le.reference LIKE 'capture:%'
+              )::TEXT AS captured_count,
+              COUNT(DISTINCT le.transaction_id) FILTER (
+                WHERE le.account = 'merchant:' || t.merchant_id
+                  AND le.reference LIKE 'refund:%'
+              )::TEXT AS refunded_count,
+              COALESCE(SUM(le.credit) FILTER (
+                WHERE le.account = 'settlement:' || t.currency
+                  AND le.reference LIKE 'capture:%'
+              ), 0)::TEXT AS captured_gross_minor,
+              COALESCE(SUM(le.debit) FILTER (
+                WHERE le.account = 'settlement:' || t.currency
+                  AND le.reference LIKE 'refund:%'
+              ), 0)::TEXT AS refunded_minor
+       FROM ledger_entries le
+       JOIN transactions t ON t.id = le.transaction_id
+       WHERE t.merchant_id = $1
+       GROUP BY t.currency
+       ORDER BY t.currency`,
+      [merchantId]
+    ),
+  ]);
+  const ledgerByCurrency = new Map(ledger.rows.map((row) => [row.currency, row]));
+  const currencies = transactions.rows.map((row) => {
+    const ledgerRow = ledgerByCurrency.get(row.currency);
+    const capturedGrossMinor = BigInt(ledgerRow?.captured_gross_minor ?? "0");
+    const refundedMinor = BigInt(ledgerRow?.refunded_minor ?? "0");
+    return {
+      currency: row.currency,
+      transactionCount: Number(row.transaction_count),
+      pendingCount: Number(row.pending_count),
+      pendingAmountMinor: row.pending_amount_minor,
+      failedCount: Number(row.failed_count),
+      capturedCount: Number(ledgerRow?.captured_count ?? "0"),
+      settledCount: Number(row.settled_count),
+      refundedCount: Number(ledgerRow?.refunded_count ?? "0"),
+      capturedGrossMinor: capturedGrossMinor.toString(),
+      refundedMinor: refundedMinor.toString(),
+      netCapturedMinor: (capturedGrossMinor - refundedMinor).toString(),
+    };
+  });
+  res.json({ currencies });
+}));
+
+app.get("/payments", requireAuth, requireScope("payments:read"), handler(async (req, res) => {
+  const context = getAuthContext(req);
+  const filters = PaymentListQuerySchema.parse(req.query);
+  const values: Array<string | number> = [context.merchantId];
+  const clauses = ["merchant_id = $1"];
+  const addValue = (value: string | number): string => {
+    values.push(value);
+    return `$${values.length}`;
+  };
+  if (filters.status) clauses.push(`status = ${addValue(filters.status)}`);
+  if (filters.currency) clauses.push(`currency = ${addValue(filters.currency)}`);
+  if (filters.from) clauses.push(`created_at >= ${addValue(filters.from)}`);
+  if (filters.to) clauses.push(`created_at <= ${addValue(filters.to)}`);
+  if (filters.minAmount !== undefined) clauses.push(`amount >= ${addValue(filters.minAmount)}`);
+  if (filters.maxAmount !== undefined) clauses.push(`amount <= ${addValue(filters.maxAmount)}`);
+  if (filters.search) {
+    const search = addValue(`%${filters.search}%`);
+    clauses.push(`(id ILIKE ${search} OR COALESCE(provider_reference, '') ILIKE ${search}
+      OR COALESCE(customer_id, '') ILIKE ${search} OR COALESCE(description, '') ILIKE ${search})`);
+  }
+  const whereClause = clauses.join(" AND ");
+  const count = await authPool.query(
+    `SELECT COUNT(*)::TEXT AS total FROM transactions WHERE ${whereClause}`,
+    values
+  );
+  const pageValues = [...values];
+  pageValues.push(filters.limit, (filters.page - 1) * filters.limit);
+  const transactions = await authPool.query(
+    `SELECT id, status, amount::TEXT AS amount_minor, currency, channel, provider,
+            provider_reference, customer_id, description, created_at, updated_at,
+            authorized_at, captured_at, settled_at, failure_reason
+     FROM transactions
+     WHERE ${whereClause}
+     ORDER BY created_at DESC, id DESC
+     LIMIT $${pageValues.length - 1} OFFSET $${pageValues.length}`,
+    pageValues
+  );
+  const total = Number(count.rows[0].total);
+  res.json({
+    transactions: transactions.rows.map((row) => ({
+      id: row.id,
+      status: row.status,
+      amountMinor: row.amount_minor,
+      currency: row.currency,
+      paymentMethod: row.channel,
+      provider: row.provider,
+      providerReference: row.provider_reference,
+      customerId: row.customer_id,
+      description: row.description,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      authorizedAt: row.authorized_at,
+      capturedAt: row.captured_at,
+      settledAt: row.settled_at,
+      failureReason: row.failure_reason,
+    })),
+    pagination: {
+      page: filters.page,
+      limit: filters.limit,
+      total,
+      totalPages: Math.ceil(total / filters.limit),
+    },
+  });
+}));
+
+app.get("/refunds", requireAuth, requireScope("refunds:read"), handler(async (req, res) => {
+  const { merchantId } = getAuthContext(req);
+  const pagination = MerchantPageQuerySchema.parse(req.query);
+  const parameters = [merchantId, pagination.limit, (pagination.page - 1) * pagination.limit];
+  const refundFeed = `
+    WITH refund_feed AS (
+      SELECT r.id::TEXT AS id, r.transaction_id, r.amount::TEXT AS amount_minor,
+             r.currency, r.status, r.provider_reference, r.last_error, r.created_at,
+             'refund_record'::TEXT AS source
+      FROM refunds r
+      WHERE r.merchant_id = $1
+      UNION ALL
+      SELECT ('legacy:' || t.id)::TEXT AS id, t.id AS transaction_id,
+             SUM(le.credit)::TEXT AS amount_minor, t.currency, 'completed'::TEXT AS status,
+             t.provider_reference, NULL::TEXT AS last_error, MAX(le.created_at) AS created_at,
+             'ledger_aggregate'::TEXT AS source
+      FROM ledger_entries le
+      JOIN transactions t ON t.id = le.transaction_id
+      WHERE t.merchant_id = $1
+        AND le.account = 'merchant:' || $1
+        AND le.credit > 0
+        AND le.reference LIKE 'refund:%'
+        AND NOT EXISTS (
+          SELECT 1 FROM refunds r WHERE r.transaction_id = t.id
+        )
+      GROUP BY t.id, t.currency, t.provider_reference
+    )
+  `;
+  const count = await authPool.query(`${refundFeed} SELECT COUNT(*)::TEXT AS total FROM refund_feed`, [merchantId]);
+  const refunds = await authPool.query(
+    `${refundFeed}
+     SELECT id, transaction_id, amount_minor, currency, status, provider_reference,
+            last_error, created_at, source
+     FROM refund_feed
+     ORDER BY created_at DESC, id DESC
+     LIMIT $2 OFFSET $3`,
+    parameters
+  );
+  const total = Number(count.rows[0].total);
+  res.json({
+    refunds: refunds.rows.map((row) => ({
+      id: row.id,
+      transactionId: row.transaction_id,
+      status: row.status,
+      currency: row.currency,
+      providerReference: row.provider_reference,
+      amountMinor: row.amount_minor,
+      lastError: row.last_error,
+      createdAt: row.created_at,
+      source: row.source,
+    })),
+    pagination: {
+      page: pagination.page,
+      limit: pagination.limit,
+      total,
+      totalPages: Math.ceil(total / pagination.limit),
+    },
+  });
+}));
+
 app.get("/api-keys", requireAuth, requireScope("api_keys:read"), handler(async (req, res) => {
   const context = getAuthContext(req);
   const result = await authPool.query(
-    `SELECT id, key_prefix, name, scopes, status, expires_at, last_used_at, created_at
+    `SELECT id, key_prefix, name, scopes,
+            CASE
+              WHEN status = 'active' AND expires_at IS NOT NULL AND expires_at <= NOW()
+                THEN 'expired'
+              ELSE status
+            END AS status,
+            expires_at, last_used_at, created_at
      FROM api_keys
      WHERE merchant_id = $1
      ORDER BY created_at DESC`,
@@ -797,7 +1637,7 @@ app.get("/api-keys", requireAuth, requireScope("api_keys:read"), handler(async (
 app.get("/api-keys/audit", requireAuth, requireScope("api_keys:read"), handler(async (req, res) => {
   const context = getAuthContext(req);
   const result = await authPool.query(
-    `SELECT id, api_key_id, actor_api_key_id, action, correlation_id, created_at
+    `SELECT id, api_key_id, actor_api_key_id, actor_user_id, action, correlation_id, created_at
      FROM api_key_audit_events
      WHERE merchant_id = $1
      ORDER BY created_at DESC
@@ -829,7 +1669,7 @@ app.post("/api-keys", requireAuth, requireScope("api_keys:write"), handler(async
       client,
       context.merchantId,
       id,
-      context.apiKeyId,
+      context,
       "created",
       getRequestId(req)
     );
@@ -897,7 +1737,7 @@ app.post("/api-keys/:id/rotate", requireAuth, requireScope("api_keys:write"), ha
       client,
       context.merchantId,
       existing.id,
-      context.apiKeyId,
+      context,
       "rotated",
       correlationId
     );
@@ -905,7 +1745,7 @@ app.post("/api-keys/:id/rotate", requireAuth, requireScope("api_keys:write"), ha
       client,
       context.merchantId,
       id,
-      context.apiKeyId,
+      context,
       "created",
       correlationId
     );
@@ -952,7 +1792,7 @@ app.delete("/api-keys/:id", requireAuth, requireScope("api_keys:write"), handler
       client,
       context.merchantId,
       req.params.id,
-      context.apiKeyId,
+      context,
       "revoked",
       getRequestId(req)
     );
@@ -1038,32 +1878,252 @@ app.post("/payments/:id/capture", requireAuth, requireScope("payments:write"), h
 
 app.post("/payments/:id/refund", requireAuth, requireScope("refunds:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const context = getAuthContext(req);
   const snapshot = await orchestrator.getTransaction(id);
   if (!snapshot) {
     res.status(404).json({ error: "not_found" });
     return;
   }
-  if (snapshot.merchantId !== (req as any).auth.merchantId) {
+  if (snapshot.merchantId !== context.merchantId) {
     res.status(403).json({ error: "forbidden", message: "payment does not belong to merchant" });
     return;
   }
   const { amount } = RefundSchema.parse(req.body);
-  const result = await orchestrator.refund(id, amount);
-  res.json({ result });
+  const idempotencyKey = IdempotencyKeySchema.parse(
+    req.get("Idempotency-Key") ?? randomUUID()
+  );
+  res.setHeader("Idempotency-Key", idempotencyKey);
+  const lockNames = [
+    `refund-key:${context.merchantId}:${hashApiKey(idempotencyKey)}`,
+    `refund-transaction:${context.merchantId}:${id}`,
+  ];
+  const client = await authPool.connect();
+  const acquiredLocks: string[] = [];
+  let reservedRefundId: string | undefined;
+  try {
+    for (const lockName of lockNames) {
+      await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [lockName]);
+      acquiredLocks.push(lockName);
+    }
+
+    const existing = await client.query(
+      `SELECT id, transaction_id, amount::TEXT AS amount_minor, status, result
+       FROM refunds
+       WHERE merchant_id = $1 AND idempotency_key_hash = $2`,
+      [context.merchantId, hashApiKey(idempotencyKey)]
+    );
+    const existingRefund = existing.rows[0];
+    if (existingRefund) {
+      if (existingRefund.transaction_id !== id || existingRefund.amount_minor !== String(amount)) {
+        res.status(409).json({
+          error: "idempotency_key_conflict",
+          message: "This idempotency key was already used for a different refund request",
+        });
+        return;
+      }
+      if (existingRefund.status === "completed" && existingRefund.result) {
+        res.status(200).json({
+          result: existingRefund.result,
+          refund: { id: existingRefund.id, status: existingRefund.status },
+          fromCache: true,
+        });
+        return;
+      }
+      res.status(409).json({
+        error: existingRefund.status === "failed" ? "idempotency_key_failed" : "refund_outcome_unknown",
+        message: existingRefund.status === "failed"
+          ? "This refund request failed; use a new key after reviewing the failure"
+          : "This refund request is still being processed or needs verification. Do not retry with a new key yet.",
+      });
+      return;
+    }
+
+    const transaction = await client.query(
+      `SELECT amount::TEXT AS amount_minor, currency
+       FROM transactions
+       WHERE id = $1 AND merchant_id = $2`,
+      [id, context.merchantId]
+    );
+    const transactionRow = transaction.rows[0];
+    if (!transactionRow) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const [ledgerRefunds, unresolvedRefunds] = await Promise.all([
+      client.query(
+        `SELECT COALESCE(SUM(credit), 0)::TEXT AS amount_minor
+         FROM ledger_entries
+         WHERE transaction_id = $1
+           AND account = 'merchant:' || $2
+           AND credit > 0
+           AND reference LIKE 'refund:%'`,
+        [id, context.merchantId]
+      ),
+      client.query(
+        `SELECT COALESCE(SUM(amount), 0)::TEXT AS amount_minor
+         FROM refunds
+         WHERE merchant_id = $1 AND transaction_id = $2
+           AND status IN ('processing', 'unknown')`,
+        [context.merchantId, id]
+      ),
+    ]);
+    const alreadyRefunded = BigInt(ledgerRefunds.rows[0].amount_minor);
+    const reservedAmount = BigInt(unresolvedRefunds.rows[0].amount_minor);
+    if (reservedAmount > 0n) {
+      res.status(409).json({
+        error: "refund_outcome_unknown",
+        message: "An earlier refund has an unresolved provider outcome. Verify it before submitting another refund.",
+      });
+      return;
+    }
+    const remaining = BigInt(transactionRow.amount_minor) - alreadyRefunded - reservedAmount;
+    if (BigInt(amount) > remaining) {
+      res.status(409).json({
+        error: "refund_amount_exceeds_remaining",
+        message: "The requested refund exceeds the amount remaining after completed and unresolved refunds",
+      });
+      return;
+    }
+
+    reservedRefundId = randomUUID();
+    await client.query(
+      `INSERT INTO refunds
+         (id, merchant_id, transaction_id, idempotency_key_hash, amount, currency, status)
+       VALUES ($1, $2, $3, $4, $5, $6, 'processing')`,
+      [
+        reservedRefundId,
+        context.merchantId,
+        id,
+        hashApiKey(idempotencyKey),
+        amount,
+        transactionRow.currency,
+      ]
+    );
+    let result: PaymentResult;
+    try {
+      result = await orchestrator.refund(id, amount);
+    } catch (error) {
+      const validationErrors = [
+        "Partial refunds not allowed",
+        "exceeds maximum percentage",
+        "exceeds maximum amount",
+        "Refund window",
+        "exceeds 50%",
+      ];
+      if (error instanceof Error && validationErrors.some((message) => error.message.includes(message))) {
+        await client.query(
+          `UPDATE refunds SET status = 'failed', last_error = 'Refund policy rejected the request', updated_at = NOW()
+           WHERE id = $1`,
+          [reservedRefundId]
+        );
+        throw error;
+      }
+      await client.query(
+        `UPDATE refunds SET status = 'unknown', last_error = 'Provider outcome requires verification', updated_at = NOW()
+         WHERE id = $1`,
+        [reservedRefundId]
+      );
+      req.log.error(
+        { refundId: reservedRefundId, transactionId: id },
+        "Refund provider outcome requires verification"
+      );
+      res.status(503).json({
+        error: "refund_outcome_unknown",
+        message: "ERA could not confirm the provider outcome. Verify the payment before submitting another refund.",
+        refundId: reservedRefundId,
+      });
+      return;
+    }
+
+    await client.query(
+      `UPDATE refunds
+       SET status = 'completed', provider_reference = $2, result = $3, updated_at = NOW()
+       WHERE id = $1`,
+      [reservedRefundId, result.providerReference ?? null, JSON.stringify(result)]
+    );
+    res.status(200).json({
+      result,
+      refund: { id: reservedRefundId, status: "completed" },
+      fromCache: false,
+    });
+  } finally {
+    try {
+      for (const lockName of acquiredLocks.reverse()) {
+        await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [lockName]);
+      }
+    } catch (error) {
+      client.release(true);
+      throw error;
+    }
+    client.release();
+  }
 }));
 
 app.get("/payments/:id", requireAuth, requireScope("payments:read"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const { merchantId } = getAuthContext(req);
   const snapshot = await orchestrator.getTransaction(id);
   if (!snapshot) {
     res.status(404).json({ error: "not_found" });
     return;
   }
-  if (snapshot.merchantId !== (req as any).auth.merchantId) {
+  if (snapshot.merchantId !== merchantId) {
     res.status(403).json({ error: "forbidden", message: "payment does not belong to merchant" });
     return;
   }
-  res.json(snapshot);
+  const result = await authPool.query(
+    `SELECT t.id, t.merchant_id, t.status, t.amount::TEXT AS amount_minor, t.currency,
+            t.channel, t.provider, t.provider_reference, t.customer_id, t.description,
+            t.created_at, t.updated_at, t.authorized_at, t.captured_at, t.settled_at,
+            t.failure_reason,
+            COALESCE(refund_ledger.amount_minor, '0') AS refunded_amount_minor,
+            COALESCE(unresolved_refunds.amount_minor, '0') AS reserved_refund_amount_minor
+     FROM transactions t
+     LEFT JOIN (
+       SELECT transaction_id, SUM(credit)::TEXT AS amount_minor
+       FROM ledger_entries
+       WHERE account = 'merchant:' || $2 AND credit > 0 AND reference LIKE 'refund:%'
+       GROUP BY transaction_id
+     ) refund_ledger ON refund_ledger.transaction_id = t.id
+     LEFT JOIN (
+       SELECT transaction_id, SUM(amount)::TEXT AS amount_minor
+       FROM refunds
+       WHERE merchant_id = $2 AND status IN ('processing', 'unknown')
+       GROUP BY transaction_id
+     ) unresolved_refunds ON unresolved_refunds.transaction_id = t.id
+     WHERE t.id = $1 AND t.merchant_id = $2`,
+    [id, merchantId]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  const refundedAmount = BigInt(row.refunded_amount_minor);
+  const reservedRefundAmount = BigInt(row.reserved_refund_amount_minor);
+  const refundableAmount = BigInt(row.amount_minor) - refundedAmount - reservedRefundAmount;
+  res.json({
+    ...snapshot,
+    id: row.id,
+    merchantId: row.merchant_id,
+    status: row.status,
+    amountMinor: row.amount_minor,
+    currency: row.currency,
+    paymentMethod: row.channel,
+    provider: row.provider,
+    providerReference: row.provider_reference,
+    customerId: row.customer_id,
+    description: row.description,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    authorizedAt: row.authorized_at,
+    capturedAt: row.captured_at,
+    settledAt: row.settled_at,
+    failureReason: row.failure_reason,
+    refundedAmountMinor: refundedAmount.toString(),
+    reservedRefundAmountMinor: reservedRefundAmount.toString(),
+    refundableAmountMinor: (refundableAmount > 0n ? refundableAmount : 0n).toString(),
+  });
 }));
 
 /* ------------------------------------------------------------------ */
@@ -1144,7 +2204,7 @@ app.patch("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(
     res.status(404).json({ error: "not_found" });
     return;
   }
-  const updates = req.body as Partial<Pick<WebhookEndpoint, "url" | "secret" | "events" | "active">>;
+  const updates = WebhookEndpointUpdateSchema.parse(req.body);
   const endpoint = await orchestrator.updateWebhookEndpoint(id, updates);
   if (!endpoint) {
     res.status(404).json({ error: "not_found" });
@@ -1241,18 +2301,19 @@ app.get("/settlements/:id", requireAuth, requireScope("settlements:read"), handl
     res.status(404).json({ error: "not_found" });
     return;
   }
-  if (settlement.merchantId !== (req as any).auth.merchantId) {
+  const publicSettlement = publicSettlementBatch(settlement);
+  if (publicSettlement.merchantId !== getAuthContext(req).merchantId) {
     res.status(403).json({ error: "forbidden", message: "settlement does not belong to merchant" });
     return;
   }
-  res.json({ settlement });
+  res.json({ settlement: publicSettlement });
 }));
 
 app.get("/settlements", requireAuth, requireScope("settlements:read"), handler(async (req: Request, res: Response) => {
-  const merchantId = (req as any).auth.merchantId;
-  const limit = req.query.limit ? parseInt(req.query.limit as string) : 50;
+  const merchantId = getAuthContext(req).merchantId;
+  const { limit } = SettlementListQuerySchema.parse(req.query);
   const settlements = await orchestrator.listSettlements(merchantId, limit);
-  res.json({ settlements });
+  res.json({ settlements: settlements.map(publicSettlementBatch) });
 }));
 
 /* ------------------------------------------------------------------ */

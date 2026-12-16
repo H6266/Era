@@ -54,6 +54,7 @@ paths:
       operationId: listApiKeys
       security:
         - apiKey: []
+        - portalSession: []
       responses:
         '200':
           description: API key metadata
@@ -67,6 +68,7 @@ paths:
       operationId: createApiKey
       security:
         - apiKey: []
+        - portalSession: []
       requestBody:
         required: true
         content:
@@ -83,7 +85,7 @@ paths:
                   minItems: 1
                   items:
                     type: string
-                    enum: [payments:write, payments:read, refunds:write, webhooks:write, webhooks:read, policies:write, policies:read, transfers:write, transfers:read, chargebacks:write, reconciliation:write, reconciliation:read, settlements:read, operations:read, operations:write, api_keys:read, api_keys:write]
+                    enum: [payments:write, payments:read, refunds:read, refunds:write, webhooks:write, webhooks:read, policies:write, policies:read, transfers:write, transfers:read, chargebacks:write, reconciliation:write, reconciliation:read, settlements:read, operations:read, operations:write, api_keys:read, api_keys:write]
                 expiresAt:
                   type: string
                   format: date-time
@@ -104,6 +106,7 @@ paths:
       operationId: listApiKeyAuditEvents
       security:
         - apiKey: []
+        - portalSession: []
       responses:
         '200':
           description: >-
@@ -122,6 +125,7 @@ paths:
       operationId: rotateApiKey
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -147,6 +151,7 @@ paths:
       operationId: revokeApiKey
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -230,6 +235,163 @@ paths:
                           format: date-time
                         consecutiveFailures:
                           type: integer
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /merchant/summary:
+    get:
+      tags: [payments]
+      summary: Retrieve merchant transaction and ledger summary by currency
+      description: Captured and refunded totals are ledger-derived and are not an available balance or payout confirmation.
+      operationId: getMerchantSummary
+      security:
+        - apiKey: []
+        - portalSession: []
+      responses:
+        '200':
+          description: Merchant-scoped summary grouped by currency
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [currencies]
+                properties:
+                  currencies:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MerchantCurrencySummary'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /payments:
+    get:
+      tags: [payments]
+      summary: List merchant-owned transactions
+      operationId: listPayments
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+        - in: query
+          name: status
+          schema:
+            $ref: '#/components/schemas/TransactionStatus'
+        - in: query
+          name: currency
+          schema:
+            type: string
+            enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        - in: query
+          name: search
+          description: Case-insensitive match against transaction ID, provider reference, customer ID, or description.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 100
+        - in: query
+          name: from
+          description: Inclusive UTC creation timestamp.
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: to
+          description: Inclusive UTC creation timestamp.
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: minAmount
+          description: Inclusive minimum amount in currency minor units.
+          schema:
+            type: integer
+            minimum: 0
+        - in: query
+          name: maxAmount
+          description: Inclusive maximum amount in currency minor units.
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        '200':
+          description: Paginated merchant-owned transactions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transactions, pagination]
+                properties:
+                  transactions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TransactionListItem'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /refunds:
+    get:
+      tags: [payments]
+      summary: List merchant refund requests
+      operationId: listRefunds
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Paginated refund requests and legacy ledger aggregates
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [refunds, pagination]
+                properties:
+                  refunds:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RefundListItem'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -345,17 +507,31 @@ paths:
   /payments/{id}/refund:
     post:
       tags: [payments]
-      summary: Refund a payment
+      summary: Submit an idempotent refund request
       operationId: refundPayment
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
           required: true
           schema:
             type: string
-            format: uuid
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: A stable key for retrying the same request; the portal supplies one and does not automatically retry.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
+        - in: header
+          name: X-CSRF-Token
+          required: false
+          description: Required when authenticated with a portal session cookie.
+          schema:
+            type: string
       requestBody:
         required: true
         content:
@@ -365,23 +541,50 @@ paths:
               properties:
                 amount:
                   type: number
-                  description: Amount to refund in minor units
+                  description: Refund amount in currency minor units. Runtime validation requires a positive integer.
       responses:
         '200':
-          description: Payment refunded
+          description: Refund completed, including an idempotently replayed completed request
           content:
             application/json:
               schema:
                 type: object
+                required: [result, refund, fromCache]
                 properties:
                   result:
                     $ref: '#/components/schemas/PaymentResult'
+                  refund:
+                    type: object
+                    required: [id, status]
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      status:
+                        type: string
+                        enum: [completed]
+                  fromCache:
+                    type: boolean
         '400':
           $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: Idempotency conflict, refund limit exceeded, or an earlier refund has an unresolved outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '503':
+          description: Provider outcome could not be confirmed; the amount remains reserved and must not be retried with a new key.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
 
   /payments/{id}:
     get:
@@ -390,6 +593,7 @@ paths:
       operationId: getPayment
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -399,25 +603,15 @@ paths:
             format: uuid
       responses:
         '200':
-          description: Transaction snapshot
+          description: Merchant-scoped transaction record and ledger-derived refund capacity
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  id:
-                    type: string
-                  status:
-                    type: string
-                  amount:
-                    type: number
-                  currency:
-                    type: string
-                  updatedAt:
-                    type: string
-                    format: date-time
+                $ref: '#/components/schemas/TransactionDetails'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -624,6 +818,7 @@ paths:
       operationId: createWebhookEndpoint
       security:
         - apiKey: []
+        - portalSession: []
       requestBody:
         required: true
         content:
@@ -653,6 +848,7 @@ paths:
       operationId: listWebhookEndpoints
       security:
         - apiKey: []
+        - portalSession: []
       responses:
         '200':
           description: Webhook endpoints list
@@ -675,6 +871,7 @@ paths:
       operationId: listWebhookDeliveries
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -685,8 +882,6 @@ paths:
           name: limit
           schema:
             type: integer
-            minimum: 1
-            maximum: 100
             default: 50
       responses:
         '200':
@@ -714,6 +909,7 @@ paths:
       operationId: replayWebhookDelivery
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -746,6 +942,7 @@ paths:
       operationId: updateWebhookEndpoint
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -986,6 +1183,7 @@ paths:
       operationId: getSettlement
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -1015,9 +1213,11 @@ paths:
       operationId: listSettlements
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: query
           name: limit
+          description: Positive integer limit (defaults to 50).
           schema:
             type: integer
             default: 50
@@ -1071,6 +1271,11 @@ components:
       in: header
       name: x-api-key
       description: API key for merchant authentication
+    portalSession:
+      type: apiKey
+      in: cookie
+      name: era_portal_session
+      description: OIDC-backed merchant portal session cookie; unsafe HTTP methods also require the X-CSRF-Token header.
 
   responses:
     ValidationError:
@@ -1122,6 +1327,212 @@ components:
                 example: not_found
 
   schemas:
+    ApiError:
+      type: object
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+
+    Pagination:
+      type: object
+      required: [page, limit, total, totalPages]
+      properties:
+        page:
+          type: integer
+        limit:
+          type: integer
+        total:
+          type: integer
+        totalPages:
+          type: integer
+
+    TransactionStatus:
+      type: string
+      enum: [pending, authorized, captured, settled, failed, refunded, partially_refunded, chargebacked, cancelled]
+
+    MerchantCurrencySummary:
+      type: object
+      required:
+        - currency
+        - transactionCount
+        - pendingCount
+        - pendingAmountMinor
+        - failedCount
+        - capturedCount
+        - settledCount
+        - refundedCount
+        - capturedGrossMinor
+        - refundedMinor
+        - netCapturedMinor
+      properties:
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        transactionCount:
+          type: integer
+        pendingCount:
+          type: integer
+        pendingAmountMinor:
+          type: string
+          description: Exact integer amount in currency minor units.
+        failedCount:
+          type: integer
+        capturedCount:
+          type: integer
+        settledCount:
+          type: integer
+        refundedCount:
+          type: integer
+        capturedGrossMinor:
+          type: string
+          description: Ledger-derived captured gross amount in currency minor units.
+        refundedMinor:
+          type: string
+          description: Ledger-derived refunded amount in currency minor units.
+        netCapturedMinor:
+          type: string
+          description: Captured gross less refunds; not an available balance or payout amount.
+
+    TransactionListItem:
+      type: object
+      required: [id, status, amountMinor, currency, paymentMethod, provider, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        status:
+          $ref: '#/components/schemas/TransactionStatus'
+        amountMinor:
+          type: string
+          description: Exact integer amount in currency minor units.
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        paymentMethod:
+          type: string
+        provider:
+          type: string
+        providerReference:
+          type: string
+          nullable: true
+        customerId:
+          type: string
+          nullable: true
+        description:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        authorizedAt:
+          type: string
+          format: date-time
+          nullable: true
+        capturedAt:
+          type: string
+          format: date-time
+          nullable: true
+        settledAt:
+          type: string
+          format: date-time
+          nullable: true
+        failureReason:
+          type: string
+          nullable: true
+
+    TransactionDetails:
+      type: object
+      required: [id, status, amount, currency, updatedAt, amountMinor, refundedAmountMinor, reservedRefundAmountMinor, refundableAmountMinor]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        status:
+          type: string
+        amount:
+          type: number
+          description: Legacy compatible amount in currency minor units.
+        amountMinor:
+          type: string
+          description: Exact integer amount in currency minor units.
+        currency:
+          type: string
+        updatedAt:
+          type: string
+          format: date-time
+        paymentMethod:
+          type: string
+        provider:
+          type: string
+        providerReference:
+          type: string
+          nullable: true
+        customerId:
+          type: string
+          nullable: true
+        description:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        authorizedAt:
+          type: string
+          format: date-time
+          nullable: true
+        capturedAt:
+          type: string
+          format: date-time
+          nullable: true
+        settledAt:
+          type: string
+          format: date-time
+          nullable: true
+        failureReason:
+          type: string
+          nullable: true
+        refundedAmountMinor:
+          type: string
+        reservedRefundAmountMinor:
+          type: string
+          description: Funds reserved for a refund with an unresolved provider outcome.
+        refundableAmountMinor:
+          type: string
+
+    RefundListItem:
+      type: object
+      required: [id, transactionId, status, currency, amountMinor, createdAt, source]
+      properties:
+        id:
+          type: string
+        transactionId:
+          type: string
+        status:
+          type: string
+          enum: [processing, completed, unknown, failed]
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        providerReference:
+          type: string
+          nullable: true
+        amountMinor:
+          type: string
+        lastError:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        source:
+          type: string
+          enum: [refund_record, ledger_aggregate]
+
     PaymentRequest:
       type: object
       required:
@@ -1453,6 +1864,10 @@ components:
           type: string
         totalAmount:
           type: number
+          description: Legacy numeric amount in minor units; omitted if it cannot be represented safely as a JavaScript integer.
+        totalAmountMinor:
+          type: string
+          description: Exact integer amount in currency minor units.
         transactionCount:
           type: integer
         status:

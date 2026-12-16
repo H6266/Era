@@ -9,6 +9,70 @@ CREATE TABLE IF NOT EXISTS merchants (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS portal_users (
+  id UUID PRIMARY KEY,
+  issuer TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  email TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'suspended')) DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (issuer, subject)
+);
+
+CREATE TABLE IF NOT EXISTS merchant_portal_memberships (
+  id UUID PRIMARY KEY,
+  user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  invited_email TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'developer', 'finance', 'viewer')),
+  status TEXT NOT NULL CHECK (status IN ('active', 'suspended')) DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (merchant_id, invited_email)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_portal_membership_email
+  ON merchant_portal_memberships (merchant_id, LOWER(invited_email));
+CREATE INDEX IF NOT EXISTS idx_portal_membership_user
+  ON merchant_portal_memberships (user_id, status);
+
+CREATE TABLE IF NOT EXISTS merchant_portal_sessions (
+  id UUID PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  selected_merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_sessions_expiry
+  ON merchant_portal_sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS merchant_portal_audit_events (
+  id UUID PRIMARY KEY,
+  user_id UUID,
+  merchant_id TEXT REFERENCES merchants(id) ON DELETE SET NULL,
+  action TEXT NOT NULL CHECK (action IN ('login', 'logout', 'merchant_selected')),
+  request_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_audit_merchant_created
+  ON merchant_portal_audit_events (merchant_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS portal_oidc_requests (
+  state_hash TEXT PRIMARY KEY,
+  nonce TEXT NOT NULL,
+  pkce_verifier TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_oidc_requests_expiry
+  ON portal_oidc_requests (expires_at);
+
 CREATE TABLE IF NOT EXISTS api_keys (
   id TEXT PRIMARY KEY,
   merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
@@ -16,7 +80,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   key_prefix TEXT NOT NULL,
   name TEXT NOT NULL,
   scopes TEXT[] NOT NULL DEFAULT ARRAY[
-    'payments:write','payments:read','refunds:write',
+    'payments:write','payments:read','refunds:read','refunds:write',
     'webhooks:write','webhooks:read','policies:write','policies:read',
     'transfers:write','transfers:read','chargebacks:write',
     'reconciliation:write','reconciliation:read','settlements:read',
@@ -32,7 +96,7 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_merchant ON api_keys(merchant_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_hash_status ON api_keys(key_hash, status);
 
 ALTER TABLE api_keys ALTER COLUMN scopes SET DEFAULT ARRAY[
-  'payments:write','payments:read','refunds:write',
+  'payments:write','payments:read','refunds:read','refunds:write',
   'webhooks:write','webhooks:read','policies:write','policies:read',
   'transfers:write','transfers:read','chargebacks:write',
   'reconciliation:write','reconciliation:read','settlements:read',
@@ -43,12 +107,17 @@ CREATE TABLE IF NOT EXISTS api_key_audit_events (
   id TEXT PRIMARY KEY,
   merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   api_key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
-  actor_api_key_id TEXT NOT NULL,
+  actor_api_key_id TEXT,
+  actor_user_id UUID,
   action TEXT NOT NULL CHECK (action IN ('created','rotated','revoked')),
   correlation_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE api_key_audit_events
+  ALTER COLUMN actor_api_key_id DROP NOT NULL;
+ALTER TABLE api_key_audit_events
+  ADD COLUMN IF NOT EXISTS actor_user_id UUID;
 ALTER TABLE api_key_audit_events
   ADD COLUMN IF NOT EXISTS correlation_id TEXT;
 
@@ -103,6 +172,27 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
 
 CREATE INDEX IF NOT EXISTS idx_ledger_transaction ON ledger_entries(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger_entries(account);
+
+CREATE TABLE IF NOT EXISTS refunds (
+  id UUID PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  transaction_id TEXT NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+  idempotency_key_hash TEXT NOT NULL,
+  amount BIGINT NOT NULL CHECK (amount > 0),
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('processing', 'completed', 'unknown', 'failed')),
+  provider_reference TEXT,
+  result JSONB,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (merchant_id, idempotency_key_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_refunds_merchant_created
+  ON refunds (merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_refunds_transaction_status
+  ON refunds (transaction_id, status);
 
 DO $$
 BEGIN

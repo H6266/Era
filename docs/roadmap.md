@@ -315,3 +315,17 @@ Exit criteria:
   passing local tests.
 - Building a full merchant dashboard or multiple language SDKs before the
   launch integration and financial controls are stable.
+
+## Merchant Portal Workstream
+
+The separate React/TypeScript Merchant Portal is documented in
+`docs/merchant-portal.md`. Its current connected slice includes OIDC/session
+authentication, merchant summary, transaction search and details, guarded
+refund submission, API-key lifecycle management, and webhook management.
+Remaining portal work includes production identity-provider configuration,
+an audited workflow for resolving unknown provider refund outcomes, complete
+transfer/dispute/reconciliation APIs, verified external payout and settlement
+line-item data, and security, accessibility, and end-to-end testing.
+Operations Centre access remains blocked on a separate staff identity and
+authorization model. This workstream does not change the production-readiness
+status above.

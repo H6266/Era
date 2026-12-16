@@ -38,6 +38,12 @@ approval to process live payments.
 - Restrict operator access. The current API does not yet have the separate
   operator identity model described in the roadmap; operational endpoints
   must not be exposed as a substitute for one.
+- The Merchant Portal provides connected merchant summary, transaction,
+  refund-request, settlement-record, API-key, and webhook pages. Production
+  authentication still requires a reviewed identity-provider policy, MFA,
+  configured secrets, provisioned memberships, and security testing. Unknown
+  refund outcomes require a future audited verification/resolution workflow. This is not an
+  operator identity model and does not authorize an Operations Centre.
 - Pin and record the exact application image digests and deployment
   configuration. Keep a known-good prior image available for rollback.
 - Review the migration against a production-like copy and confirm that the

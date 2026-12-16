@@ -1,0 +1,340 @@
+export interface MerchantMembership {
+  merchantId: string;
+  merchantName: string;
+  role: "owner" | "admin" | "developer" | "finance" | "viewer";
+}
+
+export interface PortalSession {
+  user: {
+    email: string;
+    displayName: string;
+  };
+  memberships: MerchantMembership[];
+  selectedMerchantId: string;
+  scopes: ApiScope[];
+  csrfToken: string;
+  environment: "sandbox" | "live" | "unknown";
+}
+
+export interface PortalAuthStatus {
+  configured: boolean;
+}
+
+export type ApiScope =
+  | "payments:write"
+  | "payments:read"
+  | "refunds:read"
+  | "refunds:write"
+  | "webhooks:write"
+  | "webhooks:read"
+  | "policies:write"
+  | "policies:read"
+  | "transfers:write"
+  | "transfers:read"
+  | "chargebacks:write"
+  | "reconciliation:write"
+  | "reconciliation:read"
+  | "settlements:read"
+  | "api_keys:read"
+  | "api_keys:write";
+
+export interface ApiKeyRecord {
+  id: string;
+  key_prefix: string;
+  name: string;
+  scopes: ApiScope[];
+  status: "active" | "revoked" | "expired";
+  expires_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface ApiKeyAuditEvent {
+  id: string;
+  api_key_id: string;
+  actor_api_key_id: string | null;
+  actor_user_id: string | null;
+  action: "created" | "rotated" | "revoked";
+  correlation_id: string | null;
+  created_at: string;
+}
+
+export interface IssuedApiKey {
+  id: string;
+  key: string;
+  prefix: string;
+  name: string;
+  scopes: ApiScope[];
+  expiresAt: string | null;
+}
+
+export interface WebhookEndpoint {
+  id: string;
+  merchantId: string;
+  url: string;
+  events: string[];
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WebhookDelivery {
+  id: string;
+  endpointId: string;
+  eventType: string;
+  payload: unknown;
+  status: "pending" | "delivered" | "failed" | "dead";
+  attempts: number;
+  replayOfId: string | null;
+  lastError: string | null;
+  responseCode: number | null;
+  responseBody: string | null;
+  scheduledAt: string | null;
+  deliveredAt: string | null;
+  createdAt: string;
+}
+
+export type TransactionStatus =
+  | "pending"
+  | "authorized"
+  | "captured"
+  | "settled"
+  | "failed"
+  | "refunded"
+  | "partially_refunded"
+  | "chargebacked"
+  | "cancelled";
+
+export interface TransactionListItem {
+  id: string;
+  status: TransactionStatus;
+  amountMinor: string;
+  currency: string;
+  paymentMethod: string;
+  provider: string;
+  providerReference: string | null;
+  customerId: string | null;
+  description: string | null;
+  createdAt: string;
+  updatedAt: string;
+  authorizedAt: string | null;
+  capturedAt: string | null;
+  settledAt: string | null;
+  failureReason: string | null;
+}
+
+export interface TransactionDetails extends TransactionListItem {
+  merchantId: string;
+  refundedAmountMinor: string;
+  reservedRefundAmountMinor: string;
+  refundableAmountMinor: string;
+}
+
+export interface Pagination {
+  page: number;
+  limit: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface TransactionListFilters {
+  page?: number;
+  limit?: number;
+  status?: TransactionStatus;
+  currency?: string;
+  search?: string;
+  from?: string;
+  to?: string;
+  minAmount?: number;
+  maxAmount?: number;
+}
+
+export interface MerchantCurrencySummary {
+  currency: string;
+  transactionCount: number;
+  pendingCount: number;
+  pendingAmountMinor: string;
+  failedCount: number;
+  capturedCount: number;
+  settledCount: number;
+  refundedCount: number;
+  capturedGrossMinor: string;
+  refundedMinor: string;
+  netCapturedMinor: string;
+}
+
+export interface RefundSummary {
+  id: string;
+  transactionId: string;
+  status: "processing" | "completed" | "unknown" | "failed";
+  currency: string;
+  providerReference: string | null;
+  amountMinor: string;
+  lastError: string | null;
+  createdAt: string;
+  source: "refund_record" | "ledger_aggregate";
+}
+
+export interface SettlementBatch {
+  id: string;
+  merchantId: string;
+  currency: string;
+  totalAmount?: number;
+  totalAmountMinor: string;
+  transactionCount: number;
+  status: "open" | "settled" | "paid";
+  settlementType: "t1" | "instant" | "split";
+  scheduleAt: string;
+  createdAt: string;
+  paidAt?: string;
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string | null = null
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  csrfToken?: string
+): Promise<T> {
+  const headers = new Headers(options.headers);
+  headers.set("Accept", "application/json");
+  if (options.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (csrfToken) headers.set("X-CSRF-Token", csrfToken);
+
+  const response = await fetch(path, {
+    ...options,
+    headers,
+    credentials: "include"
+  });
+
+  if (!response.ok) {
+    let message = `Request failed (${response.status})`;
+    let code: string | null = null;
+    try {
+      const body = (await response.json()) as { error?: string; message?: string };
+      message = body.message ?? body.error ?? message;
+      code = body.error ?? null;
+    } catch {
+      // The response body is optional; the HTTP status remains the source of truth.
+    }
+    throw new ApiError(message, response.status, code);
+  }
+
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+export const portalApi = {
+  getAuthStatus: () => request<PortalAuthStatus>("/auth/oidc/status"),
+  getSession: () => request<PortalSession>("/auth/session"),
+  getMerchantSummary: async () =>
+    (await request<{ currencies: MerchantCurrencySummary[] }>("/merchant/summary")).currencies,
+  getTransactions: async (filters: TransactionListFilters = {}) => {
+    const query = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value !== undefined && value !== "") query.set(key, String(value));
+    }
+    return request<{ transactions: TransactionListItem[]; pagination: Pagination }>(
+      `/payments${query.size ? `?${query.toString()}` : ""}`
+    );
+  },
+  getTransaction: (id: string) =>
+    request<TransactionDetails>(`/payments/${encodeURIComponent(id)}`),
+  getRefunds: async (page = 1, limit = 25) =>
+    request<{ refunds: RefundSummary[]; pagination: Pagination }>(
+      `/refunds?page=${page}&limit=${limit}`
+    ),
+  getSettlements: async (limit = 50) =>
+    (await request<{ settlements: SettlementBatch[] }>(`/settlements?limit=${limit}`)).settlements,
+  getSettlement: async (id: string) =>
+    (await request<{ settlement: SettlementBatch }>(`/settlements/${encodeURIComponent(id)}`)).settlement,
+  initiateRefund: (id: string, amount: number, idempotencyKey: string, csrfToken: string) =>
+    request<{ result: { status: TransactionStatus }; refund: { id: string; status: string }; fromCache: boolean }>(
+      `/payments/${encodeURIComponent(id)}/refund`,
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": idempotencyKey },
+        body: JSON.stringify({ amount })
+      },
+      csrfToken
+    ),
+  getApiKeys: async () => (await request<{ apiKeys: ApiKeyRecord[] }>("/api-keys")).apiKeys,
+  getApiKeyAudit: async () => (await request<{ events: ApiKeyAuditEvent[] }>("/api-keys/audit")).events,
+  createApiKey: async (body: { name: string; scopes: ApiScope[] }, csrfToken: string) =>
+    (await request<{ apiKey: IssuedApiKey }>(
+      "/api-keys",
+      { method: "POST", body: JSON.stringify(body) },
+      csrfToken
+    )).apiKey,
+  rotateApiKey: async (id: string, csrfToken: string) =>
+    (await request<{ apiKey: IssuedApiKey }>(
+      `/api-keys/${encodeURIComponent(id)}/rotate`,
+      { method: "POST", body: JSON.stringify({}) },
+      csrfToken
+    )).apiKey,
+  revokeApiKey: (id: string, csrfToken: string) =>
+    request<void>(
+      `/api-keys/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      csrfToken
+    ),
+  getWebhooks: async () =>
+    (await request<{ endpoints: WebhookEndpoint[] }>("/webhooks")).endpoints,
+  getWebhookDeliveries: async (endpointId: string) =>
+    (await request<{ deliveries: WebhookDelivery[] }>(
+      `/webhooks/${encodeURIComponent(endpointId)}/deliveries?limit=50`
+    )).deliveries,
+  createWebhook: async (
+    body: { url: string; secret: string; events: string[] },
+    csrfToken: string
+  ) =>
+    (await request<{ endpoint: WebhookEndpoint }>(
+      "/webhooks",
+      { method: "POST", body: JSON.stringify(body) },
+      csrfToken
+    )).endpoint,
+  updateWebhook: async (
+    id: string,
+    body: Partial<Pick<WebhookEndpoint, "url" | "events" | "active">>,
+    csrfToken: string
+  ) =>
+    (await request<{ endpoint: WebhookEndpoint }>(
+      `/webhooks/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(body) },
+      csrfToken
+    )).endpoint,
+  deleteWebhook: (id: string, csrfToken: string) =>
+    request<void>(
+      `/webhooks/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      csrfToken
+    ),
+  replayWebhook: async (id: string, csrfToken: string) =>
+    (await request<{ delivery: WebhookDelivery }>(
+      `/webhooks/deliveries/${encodeURIComponent(id)}/replay`,
+      { method: "POST", body: JSON.stringify({}) },
+      csrfToken
+    )).delivery,
+  logout: (csrfToken: string) =>
+    request<void>("/auth/logout", { method: "POST" }, csrfToken),
+  selectMerchant: (merchantId: string, csrfToken: string) =>
+    request<{ selectedMerchantId: string }>(
+      "/auth/merchant",
+      { method: "POST", body: JSON.stringify({ merchantId }) },
+      csrfToken
+    ),
+  startLogin: () => {
+    window.location.assign("/auth/oidc/start");
+  }
+};
