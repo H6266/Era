@@ -16,7 +16,7 @@ milestones, not previously approved delivery dates.
 | 5 | Runtime, authentication, and security hardening | In progress |
 | 6 | Real provider integrations and routing | In progress |
 | 7 | Ledger, settlement, payouts, and reconciliation | In progress |
-| 8 | Merchant operations and financial risk controls | Planned |
+| 8 | Merchant operations and financial risk controls | In progress |
 | 9 | Developer experience and operational visibility | Planned |
 | 10 | Production readiness and launch | Planned |
 
@@ -179,6 +179,17 @@ Exit criteria:
 ### Phase 8 — Merchant operations and financial risk controls
 
 **Goal:** Provide safe, operational merchant and dispute management.
+
+Implemented in the initial Phase 8 slice:
+
+- Chargeback creation now checks merchant ownership, currency, chargeable
+  transaction state, and positive whole-minor-unit amounts.
+- The requested dispute amount is capped at the remaining merchant-funded
+  balance computed from that transaction's ledger entries; an active prior
+  chargeback blocks another dispute, with a database uniqueness guard against
+  concurrent duplicate submissions.
+- Added focused tests for partial refunds, over-balance requests, invalid
+  currency/amounts, and duplicate active chargebacks.
 
 Scope:
 

@@ -42,6 +42,7 @@ import {
   StripeAdapter,
   NoProviderAvailableError,
   ProviderRouter,
+  ChargebackValidationError,
   type Channel,
   type ChannelAdapter,
   type Currency,
@@ -1297,6 +1298,10 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   }
   if (err instanceof ZodError) {
     res.status(400).json({ error: "validation_error", issues: err.flatten().fieldErrors });
+    return;
+  }
+  if (err instanceof ChargebackValidationError) {
+    res.status(400).json({ error: "validation_error", message: err.message });
     return;
   }
   // Handle business logic validation errors (refund policy, etc.)

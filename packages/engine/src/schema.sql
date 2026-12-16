@@ -338,3 +338,6 @@ CREATE TABLE IF NOT EXISTS chargebacks (
 CREATE INDEX IF NOT EXISTS idx_chargebacks_transaction ON chargebacks(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_chargebacks_merchant ON chargebacks(merchant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chargebacks_status ON chargebacks(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_chargebacks_one_active_per_transaction
+  ON chargebacks(transaction_id)
+  WHERE status IN ('pending', 'accepted', 'contested');

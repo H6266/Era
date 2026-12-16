@@ -49,6 +49,7 @@ import type {
   TransferRepository,
   ChargebackRepository,
 } from "./repository.js";
+import { validateChargebackRequest } from "./chargeback-risk.js";
 
 /* ------------------------------------------------------------------ */
 /* Ports / Interfaces                                                 */
@@ -795,13 +796,13 @@ export class PaymentOrchestrator {
   /* -------------------------------------------------------------- */
 
   async createChargeback(request: ChargebackRequest): Promise<ChargebackResult> {
-    // Validate original transaction exists and is in a chargebackable state
     const txn = await this.txRepo.findById(request.transactionId);
     if (!txn) throw new Error(`Transaction not found: ${request.transactionId}`);
-    if (txn.merchant_id !== request.merchantId) throw new Error("Transaction merchant mismatch");
-    if (!["captured", "settled", "refunded", "partially_refunded"].includes(txn.status)) {
-      throw new Error(`Transaction not eligible for chargeback: ${txn.status}`);
-    }
+    const [ledgerEntries, existingChargeback] = await Promise.all([
+      this.ledgerRepo.findByTransaction(request.transactionId),
+      this.chargebackRepo.findByTransaction(request.transactionId),
+    ]);
+    validateChargebackRequest(request, txn, ledgerEntries, existingChargeback);
 
     const chargeback = await this.chargebackRepo.create({
       transactionId: request.transactionId,

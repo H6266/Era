@@ -7,6 +7,7 @@
  */
 
 import pg from "pg";
+import { ChargebackValidationError } from "./chargeback-risk.js";
 import type {
   Currency,
   TransactionStatus,
@@ -666,6 +667,15 @@ class MemoryChargebackStore implements ChargebackRepository {
   private readonly map = new Map<string, Chargeback>();
 
   async create(chargeback: Omit<Chargeback, "id" | "createdAt" | "updatedAt">): Promise<Chargeback> {
+    if (
+      ["pending", "accepted", "contested"].includes(chargeback.status) &&
+      Array.from(this.map.values()).some((existing) =>
+        existing.transactionId === chargeback.transactionId &&
+        ["pending", "accepted", "contested"].includes(existing.status)
+      )
+    ) {
+      throw new ChargebackValidationError("An active chargeback already exists for this transaction");
+    }
     const now = new Date().toISOString();
     const record: Chargeback = { ...chargeback, id: crypto.randomUUID(), createdAt: now, updatedAt: now };
     this.map.set(record.id, record);
@@ -677,7 +687,9 @@ class MemoryChargebackStore implements ChargebackRepository {
   }
 
   async findByTransaction(transactionId: string): Promise<Chargeback | null> {
-    return Array.from(this.map.values()).find((c) => c.transactionId === transactionId) ?? null;
+    return Array.from(this.map.values())
+      .reverse()
+      .find((chargeback) => chargeback.transactionId === transactionId) ?? null;
   }
 
   async findByMerchant(merchantId: string, limit = 50): Promise<Chargeback[]> {
@@ -1976,7 +1988,15 @@ export class PostgresChargebackRepository implements ChargebackRepository {
       const values = [id, chargeback.transactionId, chargeback.merchantId, chargeback.amount, chargeback.currency, chargeback.reason, chargeback.status, chargeback.provider ?? null, chargeback.providerReference ?? null, chargeback.evidence ? JSON.stringify(chargeback.evidence) : null, chargeback.evidenceSubmittedAt ?? null, chargeback.resolvedAt ?? null, now, now];
       const result = await this.pool.query(query, values);
       return this.rowToResult(result.rows[0]);
-    } catch {
+    } catch (error) {
+      if (
+        typeof error === "object" && error !== null &&
+        "code" in error && error.code === "23505" &&
+        "constraint" in error &&
+        error.constraint === "idx_chargebacks_one_active_per_transaction"
+      ) {
+        throw new ChargebackValidationError("An active chargeback already exists for this transaction");
+      }
       this.available = false;
       return this.fallback.create(chargeback);
     }

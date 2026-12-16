@@ -30,9 +30,14 @@ export type {
   SettlementType,
   TransferRequest,
   TransferResult,
+  Chargeback,
   ChargebackRequest,
   ChargebackResult,
 } from "./types.js";
+export {
+  ChargebackValidationError,
+  validateChargebackRequest,
+} from "./chargeback-risk.js";
 
 export {
   StateMachineError,
