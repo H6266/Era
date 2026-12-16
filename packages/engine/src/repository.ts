@@ -1554,7 +1554,12 @@ export class PostgresRefundPolicyRepository implements RefundPolicyRepository {
       const query = `
         INSERT INTO refund_policies (id, merchant_id, max_refund_percentage, max_refund_amount, allow_partial_refunds, refund_window_days, created_at, updated_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-        RETURNING id, merchant_id, max_refund_percentage, max_refund_amount, allow_partial_refunds, refund_window_days, created_at, updated_at
+        RETURNING id, merchant_id AS "merchantId",
+          max_refund_percentage AS "maxRefundPercentage",
+          max_refund_amount AS "maxRefundAmount",
+          allow_partial_refunds AS "allowPartialRefunds",
+          refund_window_days AS "refundWindowDays",
+          created_at AS "createdAt", updated_at AS "updatedAt"
       `;
       const values = [id, policy.merchantId, policy.maxRefundPercentage, policy.maxRefundAmount ?? null, policy.allowPartialRefunds, policy.refundWindowDays, now, now];
       const result = await this.pool.query<RefundPolicy>(query, values);
@@ -1568,7 +1573,15 @@ export class PostgresRefundPolicyRepository implements RefundPolicyRepository {
   async findByMerchant(merchantId: string): Promise<RefundPolicy | null> {
     if (!this.available) return this.fallback.findByMerchant(merchantId);
     try {
-      const query = `SELECT * FROM refund_policies WHERE merchant_id = $1`;
+      const query = `
+        SELECT id, merchant_id AS "merchantId",
+          max_refund_percentage AS "maxRefundPercentage",
+          max_refund_amount AS "maxRefundAmount",
+          allow_partial_refunds AS "allowPartialRefunds",
+          refund_window_days AS "refundWindowDays",
+          created_at AS "createdAt", updated_at AS "updatedAt"
+        FROM refund_policies WHERE merchant_id = $1
+      `;
       const result = await this.pool.query<RefundPolicy>(query, [merchantId]);
       return result.rows[0] ?? null;
     } catch {
@@ -1585,9 +1598,16 @@ export class PostgresRefundPolicyRepository implements RefundPolicyRepository {
       const values: unknown[] = [merchantId, now];
       let idx = 3;
 
-      for (const [key, value] of Object.entries(updates)) {
+      const updateColumns = [
+        ["maxRefundPercentage", "max_refund_percentage"],
+        ["maxRefundAmount", "max_refund_amount"],
+        ["allowPartialRefunds", "allow_partial_refunds"],
+        ["refundWindowDays", "refund_window_days"],
+      ] as const;
+      for (const [key, column] of updateColumns) {
+        const value = updates[key];
         if (value !== undefined) {
-          fields.push(`${key} = $${idx}`);
+          fields.push(`${column} = $${idx}`);
           values.push(value);
           idx++;
         }
@@ -1596,7 +1616,12 @@ export class PostgresRefundPolicyRepository implements RefundPolicyRepository {
       const query = `
         UPDATE refund_policies SET ${fields.join(", ")}
         WHERE merchant_id = $1
-        RETURNING id, merchant_id, max_refund_percentage, max_refund_amount, allow_partial_refunds, refund_window_days, created_at, updated_at
+        RETURNING id, merchant_id AS "merchantId",
+          max_refund_percentage AS "maxRefundPercentage",
+          max_refund_amount AS "maxRefundAmount",
+          allow_partial_refunds AS "allowPartialRefunds",
+          refund_window_days AS "refundWindowDays",
+          created_at AS "createdAt", updated_at AS "updatedAt"
       `;
       const result = await this.pool.query<RefundPolicy>(query, values);
       return result.rows[0] ?? null;

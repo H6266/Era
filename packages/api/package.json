@@ -10,6 +10,7 @@
     "dev": "tsc --watch",
     "start": "node dist/index.js",
     "test": "node dist/__tests__/api.test.js && node dist/__tests__/phase3.test.js",
+    "test:rate-limit": "node dist/__tests__/rate-limit.test.js",
     "test:watch": "node --test --watch dist/__tests__",
     "lint": "tsc --noEmit",
     "clean": "rm -rf dist"

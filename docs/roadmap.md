@@ -65,14 +65,15 @@ Implemented so far:
 - Added readiness checks, Compose database migration and Kafka topic
   initialization, and rebuilt container definitions.
 - Verified workspace builds, engine and worker tests, API key lifecycle
-  integration coverage, API image build, Compose configuration, and schema
-  migration. The full API suite still has a Phase 3 refund-policy readback
-  assertion failure that is outside this Phase 5 change.
+  integration coverage, production-mode per-key rate limiting, both API
+  integration suites, API image build, Compose configuration, and schema
+  migration. Fixed PostgreSQL refund-policy field mapping so create, read,
+  and update responses match the API contract.
 
 Still required to finish this phase:
 
-- Add request/audit correlation and integration coverage for database-backed
-  authentication, key lifecycle, rate limits, and cross-merchant denials.
+- Add request/audit correlation. Existing API integration tests cover
+  database-backed authentication, key lifecycle, and cross-merchant denials.
 - Add a separate, least-privilege operator identity model for operational
   reconciliation and dead-letter access; API scopes currently provide the
   initial boundary.
