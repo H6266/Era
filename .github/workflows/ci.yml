@@ -146,15 +146,19 @@ jobs:
 
       - name: Verify PostgreSQL backup and restore
         run: |
-          backup_file="$RUNNER_TEMP/era-ci-backup.dump"
-          restore_url="postgres://era:era@localhost:5432/era_restore_check"
-          pg_dump --format=custom --file="$backup_file" "$DATABASE_URL"
-          psql "postgres://era:era@localhost:5432/postgres" -v ON_ERROR_STOP=1 \
-            -c 'CREATE DATABASE era_restore_check'
-          pg_restore --no-owner --exit-on-error --dbname="$restore_url" "$backup_file"
-          restored_table=$(psql "$restore_url" -At -v ON_ERROR_STOP=1 \
-            -c "SELECT to_regclass('public.transactions')")
-          test "$restored_table" = "transactions"
+          docker run --rm --network host \
+            -e DATABASE_URL \
+            postgres:16-alpine sh -euc '
+              restore_url="postgres://era:era@localhost:5432/era_restore_check"
+              pg_dump --format=custom --file=/tmp/era-ci-backup.dump "$DATABASE_URL"
+              psql "postgres://era:era@localhost:5432/postgres" -v ON_ERROR_STOP=1 \
+                -c "CREATE DATABASE era_restore_check"
+              pg_restore --no-owner --exit-on-error --dbname="$restore_url" \
+                /tmp/era-ci-backup.dump
+              restored_table=$(psql "$restore_url" -At -v ON_ERROR_STOP=1 \
+                -c "SELECT to_regclass('\''public.transactions'\'')")
+              test "$restored_table" = "transactions"
+            '
 
   build:
     name: Build Docker image
