@@ -184,10 +184,12 @@ export interface WebhookEndpointRepository {
 
 export interface WebhookDeliveryRepository {
   create(delivery: Omit<WebhookDelivery, "id" | "createdAt">): Promise<WebhookDelivery>;
+  findById(id: string): Promise<WebhookDelivery | null>;
   findDue(limit?: number): Promise<WebhookDelivery[]>;
   markDelivered(id: string, responseCode: number, responseBody: string): Promise<void>;
   markFailed(id: string, error: string, responseCode?: number, responseBody?: string): Promise<void>;
   findByEndpoint(endpointId: string, limit?: number): Promise<WebhookDelivery[]>;
+  replay(id: string): Promise<WebhookDelivery | null>;
 }
 
 export interface RefundPolicyRepository {
@@ -507,6 +509,14 @@ class MemoryWebhookDeliveryStore implements WebhookDeliveryRepository {
   private readonly map = new Map<string, WebhookDelivery>();
 
   async create(delivery: Omit<WebhookDelivery, "id" | "createdAt">): Promise<WebhookDelivery> {
+    if (delivery.sourceEventId) {
+      const existing = Array.from(this.map.values()).find((current) =>
+        current.endpointId === delivery.endpointId &&
+        current.sourceEventId === delivery.sourceEventId
+      );
+      if (existing) return existing;
+    }
+
     const now = new Date().toISOString();
     const record: WebhookDelivery = {
       ...delivery,
@@ -515,6 +525,10 @@ class MemoryWebhookDeliveryStore implements WebhookDeliveryRepository {
     };
     this.map.set(record.id, record);
     return record;
+  }
+
+  async findById(id: string): Promise<WebhookDelivery | null> {
+    return this.map.get(id) ?? null;
   }
 
   async findDue(limit = 100): Promise<WebhookDelivery[]> {
@@ -553,6 +567,24 @@ class MemoryWebhookDeliveryStore implements WebhookDeliveryRepository {
       .filter((d) => d.endpointId === endpointId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .slice(0, limit);
+  }
+
+  async replay(id: string): Promise<WebhookDelivery | null> {
+    const original = this.map.get(id);
+    if (!original || !["failed", "dead"].includes(original.status)) return null;
+    const previousReplay = Array.from(this.map.values()).find((delivery) => delivery.replayOfId === id);
+    if (previousReplay) return previousReplay;
+
+    return this.create({
+      endpointId: original.endpointId,
+      eventType: original.eventType,
+      payload: original.payload,
+      signature: original.signature,
+      status: "pending",
+      attempts: 0,
+      replayOfId: original.id,
+      scheduledAt: new Date().toISOString(),
+    });
   }
 }
 
@@ -1520,26 +1552,90 @@ export class PostgresWebhookDeliveryRepository implements WebhookDeliveryReposit
     await this.pool.end();
   }
 
+  private rowToDelivery(row: {
+    id: string;
+    endpoint_id: string;
+    event_type: string;
+    payload: unknown;
+    signature: string;
+    status: WebhookDelivery["status"];
+    attempts: number;
+    source_event_id: string | null;
+    replay_of_id: string | null;
+    last_error: string | null;
+    response_code: number | null;
+    response_body: string | null;
+    scheduled_at: Date | string;
+    delivered_at: Date | string | null;
+    created_at: Date | string;
+  }): WebhookDelivery {
+    const asIso = (value: Date | string | null | undefined): string | undefined =>
+      value == null ? undefined : value instanceof Date ? value.toISOString() : value;
+
+    return {
+      id: row.id,
+      endpointId: row.endpoint_id,
+      eventType: row.event_type,
+      payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
+      signature: row.signature,
+      status: row.status,
+      attempts: row.attempts,
+      sourceEventId: row.source_event_id ?? undefined,
+      replayOfId: row.replay_of_id ?? undefined,
+      lastError: row.last_error ?? undefined,
+      responseCode: row.response_code ?? undefined,
+      responseBody: row.response_body ?? undefined,
+      scheduledAt: asIso(row.scheduled_at)!,
+      deliveredAt: asIso(row.delivered_at),
+      createdAt: asIso(row.created_at)!,
+    };
+  }
+
   async create(delivery: Omit<WebhookDelivery, "id" | "createdAt">): Promise<WebhookDelivery> {
     if (!this.available) return this.fallback.create(delivery);
     try {
       const now = new Date().toISOString();
       const id = crypto.randomUUID();
       const query = `
-        INSERT INTO webhook_deliveries (id, endpoint_id, event_type, payload, signature, status, attempts, scheduled_at, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-        RETURNING id, endpoint_id, event_type, payload, signature, status, attempts, last_error, response_code, response_body, scheduled_at, delivered_at, created_at
+        INSERT INTO webhook_deliveries (id, endpoint_id, event_type, payload, signature, status, attempts, source_event_id, replay_of_id, scheduled_at, created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        ON CONFLICT (endpoint_id, source_event_id) WHERE source_event_id IS NOT NULL DO NOTHING
+        RETURNING *
       `;
-      const values = [id, delivery.endpointId, delivery.eventType, JSON.stringify(delivery.payload), delivery.signature, delivery.status, delivery.attempts, delivery.scheduledAt, now];
-      const result = await this.pool.query<WebhookDelivery & { payload: any }>(query, values);
-      const row = result.rows[0];
-      return {
-        ...row,
-        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
-      };
+      const values = [
+        id,
+        delivery.endpointId,
+        delivery.eventType,
+        JSON.stringify(delivery.payload),
+        delivery.signature,
+        delivery.status,
+        delivery.attempts,
+        delivery.sourceEventId ?? null,
+        delivery.replayOfId ?? null,
+        delivery.scheduledAt,
+        now,
+      ];
+      const result = await this.pool.query(query, values);
+      if (result.rows[0]) return this.rowToDelivery(result.rows[0]);
+      const existing = await this.pool.query(
+        `SELECT * FROM webhook_deliveries WHERE endpoint_id = $1 AND source_event_id = $2`,
+        [delivery.endpointId, delivery.sourceEventId]
+      );
+      return this.rowToDelivery(existing.rows[0]);
     } catch {
       this.available = false;
       return this.fallback.create(delivery);
+    }
+  }
+
+  async findById(id: string): Promise<WebhookDelivery | null> {
+    if (!this.available) return this.fallback.findById(id);
+    try {
+      const result = await this.pool.query(`SELECT * FROM webhook_deliveries WHERE id = $1`, [id]);
+      return result.rows[0] ? this.rowToDelivery(result.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.findById(id);
     }
   }
 
@@ -1553,11 +1649,8 @@ export class PostgresWebhookDeliveryRepository implements WebhookDeliveryReposit
         ORDER BY scheduled_at ASC
         LIMIT $2
       `;
-      const result = await this.pool.query<WebhookDelivery & { payload: any }>(query, [now, limit]);
-      return result.rows.map((row) => ({
-        ...row,
-        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
-      }));
+      const result = await this.pool.query(query, [now, limit]);
+      return result.rows.map((row) => this.rowToDelivery(row));
     } catch {
       this.available = false;
       return this.fallback.findDue(limit);
@@ -1595,14 +1688,41 @@ export class PostgresWebhookDeliveryRepository implements WebhookDeliveryReposit
     if (!this.available) return this.fallback.findByEndpoint(endpointId, limit);
     try {
       const query = `SELECT * FROM webhook_deliveries WHERE endpoint_id = $1 ORDER BY created_at DESC LIMIT $2`;
-      const result = await this.pool.query<WebhookDelivery & { payload: any }>(query, [endpointId, limit]);
-      return result.rows.map((row) => ({
-        ...row,
-        payload: typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload,
-      }));
+      const result = await this.pool.query(query, [endpointId, limit]);
+      return result.rows.map((row) => this.rowToDelivery(row));
     } catch {
       this.available = false;
       return this.fallback.findByEndpoint(endpointId, limit);
+    }
+  }
+
+  async replay(id: string): Promise<WebhookDelivery | null> {
+    if (!this.available) return this.fallback.replay(id);
+    try {
+      const now = new Date().toISOString();
+      const inserted = await this.pool.query(
+        `INSERT INTO webhook_deliveries
+           (id, endpoint_id, event_type, payload, signature, status, attempts, source_event_id, replay_of_id, scheduled_at, created_at)
+         SELECT $2, original.endpoint_id, original.event_type, original.payload, original.signature,
+                'pending', 0, NULL, original.id, $3, $3
+         FROM webhook_deliveries AS original
+         JOIN webhook_endpoints AS endpoint
+           ON endpoint.id = original.endpoint_id AND endpoint.active = TRUE
+         WHERE original.id = $1 AND original.status IN ('failed', 'dead')
+         ON CONFLICT (replay_of_id) WHERE replay_of_id IS NOT NULL DO NOTHING
+         RETURNING *`,
+        [id, crypto.randomUUID(), now]
+      );
+      if (inserted.rows[0]) return this.rowToDelivery(inserted.rows[0]);
+
+      const existing = await this.pool.query(
+        `SELECT * FROM webhook_deliveries WHERE replay_of_id = $1`,
+        [id]
+      );
+      return existing.rows[0] ? this.rowToDelivery(existing.rows[0]) : null;
+    } catch {
+      this.available = false;
+      return this.fallback.replay(id);
     }
   }
 }

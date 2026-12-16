@@ -21,7 +21,7 @@ import helmet from "helmet";
 import cors from "cors";
 import pinoHttp from "pino-http";
 import { z, ZodError } from "zod";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import {
   PaymentOrchestrator,
   PostgresTransactionRepository,
@@ -103,6 +103,7 @@ const WebhookEndpointSchema = z.object({
   secret: z.string().min(16),
   events: z.array(z.string()).min(1),
 });
+const WebhookDeliveryLimitSchema = z.coerce.number().int().min(1).max(100).default(50);
 
 const RefundPolicySchema = z.object({
   maxRefundPercentage: z.number().int().min(1).max(100).optional(),
@@ -152,6 +153,36 @@ interface AuthContext {
   merchantId: string;
   apiKeyId: string;
   scopes: ApiScope[];
+}
+
+function publicWebhookEndpoint(endpoint: WebhookEndpoint) {
+  return {
+    id: endpoint.id,
+    merchantId: endpoint.merchantId,
+    url: endpoint.url,
+    events: endpoint.events,
+    active: endpoint.active,
+    createdAt: endpoint.createdAt,
+    updatedAt: endpoint.updatedAt,
+  };
+}
+
+function publicWebhookDelivery(delivery: WebhookDelivery) {
+  return {
+    id: delivery.id,
+    endpointId: delivery.endpointId,
+    eventType: delivery.eventType,
+    payload: delivery.payload,
+    status: delivery.status,
+    attempts: delivery.attempts,
+    replayOfId: delivery.replayOfId,
+    lastError: delivery.lastError,
+    responseCode: delivery.responseCode,
+    responseBody: delivery.responseBody,
+    scheduledAt: delivery.scheduledAt,
+    deliveredAt: delivery.deliveredAt,
+    createdAt: delivery.createdAt,
+  };
 }
 
 const API_SCOPES = [
@@ -540,7 +571,25 @@ function buildOrchestrator(): {
   // Event publisher: durable outbox first, then Kafka publisher
   const eventPublisher = {
     publish: async (topic: string, message: unknown) => {
-      await outbox.persist(topic, message);
+      const event = await outbox.persist(topic, message);
+      const endpoints = await webhookEndpointRepo.findActiveByEvent(topic);
+      const serializedPayload = JSON.stringify(message);
+      if (serializedPayload === undefined) {
+        throw new Error(`Webhook event payload is not JSON serializable: ${topic}`);
+      }
+      const scheduledAt = new Date().toISOString();
+      await Promise.all(endpoints.map((endpoint) =>
+        webhookDeliveryRepo.create({
+          endpointId: endpoint.id,
+          eventType: topic,
+          payload: message,
+          signature: `sha256=${createHmac("sha256", endpoint.secret).update(serializedPayload).digest("hex")}`,
+          status: "pending",
+          attempts: 0,
+          sourceEventId: event.id,
+          scheduledAt,
+        })
+      ));
       await outbox.publishPending();
     },
   };
@@ -1034,8 +1083,59 @@ app.post("/webhooks", requireAuth, requireScope("webhooks:write"), handler(async
 
 app.get("/webhooks", requireAuth, requireScope("webhooks:read"), handler(async (req: Request, res: Response) => {
   const endpoints = await orchestrator.getWebhookEndpoints((req as any).auth.merchantId);
-  res.json({ endpoints });
+  res.json({ endpoints: endpoints.map(publicWebhookEndpoint) });
 }));
+
+app.get(
+  "/webhooks/:id/deliveries",
+  requireAuth,
+  requireScope("webhooks:read"),
+  handler(async (req: Request, res: Response) => {
+    const endpoints = await orchestrator.getWebhookEndpoints(getAuthContext(req).merchantId);
+    if (!endpoints.some((endpoint) => endpoint.id === req.params.id)) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const limit = WebhookDeliveryLimitSchema.parse(req.query.limit);
+    const deliveries = await orchestrator.getWebhookDeliveries(req.params.id, limit);
+    res.json({ deliveries: deliveries.map(publicWebhookDelivery) });
+  })
+);
+
+app.post(
+  "/webhooks/deliveries/:id/replay",
+  requireAuth,
+  requireScope("webhooks:write"),
+  handler(async (req: Request, res: Response) => {
+    const delivery = await orchestrator.getWebhookDelivery(req.params.id);
+    if (!delivery) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const endpoints = await orchestrator.getWebhookEndpoints(getAuthContext(req).merchantId);
+    const endpoint = endpoints.find((candidate) => candidate.id === delivery.endpointId);
+    if (!endpoint) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (!endpoint.active || !["failed", "dead"].includes(delivery.status)) {
+      res.status(409).json({
+        error: "delivery_not_replayable",
+        message: "Only failed deliveries for active endpoints can be replayed",
+      });
+      return;
+    }
+    const replay = await orchestrator.replayWebhookDelivery(delivery.id);
+    if (!replay) {
+      res.status(409).json({
+        error: "delivery_not_replayable",
+        message: "Delivery could not be replayed",
+      });
+      return;
+    }
+    res.status(202).json({ delivery: publicWebhookDelivery(replay) });
+  })
+);
 
 app.patch("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
@@ -1050,7 +1150,7 @@ app.patch("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(
     res.status(404).json({ error: "not_found" });
     return;
   }
-  res.json({ endpoint });
+  res.json({ endpoint: publicWebhookEndpoint(endpoint) });
 }));
 
 app.delete("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(async (req: Request, res: Response) => {

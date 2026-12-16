@@ -97,6 +97,12 @@ Services expose:
   currencies and flows confirmed for your Stripe account.
 - `GET /providers/health` requires an API key with `operations:read` and
   reports each configured route's rolling outcomes and circuit-breaker state.
+- Webhook endpoint secrets are returned only when created. Webhook delivery
+  history is available at `GET /webhooks/:id/deliveries`; failed or dead
+  deliveries can be replayed at `POST /webhooks/deliveries/:id/replay`.
+- Verify `X-Era-Signature` as `sha256=<hex>` using HMAC-SHA256 over the exact
+  raw request body and the endpoint secret. Compare signatures in constant
+  time; the delivery worker retries failures up to five times.
 
 ### Recommended API Surface
 
@@ -112,6 +118,8 @@ Services expose:
 | `POST /chargebacks/create` | Record or initiate a chargeback |
 | `GET /health` | Health check |
 | `GET /providers/health` | Provider routing health (requires `operations:read`) |
+| `GET /webhooks/:id/deliveries` | List delivery history (requires `webhooks:read`) |
+| `POST /webhooks/deliveries/:id/replay` | Replay a failed/dead delivery (requires `webhooks:write`) |
 
 Payment initiation and transfer creation use idempotency keys. Idempotency
 coverage for all mutations remains part of the planned financial-workflow work.

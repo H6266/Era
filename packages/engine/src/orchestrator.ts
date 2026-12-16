@@ -493,6 +493,18 @@ export class PaymentOrchestrator {
     return this.webhookEndpointRepo.findByMerchant(merchantId);
   }
 
+  async getWebhookDeliveries(endpointId: string, limit = 100): Promise<WebhookDelivery[]> {
+    return this.webhookDeliveryRepo.findByEndpoint(endpointId, limit);
+  }
+
+  async getWebhookDelivery(deliveryId: string): Promise<WebhookDelivery | null> {
+    return this.webhookDeliveryRepo.findById(deliveryId);
+  }
+
+  async replayWebhookDelivery(deliveryId: string): Promise<WebhookDelivery | null> {
+    return this.webhookDeliveryRepo.replay(deliveryId);
+  }
+
   async updateWebhookEndpoint(
     id: string,
     updates: Partial<Pick<WebhookEndpoint, "url" | "secret" | "events" | "active">>

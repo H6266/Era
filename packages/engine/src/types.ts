@@ -127,6 +127,8 @@ export interface WebhookDelivery {
   signature: string;
   status: "pending" | "delivered" | "failed" | "dead";
   attempts: number;
+  sourceEventId?: string;
+  replayOfId?: string;
   lastError?: string;
   responseCode?: number;
   responseBody?: string;

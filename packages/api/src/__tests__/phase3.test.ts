@@ -12,9 +12,13 @@
 
 import { createServer } from "node:http";
 import assert from "node:assert";
+import { Pool } from "pg";
 import { app, close } from "../index.js";
 
 async function main() {
+  const testDatabase = new Pool({
+    connectionString: process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era",
+  });
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, resolve));
   const addr = server.address() as { port: number };
@@ -168,7 +172,7 @@ async function main() {
   const webhookCreate = await post(
     "/webhooks",
     {
-      url: "https://example.com/webhook",
+      url: `http://localhost:${addr.port}/webhook-test-receiver`,
       secret: "supersecretwebhookkey123456",
       events: ["payment.authorized", "payment.captured", "payment.refunded"],
     },
@@ -182,7 +186,56 @@ async function main() {
   const webhookGet = await get("/webhooks", authHeaders);
   assert.equal(webhookGet.status, 200);
   assert.equal(webhookGet.json.endpoints.length, 1);
+  assert.equal("secret" in webhookGet.json.endpoints[0], false);
   console.log("PASS: list webhook endpoints");
+
+  const webhookPayment = await post(
+    "/payments/initiate",
+    {
+      idempotencyKey: `phase9-webhook-${Date.now()}`,
+      merchantId: "merchant_sandbox_1",
+      amount: 1_500,
+      currency: "NGN",
+      paymentMethod: "card",
+    },
+    authHeaders
+  );
+  assert.equal(webhookPayment.status, 201);
+  const webhookCapture = await post(
+    `/payments/${webhookPayment.json.result.transactionId}/capture`,
+    { amount: 1_500 },
+    authHeaders
+  );
+  assert.equal(webhookCapture.status, 200);
+
+  const history = await get(`/webhooks/${webhookId}/deliveries?limit=10`, authHeaders);
+  assert.equal(history.status, 200);
+  const capturedDelivery = history.json.deliveries.find(
+    (delivery: { eventType: string }) => delivery.eventType === "payment.captured"
+  );
+  assert.ok(capturedDelivery);
+  assert.equal("signature" in capturedDelivery, false);
+
+  await testDatabase.query(
+    `UPDATE webhook_deliveries SET status = 'dead', attempts = 5 WHERE id = $1`,
+    [capturedDelivery.id]
+  );
+  const replay = await post(
+    `/webhooks/deliveries/${capturedDelivery.id}/replay`,
+    {},
+    authHeaders
+  );
+  assert.equal(replay.status, 202);
+  assert.equal(replay.json.delivery.status, "pending");
+  assert.equal(replay.json.delivery.replayOfId, capturedDelivery.id);
+
+  const repeatedReplay = await post(
+    `/webhooks/deliveries/${capturedDelivery.id}/replay`,
+    {},
+    authHeaders
+  );
+  assert.equal(repeatedReplay.json.delivery.id, replay.json.delivery.id);
+  console.log("PASS: webhook delivery history and idempotent replay");
 
   const webhookUpdate = await patch(
     `/webhooks/${webhookId}`,
@@ -322,6 +375,7 @@ async function main() {
   console.log("PASS: idempotency");
 
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  await testDatabase.end();
   await close();
   console.log("\nAll Phase 3 API integration tests passed.");
   process.exit(0);

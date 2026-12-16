@@ -254,12 +254,47 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
   response_code INTEGER,
   response_body TEXT,
   scheduled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  source_event_id TEXT REFERENCES outbox(id) ON DELETE CASCADE,
+  replay_of_id TEXT REFERENCES webhook_deliveries(id) ON DELETE CASCADE,
   delivered_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE webhook_deliveries
+  ADD COLUMN IF NOT EXISTS source_event_id TEXT;
+
+ALTER TABLE webhook_deliveries
+  ADD COLUMN IF NOT EXISTS replay_of_id TEXT;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'webhook_deliveries_source_event_id_fkey'
+      AND conrelid = 'webhook_deliveries'::regclass
+  ) THEN
+    ALTER TABLE webhook_deliveries
+      ADD CONSTRAINT webhook_deliveries_source_event_id_fkey
+      FOREIGN KEY (source_event_id) REFERENCES outbox(id) ON DELETE CASCADE;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'webhook_deliveries_replay_of_id_fkey'
+      AND conrelid = 'webhook_deliveries'::regclass
+  ) THEN
+    ALTER TABLE webhook_deliveries
+      ADD CONSTRAINT webhook_deliveries_replay_of_id_fkey
+      FOREIGN KEY (replay_of_id) REFERENCES webhook_deliveries(id) ON DELETE CASCADE;
+  END IF;
+END $$;
+
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_scheduled ON webhook_deliveries(scheduled_at, status);
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint ON webhook_deliveries(endpoint_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_webhook_delivery_source_event
+  ON webhook_deliveries(endpoint_id, source_event_id) WHERE source_event_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_webhook_delivery_single_replay
+  ON webhook_deliveries(replay_of_id) WHERE replay_of_id IS NOT NULL;
 
 -- Merchant refund limits and policies
 CREATE TABLE IF NOT EXISTS refund_policies (

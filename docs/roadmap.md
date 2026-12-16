@@ -17,7 +17,7 @@ milestones, not previously approved delivery dates.
 | 6 | Real provider integrations and routing | In progress |
 | 7 | Ledger, settlement, payouts, and reconciliation | In progress |
 | 8 | Merchant operations and financial risk controls | In progress |
-| 9 | Developer experience and operational visibility | Planned |
+| 9 | Developer experience and operational visibility | In progress |
 | 10 | Production readiness and launch | Planned |
 
 “Complete” means the phase's initial code milestone exists; it does not mean
@@ -218,6 +218,17 @@ Exit criteria:
 An initial TypeScript client for payment lifecycle endpoints now exists in
 `packages/sdk`; publishing, broader API coverage, and a complete merchant
 integration journey remain planned.
+
+Implemented in the initial Phase 9 slice:
+
+- Events subscribed to by active webhook endpoints now create durable delivery
+  records linked to their outbox event; uniqueness prevents duplicate delivery
+  rows for the same endpoint and event.
+- Merchants can list endpoint delivery history and replay failed/dead deliveries.
+  Each replay is a new, linked delivery row and repeated replay requests are
+  idempotent.
+- Endpoint signing secrets and delivery signatures are omitted from read APIs.
+  README and OpenAPI document the HMAC signing format and replay endpoints.
 
 Scope:
 
