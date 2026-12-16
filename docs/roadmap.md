@@ -54,27 +54,30 @@ document is implemented.
 Implemented so far:
 
 - Added merchant/API-key tables, hashed-key lookup, scopes, and bootstrap-key
-  setup.
+  setup, plus create/list/rotate/revoke endpoints and an API-key audit trail.
+- Added scope enforcement across API operations, per-key and per-IP rate
+  limits backed by Redis, and production fail-closed repository fallback
+  behavior.
 - Added Stripe runtime configuration and an explicit sandbox-provider mode.
 - Added merchant ownership checks for payment, settlement, transfer,
   chargeback, and reconciliation operations.
 - Added Stripe webhook signature verification and a provider webhook route.
 - Added readiness checks, Compose database migration and Kafka topic
   initialization, and rebuilt container definitions.
-- Verified builds, unit/integration tests, container builds, and local
-  PostgreSQL/Redis/Kafka startup.
+- Verified workspace builds, engine and worker tests, API key lifecycle
+  integration coverage, API image build, Compose configuration, and schema
+  migration. The full API suite still has a Phase 3 refund-policy readback
+  assertion failure that is outside this Phase 5 change.
 
 Still required to finish this phase:
 
-- Add a secure, authenticated API-key lifecycle (issue, rotate, revoke, and
-  audit keys); the bootstrap key is currently environment-provisioned.
-- Complete scope enforcement and validation consistently across every
-  administrative and mutating endpoint.
-- Add rate limiting, request/audit correlation, and integration tests for
-  database-backed authentication and cross-merchant denial cases.
-- Replace broad in-memory repository fallbacks with explicit, observable
-  failure behavior for production; a database failure must not silently switch
-  writes to volatile memory.
+- Add request/audit correlation and integration coverage for database-backed
+  authentication, key lifecycle, rate limits, and cross-merchant denials.
+- Add a separate, least-privilege operator identity model for operational
+  reconciliation and dead-letter access; API scopes currently provide the
+  initial boundary.
+- Confirm production persistence failures are logged and surfaced without
+  switching writes to volatile memory.
 - Validate startup, shutdown, migrations, backup/restore, and failure recovery
   in repeatable container/integration tests.
 

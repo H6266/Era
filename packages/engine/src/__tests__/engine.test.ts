@@ -67,6 +67,7 @@ console.log("PASS: state machine tests");
 /* ------------------------------------------------------------------ */
 
 import { IdempotencyManager } from "../idempotency.js";
+import { PostgresTransactionRepository } from "../repository.js";
 
 class StubStore {
   private map = new Map<string, string>();
@@ -138,6 +139,23 @@ async function main() {
     secret
   ));
   console.log("PASS: Stripe webhook signature tests");
+
+  const originalNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  const repository = new PostgresTransactionRepository(
+    "postgres://era:era@127.0.0.1:1/era"
+  );
+  try {
+    await assert.rejects(
+      repository.findById("missing"),
+      /refusing volatile in-memory repository fallback/
+    );
+  } finally {
+    await repository.end();
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalNodeEnv;
+  }
+  console.log("PASS: production repository fallback fails closed");
 }
 
 main().then(() => {

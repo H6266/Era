@@ -79,6 +79,12 @@ Services expose:
   `ERA_ALLOW_SANDBOX_PROVIDERS=true` and `ERA_ALLOW_SANDBOX_AUTH=true`.
 - `ERA_BOOTSTRAP_API_KEY` creates or updates the initial database-backed API key
   and merchant on startup.
+- Authenticated merchants can create, list, rotate, and revoke scoped keys with
+  the `/api-keys` endpoints. A newly issued key is returned only once.
+- Production API requests are limited per API key (or source IP before
+  authentication), with a default of 120 requests per API key and 600 per IP
+  per minute. Configure these with `API_RATE_LIMIT_PER_MINUTE` and
+  `API_RATE_LIMIT_PER_IP_PER_MINUTE`.
 - `STRIPE_WEBHOOK_SECRET` enables HMAC verification for
   `POST /webhooks/providers/stripe`.
 

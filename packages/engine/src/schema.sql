@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS api_keys (
   name TEXT NOT NULL,
   scopes TEXT[] NOT NULL DEFAULT ARRAY[
     'payments:write','payments:read','refunds:write',
-    'webhooks:write','webhooks:read','policies:write','policies:read'
+    'webhooks:write','webhooks:read','policies:write','policies:read',
+    'transfers:write','transfers:read','chargebacks:write',
+    'reconciliation:write','reconciliation:read','settlements:read',
+    'operations:read','operations:write','api_keys:read','api_keys:write'
   ]::TEXT[],
   status TEXT NOT NULL CHECK (status IN ('active','revoked','expired')) DEFAULT 'active',
   expires_at TIMESTAMPTZ,
@@ -27,6 +30,26 @@ CREATE TABLE IF NOT EXISTS api_keys (
 
 CREATE INDEX IF NOT EXISTS idx_api_keys_merchant ON api_keys(merchant_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_hash_status ON api_keys(key_hash, status);
+
+ALTER TABLE api_keys ALTER COLUMN scopes SET DEFAULT ARRAY[
+  'payments:write','payments:read','refunds:write',
+  'webhooks:write','webhooks:read','policies:write','policies:read',
+  'transfers:write','transfers:read','chargebacks:write',
+  'reconciliation:write','reconciliation:read','settlements:read',
+  'operations:read','operations:write','api_keys:read','api_keys:write'
+]::TEXT[];
+
+CREATE TABLE IF NOT EXISTS api_key_audit_events (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  api_key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  actor_api_key_id TEXT NOT NULL,
+  action TEXT NOT NULL CHECK (action IN ('created','rotated','revoked')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_key_audit_merchant_created
+  ON api_key_audit_events(merchant_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS transactions (
   id TEXT PRIMARY KEY,

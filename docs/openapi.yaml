@@ -30,9 +30,137 @@ tags:
     description: Settlement batches and payouts
   - name: outbox
     description: Outbox and dead-letter queue monitoring
+  - name: api-keys
+    description: Merchant-scoped API key lifecycle and audit
   - name: health
     description: Service health
 paths:
+  /ready:
+    get:
+      tags: [health]
+      summary: Readiness check for PostgreSQL and Redis
+      operationId: getReadiness
+      responses:
+        '200':
+          description: Dependencies are ready
+        '503':
+          description: One or more dependencies are unavailable
+
+  /api-keys:
+    get:
+      tags: [api-keys]
+      summary: List merchant API keys without exposing key material
+      operationId: listApiKeys
+      security:
+        - apiKey: []
+      responses:
+        '200':
+          description: API key metadata
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [api-keys]
+      summary: Issue a scoped API key (secret is returned once)
+      operationId: createApiKey
+      security:
+        - apiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scopes]
+              properties:
+                name:
+                  type: string
+                  maxLength: 100
+                scopes:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    enum: [payments:write, payments:read, refunds:write, webhooks:write, webhooks:read, policies:write, policies:read, transfers:write, transfers:read, chargebacks:write, reconciliation:write, reconciliation:read, settlements:read, operations:read, operations:write, api_keys:read, api_keys:write]
+                expiresAt:
+                  type: string
+                  format: date-time
+      responses:
+        '201':
+          description: Issued key; retain its secret because it cannot be retrieved again
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api-keys/audit:
+    get:
+      tags: [api-keys]
+      summary: List recent API-key lifecycle audit events
+      operationId: listApiKeyAuditEvents
+      security:
+        - apiKey: []
+      responses:
+        '200':
+          description: Up to 100 recent events for the authenticated merchant
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api-keys/{id}/rotate:
+    post:
+      tags: [api-keys]
+      summary: Atomically rotate another active API key
+      operationId: rotateApiKey
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: Replacement key; secret is returned once
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Caller attempted to rotate its own key
+
+  /api-keys/{id}:
+    delete:
+      tags: [api-keys]
+      summary: Revoke another active API key
+      operationId: revokeApiKey
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Key revoked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Caller attempted to revoke its own key
+
   /health:
     get:
       tags: [health]

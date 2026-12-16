@@ -21,7 +21,7 @@ import helmet from "helmet";
 import cors from "cors";
 import pinoHttp from "pino-http";
 import { z, ZodError } from "zod";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   PaymentOrchestrator,
   PostgresTransactionRepository,
@@ -59,7 +59,7 @@ import {
   type ChargebackResult,
 } from "@era/engine";
 import Redis from "ioredis";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import { Kafka, logLevel, Producer } from "kafkajs";
 
 /* ------------------------------------------------------------------ */
@@ -144,13 +144,68 @@ const ChargebackCreateSchema = z.object({
 interface AuthContext {
   merchantId: string;
   apiKeyId: string;
-  scopes: string[];
+  scopes: ApiScope[];
 }
+
+const API_SCOPES = [
+  "payments:write",
+  "payments:read",
+  "refunds:write",
+  "webhooks:write",
+  "webhooks:read",
+  "policies:write",
+  "policies:read",
+  "transfers:write",
+  "transfers:read",
+  "chargebacks:write",
+  "reconciliation:write",
+  "reconciliation:read",
+  "settlements:read",
+  "operations:read",
+  "operations:write",
+  "api_keys:read",
+  "api_keys:write",
+] as const;
+type ApiScope = (typeof API_SCOPES)[number];
+const API_KEY_SCOPES = [...API_SCOPES];
+
+const ApiKeyCreateSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  scopes: z.array(z.enum(API_SCOPES)).min(1).max(API_SCOPES.length),
+  expiresAt: z.string().datetime().optional(),
+}).strict().refine(
+  (value) => !value.expiresAt || new Date(value.expiresAt).getTime() > Date.now(),
+  { message: "expiresAt must be in the future", path: ["expiresAt"] }
+);
+type ApiKeyAuditAction = "created" | "rotated" | "revoked";
 
 const authPool = new Pool({
   connectionString: process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era",
   max: 5,
 });
+const rateLimitRedis = new Redis(
+  process.env.REDIS_URL ?? "redis://localhost:6379",
+  { lazyConnect: true, maxRetriesPerRequest: 1, retryStrategy: () => null }
+);
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = Number(process.env.API_RATE_LIMIT_PER_MINUTE ?? 120);
+const RATE_LIMIT_IP_MAX_REQUESTS = Number(
+  process.env.API_RATE_LIMIT_PER_IP_PER_MINUTE ??
+  Math.max(RATE_LIMIT_MAX_REQUESTS * 5, 600)
+);
+if (
+  !Number.isSafeInteger(RATE_LIMIT_MAX_REQUESTS) || RATE_LIMIT_MAX_REQUESTS < 1 ||
+  !Number.isSafeInteger(RATE_LIMIT_IP_MAX_REQUESTS) || RATE_LIMIT_IP_MAX_REQUESTS < 1
+) {
+  throw new Error("API rate limit settings must be positive integers");
+}
+
+class RateLimitStoreError extends Error {
+  constructor(options?: ErrorOptions) {
+    super("Rate limiting is temporarily unavailable", options);
+    this.name = "RateLimitStoreError";
+  }
+}
 
 function hashApiKey(apiKey: string): string {
   return createHash("sha256").update(apiKey).digest("hex");
@@ -169,14 +224,15 @@ async function ensureBootstrapApiKey(): Promise<void> {
     [merchantId, `Merchant ${merchantId}`]
   );
   await authPool.query(
-    `INSERT INTO api_keys (id, merchant_id, key_hash, key_prefix, name, status)
-     VALUES ($1, $2, $3, $4, 'Bootstrap API key', 'active')
+    `INSERT INTO api_keys (id, merchant_id, key_hash, key_prefix, name, status, scopes)
+     VALUES ($1, $2, $3, $4, 'Bootstrap API key', 'active', $5)
      ON CONFLICT (key_hash) DO UPDATE SET
        merchant_id = EXCLUDED.merchant_id,
        status = 'active',
+       scopes = EXCLUDED.scopes,
        expires_at = NULL,
        last_used_at = api_keys.last_used_at`,
-    [randomUUID(), merchantId, keyHash, apiKey.slice(0, 12)]
+    [randomUUID(), merchantId, keyHash, apiKey.slice(0, 12), API_KEY_SCOPES]
   );
 }
 
@@ -205,7 +261,7 @@ async function authenticate(req: Request): Promise<AuthContext | null> {
     return {
       merchantId: row.merchant_id,
       apiKeyId: row.id,
-      scopes: row.scopes,
+      scopes: z.array(z.enum(API_SCOPES)).parse(row.scopes),
     };
   } catch (err) {
     if (process.env.NODE_ENV === "production") {
@@ -222,14 +278,41 @@ async function authenticate(req: Request): Promise<AuthContext | null> {
           process.env.ERA_BOOTSTRAP_MERCHANT_ID ??
           "merchant_sandbox_1",
         apiKeyId: "sandbox",
-        scopes: [
-          "payments:write", "payments:read", "refunds:write",
-          "webhooks:write", "webhooks:read", "policies:write", "policies:read",
-        ],
+        scopes: API_KEY_SCOPES,
       };
     }
   }
   return null;
+}
+
+function getAuthContext(req: Request): AuthContext {
+  const context = (req as Request & { auth?: AuthContext }).auth;
+  if (!context) throw new Error("Authenticated request context missing");
+  return context;
+}
+
+function createApiKeyMaterial(): { value: string; hash: string; prefix: string } {
+  const mode = process.env.NODE_ENV === "production" ? "live" : "test";
+  const value = `era_${mode}_${randomBytes(32).toString("base64url")}`;
+  return {
+    value,
+    hash: hashApiKey(value),
+    prefix: value.slice(0, 12),
+  };
+}
+
+async function insertApiKeyAudit(
+  client: PoolClient,
+  merchantId: string,
+  apiKeyId: string,
+  actorApiKeyId: string,
+  action: ApiKeyAuditAction
+): Promise<void> {
+  await client.query(
+    `INSERT INTO api_key_audit_events (id, merchant_id, api_key_id, actor_api_key_id, action)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [randomUUID(), merchantId, apiKeyId, actorApiKeyId, action]
+  );
 }
 
 async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
@@ -239,16 +322,16 @@ async function requireAuth(req: Request, res: Response, next: NextFunction): Pro
       res.status(401).json({ error: "unauthorized", message: "Missing or invalid x-api-key header" });
       return;
     }
-    (req as any).auth = ctx;
+    (req as Request & { auth?: AuthContext }).auth = ctx;
     next();
   } catch (err) {
     next(err);
   }
 }
 
-function requireScope(scope: string) {
+function requireScope(scope: ApiScope) {
   return (req: Request, res: Response, next: NextFunction) => {
-    const ctx = (req as any).auth as AuthContext;
+    const ctx = (req as Request & { auth?: AuthContext }).auth;
     if (!ctx?.scopes.includes(scope)) {
       res.status(403).json({ error: "forbidden", message: `Requires scope: ${scope}` });
       return;
@@ -550,6 +633,7 @@ function buildOrchestrator(): {
     await outbox.disconnect().catch(() => {});
     await idempotencyStore.disconnect().catch(() => {});
     await authPool.end().catch(() => {});
+    rateLimitRedis.disconnect();
   };
 
   return { orchestrator, outbox, stripeAdapter, close };
@@ -562,7 +646,13 @@ function buildOrchestrator(): {
 const app = express();
 app.use(helmet());
 app.use(cors());
-app.use(pinoHttp());
+app.use(pinoHttp({
+  redact: {
+    paths: ["req.headers.x-api-key", "req.headers.stripe-signature"],
+    censor: "[REDACTED]",
+  },
+}));
+app.use(rateLimitMiddleware);
 app.use(express.json({
   limit: "1mb",
   verify: (req, _res, body) => {
@@ -584,7 +674,211 @@ function handler(fn: (req: Request, res: Response) => Promise<unknown>) {
   };
 }
 
+async function rateLimitMiddleware(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  if (
+    (process.env.NODE_ENV !== "production" && process.env.ERA_RATE_LIMIT_ENABLED !== "true") ||
+    req.path === "/health" ||
+    req.path === "/ready" ||
+    req.path.startsWith("/webhooks/providers/")
+  ) {
+    next();
+    return;
+  }
+
+  const apiKey = req.headers["x-api-key"];
+  const buckets = [`era:rate:ip:${req.ip}`];
+  const limits = [RATE_LIMIT_IP_MAX_REQUESTS];
+  if (typeof apiKey === "string") {
+    buckets.push(`era:rate:key:${hashApiKey(apiKey)}`);
+    limits.push(RATE_LIMIT_MAX_REQUESTS);
+  }
+
+  try {
+    if (rateLimitRedis.status === "wait") await rateLimitRedis.connect();
+    const counts = await rateLimitRedis.eval(
+      "local counts = {}; " +
+      "for i = 1, #KEYS do " +
+      "local count = redis.call('INCR', KEYS[i]); " +
+      "if count == 1 then redis.call('PEXPIRE', KEYS[i], ARGV[1]); end; " +
+      "counts[i] = count; end; return counts",
+      buckets.length,
+      ...buckets,
+      RATE_LIMIT_WINDOW_MS
+    ) as number[];
+    const remaining = Math.min(...counts.map((count, index) => limits[index] - count));
+    res.setHeader("RateLimit-Limit", limits.length === 2 ? RATE_LIMIT_MAX_REQUESTS : RATE_LIMIT_IP_MAX_REQUESTS);
+    res.setHeader("RateLimit-Remaining", Math.max(0, remaining));
+    if (counts.some((count, index) => count > limits[index])) {
+      res.setHeader("Retry-After", Math.ceil(RATE_LIMIT_WINDOW_MS / 1000));
+      res.status(429).json({ error: "rate_limit_exceeded" });
+      return;
+    }
+    next();
+  } catch (err) {
+    next(new RateLimitStoreError({ cause: err }));
+  }
+}
+
 /* Routes */
+
+app.get("/api-keys", requireAuth, requireScope("api_keys:read"), handler(async (req, res) => {
+  const context = getAuthContext(req);
+  const result = await authPool.query(
+    `SELECT id, key_prefix, name, scopes, status, expires_at, last_used_at, created_at
+     FROM api_keys
+     WHERE merchant_id = $1
+     ORDER BY created_at DESC`,
+    [context.merchantId]
+  );
+  res.json({ apiKeys: result.rows });
+}));
+
+app.get("/api-keys/audit", requireAuth, requireScope("api_keys:read"), handler(async (req, res) => {
+  const context = getAuthContext(req);
+  const result = await authPool.query(
+    `SELECT id, api_key_id, actor_api_key_id, action, created_at
+     FROM api_key_audit_events
+     WHERE merchant_id = $1
+     ORDER BY created_at DESC
+     LIMIT 100`,
+    [context.merchantId]
+  );
+  res.json({ events: result.rows });
+}));
+
+app.post("/api-keys", requireAuth, requireScope("api_keys:write"), handler(async (req, res) => {
+  const context = getAuthContext(req);
+  const parsed = ApiKeyCreateSchema.parse(req.body);
+  if (parsed.scopes.some((scope) => !context.scopes.includes(scope))) {
+    res.status(403).json({ error: "forbidden", message: "API keys cannot grant scopes the caller does not have" });
+    return;
+  }
+
+  const key = createApiKeyMaterial();
+  const id = randomUUID();
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO api_keys (id, merchant_id, key_hash, key_prefix, name, scopes, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [id, context.merchantId, key.hash, key.prefix, parsed.name, parsed.scopes, parsed.expiresAt ?? null]
+    );
+    await insertApiKeyAudit(client, context.merchantId, id, context.apiKeyId, "created");
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+  res.status(201).json({
+    apiKey: {
+      id,
+      key: key.value,
+      prefix: key.prefix,
+      name: parsed.name,
+      scopes: parsed.scopes,
+      expiresAt: parsed.expiresAt ?? null,
+    },
+  });
+}));
+
+app.post("/api-keys/:id/rotate", requireAuth, requireScope("api_keys:write"), handler(async (req, res) => {
+  const context = getAuthContext(req);
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `SELECT id, name, scopes, expires_at
+       FROM api_keys
+       WHERE id = $1 AND merchant_id = $2 AND status = 'active'
+         AND (expires_at IS NULL OR expires_at > NOW())
+       FOR UPDATE`,
+      [req.params.id, context.merchantId]
+    );
+    const existing = result.rows[0];
+    if (!existing) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    if (existing.id === context.apiKeyId) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: "conflict", message: "Use another active key to rotate this key" });
+      return;
+    }
+
+    const scopes = z.array(z.enum(API_SCOPES)).parse(existing.scopes);
+    if (scopes.some((scope) => !context.scopes.includes(scope))) {
+      await client.query("ROLLBACK");
+      res.status(403).json({ error: "forbidden", message: "Caller cannot rotate a key with broader scopes" });
+      return;
+    }
+
+    const key = createApiKeyMaterial();
+    const id = randomUUID();
+    await client.query(
+      `INSERT INTO api_keys (id, merchant_id, key_hash, key_prefix, name, scopes, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+      [id, context.merchantId, key.hash, key.prefix, existing.name, scopes, existing.expires_at]
+    );
+    await client.query(`UPDATE api_keys SET status = 'revoked' WHERE id = $1`, [existing.id]);
+    await insertApiKeyAudit(client, context.merchantId, existing.id, context.apiKeyId, "rotated");
+    await insertApiKeyAudit(client, context.merchantId, id, context.apiKeyId, "created");
+    await client.query("COMMIT");
+    res.status(201).json({
+      apiKey: {
+        id,
+        key: key.value,
+        prefix: key.prefix,
+        name: existing.name,
+        scopes,
+        expiresAt: existing.expires_at,
+      },
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}));
+
+app.delete("/api-keys/:id", requireAuth, requireScope("api_keys:write"), handler(async (req, res) => {
+  const context = getAuthContext(req);
+  if (req.params.id === context.apiKeyId) {
+    res.status(409).json({ error: "conflict", message: "Use another active key to revoke this key" });
+    return;
+  }
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    const result = await client.query(
+      `UPDATE api_keys SET status = 'revoked'
+       WHERE id = $1 AND merchant_id = $2 AND status = 'active'
+       RETURNING id`,
+      [req.params.id, context.merchantId]
+    );
+    if (!result.rows[0]) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    await insertApiKeyAudit(client, context.merchantId, req.params.id, context.apiKeyId, "revoked");
+    await client.query("COMMIT");
+    res.status(204).send();
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}));
 
 app.post("/webhooks/providers/stripe", handler(async (req: Request, res: Response) => {
   if (!stripeAdapter) {
@@ -624,7 +918,7 @@ app.post("/payments/initiate", requireAuth, requireScope("payments:write"), hand
   res.status(fromCache ? 200 : 201).json({ result, fromCache });
 }));
 
-app.post("/payments/verify", requireAuth, requireScope("payments:write"), handler(async (req: Request, res: Response) => {
+app.post("/payments/verify", requireAuth, requireScope("payments:read"), handler(async (req: Request, res: Response) => {
   const body = VerifySchema.parse(req.body);
   const { transactionId } = req.body as { transactionId: string };
   const snapshot = await orchestrator.getTransaction(transactionId);
@@ -708,6 +1002,11 @@ app.get("/webhooks", requireAuth, requireScope("webhooks:read"), handler(async (
 
 app.patch("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const endpoints = await orchestrator.getWebhookEndpoints(getAuthContext(req).merchantId);
+  if (!endpoints.some((endpoint) => endpoint.id === id)) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
   const updates = req.body as Partial<Pick<WebhookEndpoint, "url" | "secret" | "events" | "active">>;
   const endpoint = await orchestrator.updateWebhookEndpoint(id, updates);
   if (!endpoint) {
@@ -719,6 +1018,11 @@ app.patch("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(
 
 app.delete("/webhooks/:id", requireAuth, requireScope("webhooks:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const endpoints = await orchestrator.getWebhookEndpoints(getAuthContext(req).merchantId);
+  if (!endpoints.some((endpoint) => endpoint.id === id)) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
   await orchestrator.deleteWebhookEndpoint(id);
   res.status(204).send();
 }));
@@ -756,7 +1060,7 @@ app.patch("/refund-policies", requireAuth, requireScope("policies:write"), handl
 /* Reconciliation                                                     */
 /* ------------------------------------------------------------------ */
 
-app.post("/reconciliation/:transactionId", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/reconciliation/:transactionId", requireAuth, requireScope("reconciliation:write"), handler(async (req: Request, res: Response) => {
   const { transactionId } = req.params;
   const snapshot = await orchestrator.getTransaction(transactionId);
   if (!snapshot) {
@@ -777,13 +1081,13 @@ app.post("/reconciliation/:transactionId", requireAuth, handler(async (req: Requ
   res.json({ record });
 }));
 
-app.get("/reconciliation/mismatches", requireAuth, handler(async (req: Request, res: Response) => {
+app.get("/reconciliation/mismatches", requireAuth, requireScope("operations:read"), handler(async (req: Request, res: Response) => {
   const limit = req.query.limit ? parseInt(req.query.limit as string) : 100;
   const mismatches = await orchestrator.getReconciliationMismatches(limit);
   res.json({ mismatches });
 }));
 
-app.post("/reconciliation/:id/resolve", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/reconciliation/:id/resolve", requireAuth, requireScope("operations:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   await orchestrator.resolveReconciliation(id, (req as any).auth.merchantId);
   res.status(204).send();
@@ -793,7 +1097,7 @@ app.post("/reconciliation/:id/resolve", requireAuth, handler(async (req: Request
 /* Settlement                                                         */
 /* ------------------------------------------------------------------ */
 
-app.get("/settlements/:id", requireAuth, handler(async (req: Request, res: Response) => {
+app.get("/settlements/:id", requireAuth, requireScope("settlements:read"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const settlement = await orchestrator.getSettlement(id);
   if (!settlement) {
@@ -807,7 +1111,7 @@ app.get("/settlements/:id", requireAuth, handler(async (req: Request, res: Respo
   res.json({ settlement });
 }));
 
-app.get("/settlements", requireAuth, handler(async (req: Request, res: Response) => {
+app.get("/settlements", requireAuth, requireScope("settlements:read"), handler(async (req: Request, res: Response) => {
   const merchantId = (req as any).auth.merchantId;
   const limit = req.query.limit ? parseInt(req.query.limit as string) : 50;
   const settlements = await orchestrator.listSettlements(merchantId, limit);
@@ -818,7 +1122,7 @@ app.get("/settlements", requireAuth, handler(async (req: Request, res: Response)
 /* Outbox DLQ monitoring                                              */
 /* ------------------------------------------------------------------ */
 
-app.get("/outbox/dlq", requireAuth, handler(async (req: Request, res: Response) => {
+app.get("/outbox/dlq", requireAuth, requireScope("operations:read"), handler(async (req: Request, res: Response) => {
   const limit = req.query.limit ? parseInt(req.query.limit as string) : 100;
   const dlq = await orchestrator.listOutboxDLQ(limit);
   res.json({ dlq });
@@ -828,7 +1132,7 @@ app.get("/outbox/dlq", requireAuth, handler(async (req: Request, res: Response) 
 /* Transfers & Chargebacks                                            */
 /* ------------------------------------------------------------------ */
 
-app.post("/transfers/create", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/transfers/create", requireAuth, requireScope("transfers:write"), handler(async (req: Request, res: Response) => {
   const parsed = TransferCreateSchema.parse(req.body);
   // Enforce merchant scoping
   if (parsed.merchantId !== (req as any).auth.merchantId) {
@@ -840,7 +1144,7 @@ app.post("/transfers/create", requireAuth, handler(async (req: Request, res: Res
   res.status(status).json({ result, fromCache });
 }));
 
-app.post("/transfers/:id/verify", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/transfers/:id/verify", requireAuth, requireScope("transfers:read"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const transfer = await orchestrator.getTransfer(id);
   if (!transfer) {
@@ -855,7 +1159,7 @@ app.post("/transfers/:id/verify", requireAuth, handler(async (req: Request, res:
   res.json({ result });
 }));
 
-app.post("/chargebacks/create", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/chargebacks/create", requireAuth, requireScope("chargebacks:write"), handler(async (req: Request, res: Response) => {
   const parsed = ChargebackCreateSchema.parse(req.body);
   // Enforce merchant scoping
   if (parsed.merchantId !== (req as any).auth.merchantId) {
@@ -866,7 +1170,7 @@ app.post("/chargebacks/create", requireAuth, handler(async (req: Request, res: R
   res.status(201).json({ result });
 }));
 
-app.post("/chargebacks/:id/contest", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/chargebacks/:id/contest", requireAuth, requireScope("chargebacks:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const existing = await orchestrator.getChargeback(id);
   if (!existing) {
@@ -882,7 +1186,7 @@ app.post("/chargebacks/:id/contest", requireAuth, handler(async (req: Request, r
   res.json({ result });
 }));
 
-app.post("/chargebacks/:id/accept", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/chargebacks/:id/accept", requireAuth, requireScope("chargebacks:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const existing = await orchestrator.getChargeback(id);
   if (!existing) {
@@ -897,7 +1201,7 @@ app.post("/chargebacks/:id/accept", requireAuth, handler(async (req: Request, re
   res.json({ result });
 }));
 
-app.post("/chargebacks/:id/resolve", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/chargebacks/:id/resolve", requireAuth, requireScope("chargebacks:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const existing = await orchestrator.getChargeback(id);
   if (!existing) {
@@ -921,6 +1225,8 @@ app.get("/health", handler(async (_req: Request, res: Response) => {
 app.get("/ready", handler(async (_req: Request, res: Response) => {
   try {
     await authPool.query("SELECT 1");
+    if (rateLimitRedis.status === "wait") await rateLimitRedis.connect();
+    await rateLimitRedis.ping();
     res.json({ status: "ready", service: "era-api", time: new Date().toISOString() });
   } catch (err) {
     res.status(503).json({
@@ -933,6 +1239,10 @@ app.get("/ready", handler(async (_req: Request, res: Response) => {
 
 /* Error handler (must be after all routes) */
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof RateLimitStoreError) {
+    res.status(503).json({ error: "rate_limit_unavailable", message: err.message });
+    return;
+  }
   if (err instanceof ZodError) {
     res.status(400).json({ error: "validation_error", issues: err.flatten().fieldErrors });
     return;

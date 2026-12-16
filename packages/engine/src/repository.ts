@@ -50,6 +50,21 @@ export type {
 
 const { Pool } = pg;
 
+function createFallbackStore<T extends object>(store: T): T {
+  return new Proxy(store, {
+    get(target, property, receiver) {
+      const member = Reflect.get(target, property, receiver);
+      if (typeof member !== "function") return member;
+      return (...args: unknown[]) => {
+        if (process.env.NODE_ENV === "production") {
+          throw new Error("PostgreSQL unavailable; refusing volatile in-memory repository fallback");
+        }
+        return Reflect.apply(member, target, args);
+      };
+    },
+  });
+}
+
 /* ------------------------------------------------------------------ */
 /* Types                                                              */
 /* ------------------------------------------------------------------ */
@@ -662,7 +677,7 @@ export class PostgresTransactionRepository implements TransactionRepository {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryTransactionStore();
+    this.fallback = createFallbackStore(new MemoryTransactionStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -875,7 +890,7 @@ export class PostgresLedgerRepository implements LedgerRepository {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryLedgerStore();
+    this.fallback = createFallbackStore(new MemoryLedgerStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -951,7 +966,7 @@ export class PostgresSettlementRepository implements SettlementRepository {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemorySettlementStore();
+    this.fallback = createFallbackStore(new MemorySettlementStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1069,7 +1084,7 @@ export class PostgresSettlementBatchItemRepository implements SettlementBatchIte
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemorySettlementBatchItemStore();
+    this.fallback = createFallbackStore(new MemorySettlementBatchItemStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1136,7 +1151,7 @@ export class PostgresOutboxRepository implements OutboxRepository {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryOutboxStore();
+    this.fallback = createFallbackStore(new MemoryOutboxStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1231,7 +1246,7 @@ export class PostgresOutboxDLQRepository implements OutboxDLQRepository {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryOutboxDLQStore();
+    this.fallback = createFallbackStore(new MemoryOutboxDLQStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1292,7 +1307,7 @@ export class PostgresWebhookEndpointRepository implements WebhookEndpointReposit
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryWebhookEndpointStore();
+    this.fallback = createFallbackStore(new MemoryWebhookEndpointStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1410,7 +1425,7 @@ export class PostgresWebhookDeliveryRepository implements WebhookDeliveryReposit
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryWebhookDeliveryStore();
+    this.fallback = createFallbackStore(new MemoryWebhookDeliveryStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1520,7 +1535,7 @@ export class PostgresRefundPolicyRepository implements RefundPolicyRepository {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryRefundPolicyStore();
+    this.fallback = createFallbackStore(new MemoryRefundPolicyStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1604,7 +1619,7 @@ export class PostgresReconciliationRepository implements ReconciliationRepositor
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryReconciliationStore();
+    this.fallback = createFallbackStore(new MemoryReconciliationStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1685,7 +1700,7 @@ export class PostgresTransferRepository implements TransferRepository {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryTransferStore();
+    this.fallback = createFallbackStore(new MemoryTransferStore());
 
     this.pool.on("error", () => {
       this.available = false;
@@ -1821,7 +1836,7 @@ export class PostgresChargebackRepository implements ChargebackRepository {
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 3000,
     });
-    this.fallback = new MemoryChargebackStore();
+    this.fallback = createFallbackStore(new MemoryChargebackStore());
 
     this.pool.on("error", () => {
       this.available = false;
