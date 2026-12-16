@@ -50,6 +50,7 @@ export type {
   TransactionRepository,
   TransactionRow,
   LedgerRepository,
+  LedgerPosting,
   SettlementRepository,
   OutboxRepository,
   SettlementBatchItemRepository,
@@ -60,6 +61,7 @@ export type {
   OutboxDLQRepository,
 } from "./repository.js";
 export {
+  validateLedgerBatch,
   PostgresTransactionRepository,
   PostgresLedgerRepository,
   PostgresSettlementRepository,

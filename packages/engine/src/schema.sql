@@ -95,11 +95,64 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   currency TEXT NOT NULL,
   reference TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CONSTRAINT ledger_not_both_zero CHECK (credit > 0 OR debit > 0)
+  CONSTRAINT ledger_entries_amounts_valid CHECK (
+    credit >= 0 AND debit >= 0 AND
+    ((credit > 0 AND debit = 0) OR (debit > 0 AND credit = 0))
+  )
 );
 
 CREATE INDEX IF NOT EXISTS idx_ledger_transaction ON ledger_entries(transaction_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_account ON ledger_entries(account);
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'ledger_entries_amounts_valid'
+      AND conrelid = 'ledger_entries'::regclass
+  ) THEN
+    ALTER TABLE ledger_entries
+      ADD CONSTRAINT ledger_entries_amounts_valid CHECK (
+        credit >= 0 AND debit >= 0 AND
+        ((credit > 0 AND debit = 0) OR (debit > 0 AND credit = 0))
+      ) NOT VALID;
+  END IF;
+END $$;
+
+ALTER TABLE ledger_entries VALIDATE CONSTRAINT ledger_entries_amounts_valid;
+
+CREATE OR REPLACE FUNCTION reject_ledger_entry_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+  RAISE EXCEPTION 'ledger entries are append-only';
+  RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_ledger_entries_immutable'
+      AND tgrelid = 'ledger_entries'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER trg_ledger_entries_immutable
+      BEFORE UPDATE OR DELETE ON ledger_entries
+      FOR EACH ROW EXECUTE FUNCTION reject_ledger_entry_mutation();
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_ledger_entries_no_truncate'
+      AND tgrelid = 'ledger_entries'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER trg_ledger_entries_no_truncate
+      BEFORE TRUNCATE ON ledger_entries
+      FOR EACH STATEMENT EXECUTE FUNCTION reject_ledger_entry_mutation();
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS settlement_batches (
   id TEXT PRIMARY KEY,

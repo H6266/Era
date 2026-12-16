@@ -14,8 +14,10 @@ import {
   IdempotencyManager,
   InMemoryIdempotencyStore,
 } from "../idempotency.js";
+import { validateLedgerBatch } from "../repository.js";
 import { canTransition, transition, isTerminal, applyProviderResult, StateMachineError } from "../state-machine.js";
-import type { IdempotencyRecord, PaymentResult, TransactionStatus } from "../types.js";
+import type { Currency, IdempotencyRecord, PaymentResult, TransactionStatus } from "../types.js";
+import type { LedgerPosting } from "../repository.js";
 
 /* ------------------------------------------------------------------ */
 /* Test Stores (In-Memory)                                            */
@@ -26,7 +28,7 @@ interface TransactionRow {
   merchant_id: string;
   status: TransactionStatus;
   amount: number;
-  currency: string;
+  currency: Currency;
   channel: string;
   provider: string;
   provider_reference?: string;
@@ -165,10 +167,12 @@ class MemoryTransactionStore {
 
 class MemoryLedgerStore {
   private map = new Map<string, LedgerEntry>();
-  async create(entry: Omit<LedgerEntry, "id" | "createdAt">): Promise<LedgerEntry> {
+  async createBatch(entries: readonly LedgerPosting[]): Promise<LedgerEntry[]> {
+    validateLedgerBatch(entries);
     const now = new Date().toISOString();
-    const record: LedgerEntry = { ...entry, id: crypto.randomUUID(), createdAt: now };
-    this.map.set(record.id, record); return record;
+    const records = entries.map((entry) => ({ ...entry, id: crypto.randomUUID(), createdAt: now }));
+    for (const record of records) this.map.set(record.id, record);
+    return records;
   }
   async findByTransaction(transactionId: string): Promise<LedgerEntry[]> {
     return Array.from(this.map.values()).filter(e => e.transactionId === transactionId);
@@ -373,17 +377,8 @@ class TestOrchestrator {
     await this.events.publish("payment.refunded", { transactionId, amount, status: newStatus });
   }
 
-  private async writeLedgerAtomically(operations: Array<{ transactionId: string; account: string; credit: number; debit: number; currency: string; reference: string }>): Promise<void> {
-    const byCurrency = new Map<string, { credit: number; debit: number }>();
-    for (const op of operations) {
-      const e = byCurrency.get(op.currency) ?? { credit: 0, debit: 0 };
-      e.credit += op.credit; e.debit += op.debit;
-      byCurrency.set(op.currency, e);
-    }
-    for (const [, totals] of byCurrency) {
-      if (totals.credit !== totals.debit) throw new Error(`Ledger imbalance: credit ${totals.credit} != debit ${totals.debit}`);
-    }
-    for (const op of operations) await this.ledgerRepo.create(op);
+  private async writeLedgerAtomically(operations: LedgerPosting[]): Promise<void> {
+    await this.ledgerRepo.createBatch(operations);
   }
 
   private async scheduleSettlement(row: TransactionRow, amount: number): Promise<void> {
@@ -523,6 +518,21 @@ async function main() {
   } catch (e) {
     assert.ok(e instanceof Error && e.message.includes("Ledger imbalance"));
   }
+  assert.deepEqual(await ledgerRepo.findByTransaction("txn-2"), []);
+  assert.throws(
+    () => validateLedgerBatch([
+      { transactionId: "txn-3", account: "cash", credit: 100, debit: 100, currency: "USD", reference: "invalid" },
+      { transactionId: "txn-3", account: "equity", credit: 0, debit: 100, currency: "USD", reference: "invalid" },
+    ]),
+    /one positive, safe-integer side/
+  );
+  assert.throws(
+    () => validateLedgerBatch([
+      { transactionId: "txn-3", account: "cash", credit: 100, debit: 0, currency: "USD", reference: "invalid" },
+      { transactionId: "txn-3", account: "equity", credit: 0, debit: 100, currency: "GHS", reference: "invalid" },
+    ]),
+    /Ledger imbalance for USD/
+  );
   console.log("PASS: ledger imbalance detected");
 
   /* --- Test 2: Refund policy validation --- */

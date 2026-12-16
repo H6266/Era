@@ -15,7 +15,7 @@ milestones, not previously approved delivery dates.
 | 4 | API surface and Stripe adapter | Complete as an implementation milestone; live provider certification remains |
 | 5 | Runtime, authentication, and security hardening | In progress |
 | 6 | Real provider integrations and routing | In progress |
-| 7 | Ledger, settlement, payouts, and reconciliation | Planned |
+| 7 | Ledger, settlement, payouts, and reconciliation | In progress |
 | 8 | Merchant operations and financial risk controls | Planned |
 | 9 | Developer experience and operational visibility | Planned |
 | 10 | Production readiness and launch | Planned |
@@ -144,10 +144,21 @@ Exit criteria:
 **Goal:** Make financial state durable, balanced, and auditable from provider
 event through merchant payout.
 
-Scope:
+Implemented in the initial Phase 7 slice:
 
-- Persist state changes, ledger entries, and outbox events atomically.
-- Enforce immutable double-entry postings and idempotent financial operations.
+- Capture and refund ledger lines are submitted as one posting batch, checked
+  for valid positive integer amounts and balanced totals per currency, and
+  inserted in a single PostgreSQL transaction.
+- A failed database posting rolls back the full batch; development fallback
+  stores also validate before appending any entries.
+- Database checks reject invalid one-sided entries, and triggers reject ledger
+  updates, deletes, and truncation.
+
+Remaining scope:
+
+- Extend atomicity across transaction state, ledger postings, settlements, and
+  outbox events; current atomicity is limited to the ledger batch itself.
+- Add durable idempotency keys to capture/refund postings and provider calls.
 - Replace zero-fee assumptions with explicit fee and net-settlement calculation.
 - Replace “mark settled” behavior with provider/bank payout integration and
   verified payout state transitions.

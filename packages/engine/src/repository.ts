@@ -116,8 +116,43 @@ export interface TransactionRepository {
   listPending(limit?: number): Promise<TransactionRow[]>;
 }
 
+export type LedgerPosting = Omit<LedgerEntry, "id" | "createdAt">;
+
+export function validateLedgerBatch(entries: readonly LedgerPosting[]): void {
+  if (entries.length < 2) {
+    throw new Error("A ledger posting must contain at least two entries");
+  }
+
+  const totals = new Map<Currency, { credit: number; debit: number }>();
+  for (const entry of entries) {
+    if (
+      !Number.isSafeInteger(entry.credit) || entry.credit < 0 ||
+      !Number.isSafeInteger(entry.debit) || entry.debit < 0 ||
+      (entry.credit === 0) === (entry.debit === 0)
+    ) {
+      throw new Error("Ledger entries must have one positive, safe-integer side");
+    }
+
+    const total = totals.get(entry.currency) ?? { credit: 0, debit: 0 };
+    total.credit += entry.credit;
+    total.debit += entry.debit;
+    if (!Number.isSafeInteger(total.credit) || !Number.isSafeInteger(total.debit)) {
+      throw new Error("Ledger posting totals exceed safe integer precision");
+    }
+    totals.set(entry.currency, total);
+  }
+
+  for (const [currency, total] of totals) {
+    if (total.credit !== total.debit) {
+      throw new Error(
+        `Ledger imbalance for ${currency}: credit ${total.credit} != debit ${total.debit}`
+      );
+    }
+  }
+}
+
 export interface LedgerRepository {
-  create(entry: Omit<LedgerEntry, "id" | "createdAt">): Promise<LedgerEntry>;
+  createBatch(entries: readonly LedgerPosting[]): Promise<LedgerEntry[]>;
   findByTransaction(transactionId: string): Promise<LedgerEntry[]>;
   getAccountBalance(account: string, currency: Currency): Promise<{ credit: number; debit: number }>;
 }
@@ -249,11 +284,16 @@ class MemoryTransactionStore implements TransactionRepository {
 class MemoryLedgerStore implements LedgerRepository {
   private readonly map = new Map<string, LedgerEntry>();
 
-  async create(entry: Omit<LedgerEntry, "id" | "createdAt">): Promise<LedgerEntry> {
+  async createBatch(entries: readonly LedgerPosting[]): Promise<LedgerEntry[]> {
+    validateLedgerBatch(entries);
     const now = new Date().toISOString();
-    const record: LedgerEntry = { ...entry, id: crypto.randomUUID(), createdAt: now };
-    this.map.set(record.id, record);
-    return record;
+    const records = entries.map((entry) => ({
+      ...entry,
+      id: crypto.randomUUID(),
+      createdAt: now,
+    }));
+    for (const record of records) this.map.set(record.id, record);
+    return records;
   }
 
   async findByTransaction(transactionId: string): Promise<LedgerEntry[]> {
@@ -901,22 +941,54 @@ export class PostgresLedgerRepository implements LedgerRepository {
     await this.pool.end();
   }
 
-  async create(entry: Omit<LedgerEntry, "id" | "createdAt">): Promise<LedgerEntry> {
-    if (!this.available) return this.fallback.create(entry);
+  async createBatch(entries: readonly LedgerPosting[]): Promise<LedgerEntry[]> {
+    validateLedgerBatch(entries);
+    if (!this.available) return this.fallback.createBatch(entries);
+    let client: pg.PoolClient;
     try {
-      const now = new Date().toISOString();
-      const id = crypto.randomUUID();
-      const query = `
-        INSERT INTO ledger_entries (id, transaction_id, account, credit, debit, currency, reference, created_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-        RETURNING id, transaction_id, account, credit, debit, currency, reference, created_at
-      `;
-      const values = [id, entry.transactionId, entry.account, entry.credit, entry.debit, entry.currency, entry.reference, now];
-      const result = await this.pool.query<LedgerEntry>(query, values);
-      return result.rows[0];
+      client = await this.pool.connect();
     } catch {
       this.available = false;
-      return this.fallback.create(entry);
+      return this.fallback.createBatch(entries);
+    }
+
+    try {
+      await client.query("BEGIN");
+      const now = new Date().toISOString();
+      const records: LedgerEntry[] = [];
+      for (const entry of entries) {
+        const result = await client.query<LedgerEntry>(
+          `INSERT INTO ledger_entries
+             (id, transaction_id, account, credit, debit, currency, reference, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+           RETURNING id, transaction_id, account, credit, debit, currency, reference, created_at`,
+          [
+            crypto.randomUUID(),
+            entry.transactionId,
+            entry.account,
+            entry.credit,
+            entry.debit,
+            entry.currency,
+            entry.reference,
+            now,
+          ]
+        );
+        records.push(result.rows[0]);
+      }
+      await client.query("COMMIT");
+      return records;
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        throw new AggregateError(
+          [error, rollbackError],
+          "Ledger posting failed and rollback could not be confirmed"
+        );
+      }
+      throw error;
+    } finally {
+      client.release();
     }
   }
 

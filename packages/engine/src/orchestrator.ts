@@ -604,24 +604,7 @@ export class PaymentOrchestrator {
   /* -------------------------------------------------------------- */
 
   private async writeLedgerAtomically(operations: LedgerOperation[]): Promise<void> {
-    // Validate double-entry balance: sum of credits must equal sum of debits per currency
-    const byCurrency = new Map<Currency, { credit: number; debit: number }>();
-    for (const op of operations) {
-      const entry = byCurrency.get(op.currency) ?? { credit: 0, debit: 0 };
-      entry.credit += op.credit;
-      entry.debit += op.debit;
-      byCurrency.set(op.currency, entry);
-    }
-    for (const [, totals] of byCurrency) {
-      if (totals.credit !== totals.debit) {
-        throw new Error(`Ledger imbalance: credit ${totals.credit} != debit ${totals.debit}`);
-      }
-    }
-
-    // Write all entries
-    for (const op of operations) {
-      await this.ledgerRepo.create(op);
-    }
+    await this.ledgerRepo.createBatch(operations);
   }
 
   private async scheduleSettlement(row: TransactionRow, amount: number): Promise<void> {
