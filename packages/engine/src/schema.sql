@@ -1,6 +1,33 @@
 -- ERA Payment Engine — Database Schema
 -- Run against PostgreSQL before starting services.
 
+CREATE TABLE IF NOT EXISTS merchants (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active','suspended','closed')) DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  key_hash TEXT NOT NULL UNIQUE,
+  key_prefix TEXT NOT NULL,
+  name TEXT NOT NULL,
+  scopes TEXT[] NOT NULL DEFAULT ARRAY[
+    'payments:write','payments:read','refunds:write',
+    'webhooks:write','webhooks:read','policies:write','policies:read'
+  ]::TEXT[],
+  status TEXT NOT NULL CHECK (status IN ('active','revoked','expired')) DEFAULT 'active',
+  expires_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_keys_merchant ON api_keys(merchant_id);
+CREATE INDEX IF NOT EXISTS idx_api_keys_hash_status ON api_keys(key_hash, status);
+
 CREATE TABLE IF NOT EXISTS transactions (
   id TEXT PRIMARY KEY,
   merchant_id TEXT NOT NULL,

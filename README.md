@@ -29,24 +29,34 @@ packages/
 ## Quick Start (Docker Compose)
 
 ```bash
-# 1. Install dependencies
+# Development infrastructure
 npm install
-
-# 2. Start infrastructure (Postgres, Redis, Kafka)
-docker compose up -d postgres redis kafka
-
-# 3. Initialize the database
-psql "$DATABASE_URL" -f packages/engine/src/schema.sql
-
-# 4. Build all packages
+docker compose up -d postgres redis kafka migrate
 npm run build
-
-# 5. Run everything
 npm run dev
+```
+
+For a complete container stack:
+
+```bash
+cp .env.example .env
+# Set ERA_BOOTSTRAP_API_KEY and STRIPE_API_KEY for a real provider deployment.
+docker compose up --build
 ```
 
 Services expose:
 - API: `http://localhost:8080`
+- Liveness: `GET /health`
+- Readiness: `GET /ready`
+
+### Runtime Modes
+
+- Development and tests use the sandbox providers unless `NODE_ENV=production`.
+- Production cards require `STRIPE_API_KEY`.
+- Sandbox providers and sandbox API authentication require explicit
+  `ERA_ALLOW_SANDBOX_PROVIDERS=true` and `ERA_ALLOW_SANDBOX_AUTH=true`.
+- `ERA_BOOTSTRAP_API_KEY` creates or updates the initial database-backed API key
+  and merchant on startup.
 
 ### Recommended API Surface
 

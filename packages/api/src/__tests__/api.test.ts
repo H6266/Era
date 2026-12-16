@@ -12,7 +12,7 @@
 
 import { createServer } from "node:http";
 import assert from "node:assert";
-import { app } from "../index.js";
+import { app, close } from "../index.js";
 
 async function main() {
   const server = createServer(app);
@@ -192,7 +192,9 @@ async function main() {
   console.log("PASS: health");
 
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  await close();
   console.log("\nAll Phase 2 API integration tests passed.");
+  process.exit(0);
 }
 
 main().catch((err) => {

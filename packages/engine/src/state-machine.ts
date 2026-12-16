@@ -96,6 +96,7 @@ export function applyProviderResult(
 
 export interface TransactionSnapshot {
   id: string;
+  merchantId: string;
   status: TransactionStatus;
   amount: number;
   currency: string;

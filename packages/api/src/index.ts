@@ -21,6 +21,7 @@ import helmet from "helmet";
 import cors from "cors";
 import pinoHttp from "pino-http";
 import { z, ZodError } from "zod";
+import { createHash, randomUUID } from "node:crypto";
 import {
   PaymentOrchestrator,
   PostgresTransactionRepository,
@@ -38,6 +39,7 @@ import {
   RedisIdempotencyStore,
   IdempotencyManager,
   SandboxCardAdapter,
+  StripeAdapter,
   type Channel,
   type ChannelAdapter,
   type PaymentRequest,
@@ -145,32 +147,103 @@ interface AuthContext {
   scopes: string[];
 }
 
-// In production, validate against a merchant database. In sandbox, any
-// non-empty x-api-key header is accepted and the merchant is derived from
-// the X-Merchant-Id header (or defaults to the key id).
-function authenticate(req: Request): AuthContext | null {
+const authPool = new Pool({
+  connectionString: process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era",
+  max: 5,
+});
+
+function hashApiKey(apiKey: string): string {
+  return createHash("sha256").update(apiKey).digest("hex");
+}
+
+async function ensureBootstrapApiKey(): Promise<void> {
+  const apiKey = process.env.ERA_BOOTSTRAP_API_KEY;
+  const merchantId = process.env.ERA_BOOTSTRAP_MERCHANT_ID ?? "merchant_sandbox_1";
+  if (!apiKey) return;
+
+  const keyHash = hashApiKey(apiKey);
+  await authPool.query(
+    `INSERT INTO merchants (id, name, status)
+     VALUES ($1, $2, 'active')
+     ON CONFLICT (id) DO UPDATE SET status = 'active', updated_at = NOW()`,
+    [merchantId, `Merchant ${merchantId}`]
+  );
+  await authPool.query(
+    `INSERT INTO api_keys (id, merchant_id, key_hash, key_prefix, name, status)
+     VALUES ($1, $2, $3, $4, 'Bootstrap API key', 'active')
+     ON CONFLICT (key_hash) DO UPDATE SET
+       merchant_id = EXCLUDED.merchant_id,
+       status = 'active',
+       expires_at = NULL,
+       last_used_at = api_keys.last_used_at`,
+    [randomUUID(), merchantId, keyHash, apiKey.slice(0, 12)]
+  );
+}
+
+async function authenticate(req: Request): Promise<AuthContext | null> {
   const apiKey = req.headers["x-api-key"] as string | undefined;
   if (!apiKey) return null;
 
-  const merchantId =
-    (req.headers["x-merchant-id"] as string | undefined) ||
-    `merchant:${apiKey.slice(-8)}`;
+  try {
+    const keyHash = hashApiKey(apiKey);
+    const result = await authPool.query(
+      `SELECT ak.id, ak.merchant_id, ak.scopes
+       FROM api_keys ak
+       JOIN merchants m ON m.id = ak.merchant_id
+       WHERE ak.key_hash = $1
+         AND ak.status = 'active'
+         AND m.status = 'active'
+         AND (ak.expires_at IS NULL OR ak.expires_at > NOW())`,
+      [keyHash]
+    );
+    if (result.rows.length === 0) return null;
+    const row = result.rows[0];
+    await authPool.query(
+      `UPDATE api_keys SET last_used_at = NOW() WHERE id = $1`,
+      [row.id]
+    );
+    return {
+      merchantId: row.merchant_id,
+      apiKeyId: row.id,
+      scopes: row.scopes,
+    };
+  } catch (err) {
+    if (process.env.NODE_ENV === "production") {
+      throw err;
+    }
+  }
 
-  return {
-    merchantId,
-    apiKeyId: apiKey,
-    scopes: ["payments:write", "payments:read", "refunds:write", "webhooks:write", "webhooks:read", "policies:write", "policies:read"],
-  };
+  // Development/test fallback only. Production authentication is database-backed and fail-closed.
+  if (process.env.ERA_ALLOW_SANDBOX_AUTH === "true" || process.env.NODE_ENV !== "production") {
+    if (apiKey === "sk_test_era_sandbox_key" || apiKey === process.env.ERA_BOOTSTRAP_API_KEY) {
+      return {
+        merchantId:
+          (req.headers["x-merchant-id"] as string | undefined) ??
+          process.env.ERA_BOOTSTRAP_MERCHANT_ID ??
+          "merchant_sandbox_1",
+        apiKeyId: "sandbox",
+        scopes: [
+          "payments:write", "payments:read", "refunds:write",
+          "webhooks:write", "webhooks:read", "policies:write", "policies:read",
+        ],
+      };
+    }
+  }
+  return null;
 }
 
-function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const ctx = authenticate(req);
-  if (!ctx) {
-    res.status(401).json({ error: "unauthorized", message: "Missing x-api-key header" });
-    return;
+async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const ctx = await authenticate(req);
+    if (!ctx) {
+      res.status(401).json({ error: "unauthorized", message: "Missing or invalid x-api-key header" });
+      return;
+    }
+    (req as any).auth = ctx;
+    next();
+  } catch (err) {
+    next(err);
   }
-  (req as any).auth = ctx;
-  next();
 }
 
 function requireScope(scope: string) {
@@ -371,17 +444,34 @@ function buildOrchestrator(): {
     },
   };
 
-  // Adapter registry — sandbox card adapter plus stubs for other channels
-  const sandboxCard = new SandboxCardAdapter(eventPublisher);
-  sandboxCard.setFailureRate(0); // Disable random failures for tests
-  const adapters = new Map<Channel, ChannelAdapter>([
-    ["cards", sandboxCard],
-    ["bank_transfer", new StubChannelAdapter("bank_transfer", "default_bank")],
-    ["mobile_money", new StubChannelAdapter("mobile_money", "default_mmo")],
-    ["ussd", new StubChannelAdapter("ussd", "default_ussd")],
-    ["qr", new StubChannelAdapter("qr", "default_psp")],
-    ["tap", new StubChannelAdapter("tap", "default_pos")],
-  ]);
+  // Card providers are real when configured; sandbox cards are explicit, not implicit.
+  const stripeApiKey = process.env.STRIPE_API_KEY;
+  const cardAdapter: ChannelAdapter = stripeApiKey
+    ? new StripeAdapter(eventPublisher, {
+        apiKey: stripeApiKey,
+        baseUrl: process.env.STRIPE_BASE_URL,
+      })
+    : (() => {
+        if (process.env.NODE_ENV === "production" && process.env.ERA_ALLOW_SANDBOX_PROVIDERS !== "true") {
+          throw new Error("STRIPE_API_KEY is required when sandbox providers are not explicitly enabled");
+        }
+        const sandbox = new SandboxCardAdapter(eventPublisher);
+        sandbox.setFailureRate(0);
+        return sandbox;
+      })();
+
+  const allowSandboxProviders =
+    process.env.ERA_ALLOW_SANDBOX_PROVIDERS === "true" ||
+    process.env.NODE_ENV !== "production";
+
+  const adapters = new Map<Channel, ChannelAdapter>([["cards", cardAdapter]]);
+  if (allowSandboxProviders) {
+    adapters.set("bank_transfer", new StubChannelAdapter("bank_transfer", "default_bank"));
+    adapters.set("mobile_money", new StubChannelAdapter("mobile_money", "default_mmo"));
+    adapters.set("ussd", new StubChannelAdapter("ussd", "default_ussd"));
+    adapters.set("qr", new StubChannelAdapter("qr", "default_psp"));
+    adapters.set("tap", new StubChannelAdapter("tap", "default_pos"));
+  }
 
   const routing = {
     selectChannel: async (request: PaymentRequest) => {
@@ -457,6 +547,7 @@ function buildOrchestrator(): {
     await chargebackRepo.end().catch(() => {});
     await outbox.disconnect().catch(() => {});
     await idempotencyStore.disconnect().catch(() => {});
+    await authPool.end().catch(() => {});
   };
 
   return { orchestrator, outbox, close };
@@ -488,7 +579,7 @@ function handler(fn: (req: Request, res: Response) => Promise<unknown>) {
 
 /* Routes */
 
-app.post("/payments/initiate", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/payments/initiate", requireAuth, requireScope("payments:write"), handler(async (req: Request, res: Response) => {
   const parsed = PaymentRequestSchema.parse(req.body);
   // Enforce merchant scoping: the merchantId in the body must match the auth context
   if (parsed.merchantId !== (req as any).auth.merchantId) {
@@ -499,32 +590,63 @@ app.post("/payments/initiate", requireAuth, handler(async (req: Request, res: Re
   res.status(fromCache ? 200 : 201).json({ result, fromCache });
 }));
 
-app.post("/payments/verify", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/payments/verify", requireAuth, requireScope("payments:write"), handler(async (req: Request, res: Response) => {
   const body = VerifySchema.parse(req.body);
   const { transactionId } = req.body as { transactionId: string };
+  const snapshot = await orchestrator.getTransaction(transactionId);
+  if (!snapshot) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (snapshot.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "payment does not belong to merchant" });
+    return;
+  }
   const result = await orchestrator.verify(transactionId, body.providerReference);
   res.json({ result });
 }));
 
-app.post("/payments/:id/capture", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/payments/:id/capture", requireAuth, requireScope("payments:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const snapshot = await orchestrator.getTransaction(id);
+  if (!snapshot) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (snapshot.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "payment does not belong to merchant" });
+    return;
+  }
   const { amount } = CaptureSchema.parse(req.body);
   const result = await orchestrator.capture(id, amount);
   res.json({ result });
 }));
 
-app.post("/payments/:id/refund", requireAuth, handler(async (req: Request, res: Response) => {
+app.post("/payments/:id/refund", requireAuth, requireScope("refunds:write"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const snapshot = await orchestrator.getTransaction(id);
+  if (!snapshot) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (snapshot.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "payment does not belong to merchant" });
+    return;
+  }
   const { amount } = RefundSchema.parse(req.body);
   const result = await orchestrator.refund(id, amount);
   res.json({ result });
 }));
 
-app.get("/payments/:id", requireAuth, handler(async (req: Request, res: Response) => {
+app.get("/payments/:id", requireAuth, requireScope("payments:read"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const snapshot = await orchestrator.getTransaction(id);
   if (!snapshot) {
     res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (snapshot.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "payment does not belong to merchant" });
     return;
   }
   res.json(snapshot);
@@ -715,6 +837,19 @@ app.get("/health", handler(async (_req: Request, res: Response) => {
   res.json({ status: "ok", service: "era-api", time: new Date().toISOString() });
 }));
 
+app.get("/ready", handler(async (_req: Request, res: Response) => {
+  try {
+    await authPool.query("SELECT 1");
+    res.json({ status: "ready", service: "era-api", time: new Date().toISOString() });
+  } catch (err) {
+    res.status(503).json({
+      status: "not_ready",
+      service: "era-api",
+      error: err instanceof Error ? err.message : "database unavailable",
+    });
+  }
+}));
+
 /* Error handler (must be after all routes) */
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof ZodError) {
@@ -733,22 +868,40 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     res.status(400).json({ error: "validation_error", message: err.message });
     return;
   }
-  res.status(500).json({ error: "internal_error", message: err.message });
+  // Do not expose implementation details or credentials in production responses.
+  res.status(500).json({
+    error: "internal_error",
+    message: process.env.NODE_ENV === "production"
+      ? "An unexpected error occurred"
+      : err.message,
+  });
 });
 
 const PORT = Number(process.env.PORT ?? 8080);
 
 /* Only start the server when run directly, not when imported for tests */
 if (require.main === module) {
-  const server = app.listen(PORT, () => {
-    // eslint-disable-next-line no-console
-    console.log(`ERA API listening on :${PORT}`);
-  });
+  void ensureBootstrapApiKey()
+    .then(() => {
+      const server = app.listen(PORT, () => {
+        // eslint-disable-next-line no-console
+        console.log(`ERA API listening on :${PORT}`);
+      });
 
-  process.on("SIGTERM", async () => {
-    await close();
-    server.close(() => process.exit(0));
-  });
+      process.on("SIGTERM", async () => {
+        await close();
+        server.close(() => process.exit(0));
+      });
+      process.on("SIGINT", async () => {
+        await close();
+        server.close(() => process.exit(0));
+      });
+    })
+    .catch((err) => {
+      // eslint-disable-next-line no-console
+      console.error("ERA API failed to initialize authentication:", err);
+      process.exit(1);
+    });
 }
 
 export { app, close };

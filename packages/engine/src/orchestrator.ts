@@ -369,6 +369,7 @@ export class PaymentOrchestrator {
     if (!row) return null;
     return {
       id: row.id,
+      merchantId: row.merchant_id,
       status: row.status,
       amount: row.amount,
       currency: row.currency,
