@@ -9,8 +9,9 @@
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "test": "node dist/__tests__/api.test.js && node dist/__tests__/phase3.test.js",
+    "test": "node dist/__tests__/api.test.js && node dist/__tests__/phase3.test.js && npm run test:production-safety",
     "test:rate-limit": "node dist/__tests__/rate-limit.test.js",
+    "test:production-safety": "NODE_ENV=production ERA_ALLOW_SANDBOX_AUTH=true ERA_ALLOW_SANDBOX_PROVIDERS=true ERA_BOOTSTRAP_API_KEY=sk_test_fallback_only STRIPE_API_KEY=sk_test_contract_only node dist/__tests__/production-safety.test.js",
     "test:watch": "node --test --watch dist/__tests__",
     "lint": "tsc --noEmit",
     "clean": "rm -rf dist"

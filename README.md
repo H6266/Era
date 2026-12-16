@@ -73,10 +73,11 @@ Services expose:
 
 ### Runtime Modes
 
-- Development and tests use the sandbox providers unless `NODE_ENV=production`.
-- Production cards require `STRIPE_API_KEY`.
-- Sandbox providers and sandbox API authentication require explicit
-  `ERA_ALLOW_SANDBOX_PROVIDERS=true` and `ERA_ALLOW_SANDBOX_AUTH=true`.
+- Development and tests use sandbox adapters; production never enables
+  simulated payment methods, regardless of sandbox flags.
+- Production startup requires `STRIPE_API_KEY` for the configured card flow.
+- Sandbox API authentication requires `ERA_ALLOW_SANDBOX_AUTH=true` and is
+  disabled in production.
 - `ERA_BOOTSTRAP_API_KEY` creates or updates the initial database-backed API key
   and merchant on startup.
 - Authenticated merchants can create, list, rotate, and revoke scoped keys with

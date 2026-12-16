@@ -60,6 +60,8 @@ Implemented so far:
   behavior.
 - Added generated request IDs to HTTP responses and request logs, and persisted
   those IDs with API-key lifecycle audit events.
+- Prevented sandbox authentication and simulated payment adapters from
+  enabling payment success in production; unsupported methods return 503.
 - Added Stripe runtime configuration and an explicit sandbox-provider mode.
 - Added merchant ownership checks for payment, settlement, transfer,
   chargeback, and reconciliation operations.
@@ -67,10 +69,10 @@ Implemented so far:
 - Added readiness checks, Compose database migration and Kafka topic
   initialization, and rebuilt container definitions.
 - Verified workspace builds, engine and worker tests, API key lifecycle
-  integration coverage, production-mode per-key rate limiting, both API
-  integration suites, API image build, Compose configuration, and schema
-  migration. Fixed PostgreSQL refund-policy field mapping so create, read,
-  and update responses match the API contract.
+  integration coverage, production-mode per-key rate limiting and sandbox
+  rejection, both API integration suites, API image build, Compose
+  configuration, and schema migration. Fixed PostgreSQL refund-policy field
+  mapping so create, read, and update responses match the API contract.
 
 Still required to finish this phase:
 
@@ -108,7 +110,9 @@ Scope:
 - Replace the fixed channel lookup with explainable routing rules and provider
   health/circuit-breaker data.
 - Remove production availability of stub adapters and test each provider
-  against its official sandbox.
+  against its official sandbox. Production now fails closed for unconfigured
+  methods; real provider coverage still requires the selected integration
+  list and sandbox credentials.
 
 Exit criteria:
 

@@ -207,6 +207,13 @@ class RateLimitStoreError extends Error {
   }
 }
 
+class PaymentMethodUnavailableError extends Error {
+  constructor() {
+    super("Payment method is not enabled");
+    this.name = "PaymentMethodUnavailableError";
+  }
+}
+
 function hashApiKey(apiKey: string): string {
   return createHash("sha256").update(apiKey).digest("hex");
 }
@@ -270,7 +277,10 @@ async function authenticate(req: Request): Promise<AuthContext | null> {
   }
 
   // Development/test fallback only. Production authentication is database-backed and fail-closed.
-  if (process.env.ERA_ALLOW_SANDBOX_AUTH === "true" || process.env.NODE_ENV !== "production") {
+  if (
+    process.env.NODE_ENV !== "production" &&
+    process.env.ERA_ALLOW_SANDBOX_AUTH === "true"
+  ) {
     if (apiKey === "sk_test_era_sandbox_key" || apiKey === process.env.ERA_BOOTSTRAP_API_KEY) {
       return {
         merchantId:
@@ -534,7 +544,8 @@ function buildOrchestrator(): {
     },
   };
 
-  // Card providers are real when configured; sandbox cards are explicit, not implicit.
+  const productionMode = process.env.NODE_ENV === "production";
+  const allowSandboxProviders = !productionMode;
   const stripeApiKey = process.env.STRIPE_API_KEY;
   const stripeAdapter = stripeApiKey
     ? new StripeAdapter(eventPublisher, {
@@ -543,17 +554,13 @@ function buildOrchestrator(): {
       })
     : null;
   const cardAdapter: ChannelAdapter = stripeAdapter ?? (() => {
-        if (process.env.NODE_ENV === "production" && process.env.ERA_ALLOW_SANDBOX_PROVIDERS !== "true") {
-          throw new Error("STRIPE_API_KEY is required when sandbox providers are not explicitly enabled");
-        }
-        const sandbox = new SandboxCardAdapter(eventPublisher);
-        sandbox.setFailureRate(0);
-        return sandbox;
-      })();
-
-  const allowSandboxProviders =
-    process.env.ERA_ALLOW_SANDBOX_PROVIDERS === "true" ||
-    process.env.NODE_ENV !== "production";
+    if (!allowSandboxProviders) {
+      throw new Error("STRIPE_API_KEY is required in production");
+    }
+    const sandbox = new SandboxCardAdapter(eventPublisher);
+    sandbox.setFailureRate(0);
+    return sandbox;
+  })();
 
   const adapters = new Map<Channel, ChannelAdapter>([["cards", cardAdapter]]);
   if (allowSandboxProviders) {
@@ -566,7 +573,7 @@ function buildOrchestrator(): {
 
   const routing = {
     selectChannel: async (request: PaymentRequest) => {
-      const channelMap: Record<string, Channel> = {
+      const channelMap: Partial<Record<string, Channel>> = {
         card: "cards",
         bank_transfer: "bank_transfer",
         mobile_money: "mobile_money",
@@ -575,9 +582,10 @@ function buildOrchestrator(): {
         tap: "tap",
       };
       const channel = channelMap[request.paymentMethod];
+      if (!channel) throw new PaymentMethodUnavailableError();
       const adapter = adapters.get(channel);
       if (!adapter) {
-        throw new Error(`No adapter for payment method ${request.paymentMethod}`);
+        throw new PaymentMethodUnavailableError();
       }
       return {
         channel,
@@ -1279,6 +1287,10 @@ app.get("/ready", handler(async (_req: Request, res: Response) => {
 
 /* Error handler (must be after all routes) */
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof PaymentMethodUnavailableError) {
+    res.status(503).json({ error: "payment_method_unavailable", message: err.message });
+    return;
+  }
   if (err instanceof RateLimitStoreError) {
     res.status(503).json({ error: "rate_limit_unavailable", message: err.message });
     return;
