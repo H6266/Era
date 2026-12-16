@@ -8,6 +8,8 @@ detection, and multi-country routing.
 
 See [docs/era-architecture.md](docs/era-architecture.md) for the full system
 design, payment flow, core boundaries, reliability, security, and API surface.
+See [docs/roadmap.md](docs/roadmap.md) for completed work, active hardening,
+planned phases, and delivery exit criteria.
 
 ## Monorepo Structure
 

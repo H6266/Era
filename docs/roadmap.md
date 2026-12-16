@@ -1,0 +1,228 @@
+# ERA Product and Engineering Roadmap
+
+This roadmap records the work already present in the repository and proposes
+the remaining delivery phases. Phase 1–4 names follow the existing commit
+history. Phase 5 is the current hardening effort; later phases are proposed
+milestones, not previously approved delivery dates.
+
+## Status at a Glance
+
+| Phase | Focus | Status |
+|---|---|---|
+| 1 | Repository foundation | Complete |
+| 2 | Payment core and sandbox | Complete |
+| 3 | Reliable financial workflows | Complete as an implementation milestone; production operations remain |
+| 4 | API surface and Stripe adapter | Complete as an implementation milestone; live provider certification remains |
+| 5 | Runtime, authentication, and security hardening | In progress |
+| 6 | Real provider integrations and routing | Planned |
+| 7 | Ledger, settlement, payouts, and reconciliation | Planned |
+| 8 | Merchant operations and financial risk controls | Planned |
+| 9 | Developer experience and operational visibility | Planned |
+| 10 | Production readiness and launch | Planned |
+
+“Complete” means the phase's initial code milestone exists; it does not mean
+the platform is production-certified or that every feature in the architecture
+document is implemented.
+
+## Completed Work
+
+### Phase 1 — Repository foundation
+
+- Established the TypeScript monorepo and the engine, API, and worker packages.
+- Added PostgreSQL, Redis, and Kafka development infrastructure.
+- Added the initial transaction state machine, build, and test workflows.
+
+### Phase 2 — Payment core and sandbox
+
+- Added the payment orchestrator, idempotency handling, and sandbox card adapter.
+- Added the initial payment API and authentication scaffolding.
+- Added core transaction and ledger persistence.
+
+### Phase 3 — Reliable financial workflows
+
+- Added the outbox, webhook delivery, retry scheduling, reconciliation records,
+  settlement batches, refund policies, transfers, and chargebacks.
+- Added worker consumers and tests for key lifecycle and failure paths.
+
+### Phase 4 — API surface and Stripe adapter
+
+- Added the expanded payment, transfer, chargeback, and operations API surface.
+- Added a Stripe adapter and OpenAPI specification.
+
+### Phase 5 — Runtime and security hardening (in progress)
+
+Implemented so far:
+
+- Added merchant/API-key tables, hashed-key lookup, scopes, and bootstrap-key
+  setup.
+- Added Stripe runtime configuration and an explicit sandbox-provider mode.
+- Added merchant ownership checks for payment, settlement, transfer,
+  chargeback, and reconciliation operations.
+- Added Stripe webhook signature verification and a provider webhook route.
+- Added readiness checks, Compose database migration and Kafka topic
+  initialization, and rebuilt container definitions.
+- Verified builds, unit/integration tests, container builds, and local
+  PostgreSQL/Redis/Kafka startup.
+
+Still required to finish this phase:
+
+- Add a secure, authenticated API-key lifecycle (issue, rotate, revoke, and
+  audit keys); the bootstrap key is currently environment-provisioned.
+- Complete scope enforcement and validation consistently across every
+  administrative and mutating endpoint.
+- Add rate limiting, request/audit correlation, and integration tests for
+  database-backed authentication and cross-merchant denial cases.
+- Replace broad in-memory repository fallbacks with explicit, observable
+  failure behavior for production; a database failure must not silently switch
+  writes to volatile memory.
+- Validate startup, shutdown, migrations, backup/restore, and failure recovery
+  in repeatable container/integration tests.
+
+## Planned Work
+
+### Phase 6 — Real provider integrations and routing
+
+**Goal:** Replace simulated channel success with provider-backed payment
+execution.
+
+Scope:
+
+- Choose initial launch countries, currencies, payment methods, and provider
+  partners; keep the first launch deliberately narrow.
+- Implement provider adapters from documented provider contracts, starting
+  with the launch card provider and one non-card method.
+- Implement provider configuration, credential rotation, webhook setup,
+  timeout handling, idempotency propagation, and normalized error mapping.
+- Replace the fixed channel lookup with explainable routing rules and provider
+  health/circuit-breaker data.
+- Remove production availability of stub adapters and test each provider
+  against its official sandbox.
+
+Exit criteria:
+
+- Each launch payment method has at least one certified sandbox integration
+  with initiate, verify, capture/refund where supported, and webhook coverage.
+- Duplicate requests do not create duplicate provider operations.
+- Provider outages and malformed responses result in safe, observable
+  transaction states; no stub can report a real successful payment.
+
+### Phase 7 — Ledger, settlement, payouts, and reconciliation
+
+**Goal:** Make financial state durable, balanced, and auditable from provider
+event through merchant payout.
+
+Scope:
+
+- Persist state changes, ledger entries, and outbox events atomically.
+- Enforce immutable double-entry postings and idempotent financial operations.
+- Replace zero-fee assumptions with explicit fee and net-settlement calculation.
+- Replace “mark settled” behavior with provider/bank payout integration and
+  verified payout state transitions.
+- Reconcile against provider reports or APIs, retain source references, and
+  provide safe mismatch resolution and replay.
+- Implement actual retry semantics with bounded attempts, backoff, and
+  provider-aware idempotency; retries must not simply relabel or reconcile a
+  transaction.
+
+Exit criteria:
+
+- Financial operations are atomic and replay-safe under process crashes.
+- Ledger debits and credits balance by currency and cannot be silently edited.
+- A settlement is not marked paid until payout confirmation is received.
+- Reconciliation detects missing, duplicate, amount, status, and reference
+  mismatches and records resolution history.
+
+### Phase 8 — Merchant operations and financial risk controls
+
+**Goal:** Provide safe, operational merchant and dispute management.
+
+Scope:
+
+- Add merchant onboarding/configuration and scoped API-key administration.
+- Add configurable fraud decisions, velocity limits, allow/deny lists, and
+  review/challenge flows, with auditable rule outcomes.
+- Complete chargeback evidence, deadlines, provider submission, and outcome
+  handling.
+- Add configurable refund, settlement, and payout policies with authorization
+  controls.
+- Review data retention, encryption, access controls, and applicable PCI DSS,
+  privacy, and regional regulatory obligations with qualified specialists.
+
+Exit criteria:
+
+- Merchant and operator actions are permissioned, attributable, and audited.
+- Risk decisions and policy changes can be explained and tested.
+- Cardholder data handling is explicitly assessed; ERA does not store sensitive
+  card data unless a reviewed, compliant design requires it.
+- Chargeback and payout state is driven by verified external outcomes.
+
+### Phase 9 — Developer experience and operational visibility
+
+**Goal:** Make ERA integrable and operable without direct database access.
+
+Scope:
+
+- Publish versioned, accurate OpenAPI docs and API migration/versioning policy.
+- Build and publish the first supported SDK (recommended: TypeScript/Node).
+- Add merchant-facing webhook delivery history, replay controls, and signing
+  guidance.
+- Add metrics, structured redacted logs, distributed tracing, dashboards,
+  alerts, and service-level indicators.
+- Add operational tools for transaction lookup, reconciliation, settlements,
+  and dead-letter review with role-based access.
+
+Exit criteria:
+
+- A new merchant can complete a sandbox payment using only the public docs and
+  supported SDK.
+- Operators can trace a payment across API, provider, event, ledger, and payout
+  without exposing credentials or sensitive payment data.
+- Alerts cover payment failures, queue lag, webhook failures, reconciliation
+  mismatches, and settlement delays.
+
+### Phase 10 — Production readiness and launch
+
+**Goal:** Demonstrate that the selected launch scope is safe and supportable.
+
+Scope:
+
+- Establish CI checks for type-check, tests, migrations, container builds,
+  dependency/security scanning, and OpenAPI compatibility.
+- Add integration, contract, load, soak, and recovery tests for the launch
+  topology.
+- Define production secrets management, TLS/network boundaries, least
+  privilege, backups, restore drills, and data retention.
+- Write incident response, on-call, rollback, provider outage, and disaster
+  recovery runbooks.
+- Run a limited pilot, measure agreed reliability and financial correctness
+  targets, and resolve launch-blocking defects before expanding countries or
+  channels.
+
+Exit criteria:
+
+- Production readiness review is signed off by engineering, operations,
+  security, and business owners.
+- Backup restore and incident exercises meet documented recovery objectives.
+- Launch-specific security/compliance review and provider certification are
+  complete.
+- Pilot meets agreed availability, latency, success-rate, reconciliation, and
+  payout correctness targets.
+
+## Recommended Immediate Order
+
+1. Finish Phase 5: key lifecycle, scope completeness, rate limiting, and
+   fail-closed persistence behavior.
+2. Select the first country, provider, and payment method for Phase 6; do not
+   integrate every channel before proving one complete provider flow.
+3. Implement Phase 7 financial atomicity and real reconciliation/payout
+   confirmation before production money movement.
+4. Work through Phases 8–10 against the launch scope, expanding integrations
+   only after safety and operational exit criteria pass.
+
+## Out of Scope Until Separately Approved
+
+- Supporting every country, currency, and payment channel at initial launch.
+- Claiming regulatory certification or production readiness based only on
+  passing local tests.
+- Building a full merchant dashboard or multiple language SDKs before the
+  launch integration and financial controls are stable.
