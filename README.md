@@ -90,6 +90,8 @@ Services expose:
   `API_RATE_LIMIT_PER_IP_PER_MINUTE`.
 - `STRIPE_WEBHOOK_SECRET` enables HMAC verification for
   `POST /webhooks/providers/stripe`.
+- Stripe API calls time out after 10 seconds by default; configure
+  `STRIPE_TIMEOUT_MS` to change this positive-integer timeout.
 
 ### Recommended API Surface
 

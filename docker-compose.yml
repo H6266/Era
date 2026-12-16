@@ -30,6 +30,7 @@ services:
       - STRIPE_API_KEY=${STRIPE_API_KEY:-}
       - STRIPE_BASE_URL=${STRIPE_BASE_URL:-https://api.stripe.com/v1}
       - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
+      - STRIPE_TIMEOUT_MS=${STRIPE_TIMEOUT_MS:-10000}
       - KAFKAJS_NO_PARTITIONER_WARNING=true
     restart: unless-stopped
 

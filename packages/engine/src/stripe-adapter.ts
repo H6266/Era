@@ -49,7 +49,26 @@ interface StripeWebhookEvent {
   data: { object: unknown };
 }
 
-function stripeStatusToEra(status: string): TransactionStatus {
+interface StripeErrorResponse {
+  error?: {
+    code?: unknown;
+    type?: unknown;
+  };
+}
+
+export class StripeRequestError extends Error {
+  constructor(
+    readonly code: string,
+    readonly retryable: boolean,
+    readonly statusCode?: number,
+    cause?: unknown
+  ) {
+    super(`stripe: ${code}`, { cause });
+    this.name = "StripeRequestError";
+  }
+}
+
+function paymentIntentStatusToEra(status: string): TransactionStatus {
   switch (status) {
     case "requires_payment_method":
     case "requires_confirmation":
@@ -57,17 +76,27 @@ function stripeStatusToEra(status: string): TransactionStatus {
     case "processing":
       return "pending";
     case "requires_capture":
-    case "succeeded":
       return "authorized";
+    case "succeeded":
     case "captured":
       return "captured";
-    case "refunded":
-      return "refunded";
-    case "partially_refunded":
-      return "partially_refunded";
     case "canceled":
       return "cancelled";
     case "failed":
+      return "failed";
+    default:
+      return "pending";
+  }
+}
+
+function refundStatusToEra(status: string): TransactionStatus {
+  switch (status) {
+    case "succeeded":
+      return "refunded";
+    case "pending":
+      return "pending";
+    case "failed":
+    case "canceled":
       return "failed";
     default:
       return "pending";
@@ -81,11 +110,20 @@ export class StripeAdapter implements ChannelAdapter {
   private readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly events: EventPublisher;
+  private readonly timeoutMs: number;
 
-  constructor(events: EventPublisher, options: { apiKey: string; baseUrl?: string }) {
+  constructor(
+    events: EventPublisher,
+    options: { apiKey: string; baseUrl?: string; timeoutMs?: number }
+  ) {
+    const timeoutMs = options.timeoutMs ?? 10_000;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+      throw new Error("Stripe request timeout must be a positive integer");
+    }
     this.apiKey = options.apiKey;
     this.baseUrl = options.baseUrl ?? "https://api.stripe.com/v1";
     this.events = events;
+    this.timeoutMs = timeoutMs;
   }
 
   private async request(
@@ -102,18 +140,42 @@ export class StripeAdapter implements ChannelAdapter {
       headers["Idempotency-Key"] = idempotencyKey;
     }
 
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-
-    if (!res.ok) {
-      const errorBody = await res.text().catch(() => "");
-      throw new Error(`stripe: ${res.status} ${errorBody}`);
+    let res: Response;
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      const name = error instanceof Error ? error.name : "";
+      const code = name === "TimeoutError" || name === "AbortError"
+        ? "timeout"
+        : "network_error";
+      throw new StripeRequestError(code, true, undefined, error);
     }
 
-    return res.json();
+    if (!res.ok) {
+      const errorBody = await res.json().catch(() => undefined) as StripeErrorResponse | undefined;
+      const providerCode = errorBody?.error?.code ?? errorBody?.error?.type;
+      const code = typeof providerCode === "string" &&
+        providerCode.length <= 64 &&
+        /^[A-Za-z0-9_]+$/.test(providerCode)
+        ? providerCode
+        : "request_failed";
+      throw new StripeRequestError(
+        code,
+        res.status === 408 || res.status === 429 || res.status >= 500,
+        res.status
+      );
+    }
+
+    try {
+      return await res.json();
+    } catch (error) {
+      throw new StripeRequestError("invalid_response", false, res.status, error);
+    }
   }
 
   async initiate(request: PaymentRequest): Promise<PaymentResult> {
@@ -130,7 +192,7 @@ export class StripeAdapter implements ChannelAdapter {
       request.idempotencyKey
     )) as StripePaymentIntent;
 
-    const status = stripeStatusToEra(intent.status);
+    const status = paymentIntentStatusToEra(intent.status);
 
     await this.events.publish("payment.authorized", {
       transactionId: request.idempotencyKey,
@@ -159,7 +221,7 @@ export class StripeAdapter implements ChannelAdapter {
   ): Promise<PaymentResult> {
     const ref = providerReference ?? transactionId;
     const intent = (await this.request("GET", `/payment_intents/${ref}`)) as StripePaymentIntent;
-    const status = stripeStatusToEra(intent.status);
+    const status = paymentIntentStatusToEra(intent.status);
 
     return {
       transactionId,
@@ -185,7 +247,7 @@ export class StripeAdapter implements ChannelAdapter {
       { amount_to_capture: amount }
     )) as StripeCharge;
 
-    const status = stripeStatusToEra(charge.status);
+    const status = paymentIntentStatusToEra(charge.status);
 
     await this.events.publish("payment.captured", {
       transactionId: charge.id,
@@ -219,7 +281,7 @@ export class StripeAdapter implements ChannelAdapter {
       amount,
     })) as StripeRefund;
 
-    const status = stripeStatusToEra(refund.status);
+    const status = refundStatusToEra(refund.status);
 
     await this.events.publish("payment.refunded", {
       transactionId: refund.payment_intent ?? ref,

@@ -551,6 +551,7 @@ function buildOrchestrator(): {
     ? new StripeAdapter(eventPublisher, {
         apiKey: stripeApiKey,
         baseUrl: process.env.STRIPE_BASE_URL,
+        timeoutMs: Number(process.env.STRIPE_TIMEOUT_MS ?? 10_000),
       })
     : null;
   const cardAdapter: ChannelAdapter = stripeAdapter ?? (() => {

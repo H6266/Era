@@ -6,6 +6,7 @@
 
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
 import {
   canTransition,
   transition,
@@ -14,7 +15,7 @@ import {
   validNextStates,
   StateMachineError,
 } from "../state-machine.js";
-import { StripeAdapter } from "../stripe-adapter.js";
+import { StripeAdapter, StripeRequestError } from "../stripe-adapter.js";
 
 /* ------------------------------------------------------------------ */
 /* State machine                                                      */
@@ -86,6 +87,129 @@ class StubStore {
 const store = new StubStore();
 const idem = new IdempotencyManager(store as any);
 
+async function testStripeAdapterContract() {
+  let observedIdempotencyKey: string | undefined;
+  const server = createServer((req, res) => {
+    let rawBody = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => {
+      rawBody += chunk;
+    });
+    req.on("end", () => {
+      if (req.url === "/v1/payment_intents") {
+        const requestBody = JSON.parse(rawBody) as { description?: string };
+        if (requestBody.description === "timeout") return;
+        if (requestBody.description === "decline") {
+          res.statusCode = 402;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({
+            error: { code: "card_declined", message: "private provider detail" },
+          }));
+          return;
+        }
+        observedIdempotencyKey = req.headers["idempotency-key"] as string;
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          id: "pi_contract",
+          status: "requires_capture",
+          amount: 1000,
+          currency: "ghs",
+        }));
+        return;
+      }
+
+      if (req.url === "/v1/payment_intents/pi_contract/capture") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          id: "pi_contract",
+          status: "succeeded",
+          amount: 1000,
+          currency: "ghs",
+        }));
+        return;
+      }
+
+      if (req.url === "/v1/refunds") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          id: "re_contract",
+          status: "succeeded",
+          amount: 1000,
+          currency: "ghs",
+          payment_intent: "pi_contract",
+        }));
+        return;
+      }
+
+      res.statusCode = 404;
+      res.end();
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const adapter = new StripeAdapter(
+    { publish: async () => {} },
+    {
+      apiKey: "sk_test_unused",
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      timeoutMs: 2_000,
+    }
+  );
+  const paymentRequest = {
+    idempotencyKey: "provider-initiate-contract",
+    merchantId: "merchant-contract",
+    amount: 1000,
+    currency: "GHS" as const,
+    paymentMethod: "card" as const,
+  };
+
+  try {
+    const initiated = await adapter.initiate(paymentRequest);
+    assert.equal(initiated.status, "authorized");
+    assert.equal(observedIdempotencyKey, paymentRequest.idempotencyKey);
+
+    const captured = await adapter.capture("transaction-contract", 1000, "pi_contract");
+    assert.equal(captured.status, "captured");
+
+    const refunded = await adapter.refund("transaction-contract", 1000, "pi_contract");
+    assert.equal(refunded.status, "refunded");
+
+    await assert.rejects(
+      () => adapter.initiate({ ...paymentRequest, description: "decline" }),
+      (error: unknown) =>
+        error instanceof StripeRequestError &&
+        error.code === "card_declined" &&
+        !error.retryable &&
+        !error.message.includes("private provider detail")
+    );
+
+    const timeoutAdapter = new StripeAdapter(
+      { publish: async () => {} },
+      {
+        apiKey: "sk_test_unused",
+        baseUrl: `http://127.0.0.1:${address.port}/v1`,
+        timeoutMs: 25,
+      }
+    );
+    await assert.rejects(
+      () => timeoutAdapter.initiate({ ...paymentRequest, description: "timeout" }),
+      (error: unknown) =>
+        error instanceof StripeRequestError &&
+        error.code === "timeout" &&
+        error.retryable
+    );
+    console.log("PASS: Stripe adapter status mapping, idempotency, errors, and timeout");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
 async function main() {
   let callCount = 0;
   const result = await idem.execute("idem-key-1", async () => {
@@ -139,6 +263,7 @@ async function main() {
     secret
   ));
   console.log("PASS: Stripe webhook signature tests");
+  await testStripeAdapterContract();
 
   const originalNodeEnv = process.env.NODE_ENV;
   process.env.NODE_ENV = "production";

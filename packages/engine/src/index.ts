@@ -75,7 +75,7 @@ export {
 } from "./repository.js";
 
 export { SandboxCardAdapter } from "./sandbox-adapter.js";
-export { StripeAdapter } from "./stripe-adapter.js";
+export { StripeAdapter, StripeRequestError } from "./stripe-adapter.js";
 
 export {
   PaymentOrchestrator,

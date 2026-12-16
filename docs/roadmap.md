@@ -99,6 +99,11 @@ method scope is currently “all,” which is not a finite integration list, and
 sandbox credentials are not yet available. Define the first provider/method
 pair and configure sandbox credentials before claiming verified provider flows.
 
+The Stripe adapter now has a configurable request timeout, normalized
+provider errors, and tested payment/capture/refund status mapping. Local
+contract tests verify idempotency, error sanitization, and timeout behavior;
+they do not replace official sandbox verification.
+
 Scope:
 
 - Choose initial launch countries, currencies, payment methods, and provider
