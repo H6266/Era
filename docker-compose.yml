@@ -28,6 +28,8 @@ services:
       - ERA_BOOTSTRAP_MERCHANT_ID=${ERA_BOOTSTRAP_MERCHANT_ID:-merchant_sandbox_1}
       - STRIPE_API_KEY=${STRIPE_API_KEY:-}
       - STRIPE_BASE_URL=${STRIPE_BASE_URL:-https://api.stripe.com/v1}
+      - STRIPE_WEBHOOK_SECRET=${STRIPE_WEBHOOK_SECRET:-}
+      - KAFKAJS_NO_PARTITIONER_WARNING=true
     restart: unless-stopped
 
   engine:
@@ -43,6 +45,7 @@ services:
       - DATABASE_URL=postgres://era:era@postgres:5432/era
       - REDIS_URL=redis://redis:6379
       - KAFKA_BROKERS=kafka:9092
+      - KAFKAJS_NO_PARTITIONER_WARNING=true
 
   worker:
     build:
@@ -64,6 +67,7 @@ services:
       - DATABASE_URL=postgres://era:era@postgres:5432/era
       - REDIS_URL=redis://redis:6379
       - KAFKA_BROKERS=kafka:9092
+      - KAFKAJS_NO_PARTITIONER_WARNING=true
     restart: unless-stopped
 
   postgres:

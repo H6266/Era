@@ -412,6 +412,7 @@ class OutboxEventPublisher {
 function buildOrchestrator(): {
   orchestrator: PaymentOrchestrator;
   outbox: OutboxEventPublisher;
+  stripeAdapter: StripeAdapter | null;
   close: () => Promise<void>;
 } {
   const databaseUrl = process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era";
@@ -446,12 +447,13 @@ function buildOrchestrator(): {
 
   // Card providers are real when configured; sandbox cards are explicit, not implicit.
   const stripeApiKey = process.env.STRIPE_API_KEY;
-  const cardAdapter: ChannelAdapter = stripeApiKey
+  const stripeAdapter = stripeApiKey
     ? new StripeAdapter(eventPublisher, {
         apiKey: stripeApiKey,
         baseUrl: process.env.STRIPE_BASE_URL,
       })
-    : (() => {
+    : null;
+  const cardAdapter: ChannelAdapter = stripeAdapter ?? (() => {
         if (process.env.NODE_ENV === "production" && process.env.ERA_ALLOW_SANDBOX_PROVIDERS !== "true") {
           throw new Error("STRIPE_API_KEY is required when sandbox providers are not explicitly enabled");
         }
@@ -550,7 +552,7 @@ function buildOrchestrator(): {
     await authPool.end().catch(() => {});
   };
 
-  return { orchestrator, outbox, close };
+  return { orchestrator, outbox, stripeAdapter, close };
 }
 
 /* ------------------------------------------------------------------ */
@@ -561,9 +563,14 @@ const app = express();
 app.use(helmet());
 app.use(cors());
 app.use(pinoHttp());
-app.use(express.json({ limit: "1mb" }));
+app.use(express.json({
+  limit: "1mb",
+  verify: (req, _res, body) => {
+    (req as any).rawBody = Buffer.from(body);
+  },
+}));
 
-const { orchestrator, outbox, close } = buildOrchestrator();
+const { orchestrator, outbox, stripeAdapter, close } = buildOrchestrator();
 
 // Background outbox publisher — publishes pending events every 2 seconds
 setInterval(() => {
@@ -578,6 +585,33 @@ function handler(fn: (req: Request, res: Response) => Promise<unknown>) {
 }
 
 /* Routes */
+
+app.post("/webhooks/providers/stripe", handler(async (req: Request, res: Response) => {
+  if (!stripeAdapter) {
+    res.status(503).json({ error: "provider_not_configured", message: "Stripe is not configured" });
+    return;
+  }
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    res.status(503).json({ error: "provider_not_configured", message: "Stripe webhook secret is not configured" });
+    return;
+  }
+  const rawBody = (req as any).rawBody as Buffer | undefined;
+  if (!rawBody) {
+    res.status(400).json({ error: "invalid_payload" });
+    return;
+  }
+  const signature = req.headers["stripe-signature"];
+  if (typeof signature !== "string" ||
+      !stripeAdapter.verifyWebhookSignature(signature, rawBody.toString("utf8"), webhookSecret)) {
+    res.status(401).json({ error: "invalid_signature" });
+    return;
+  }
+
+  const event = JSON.parse(rawBody.toString("utf8"));
+  const result = await stripeAdapter.handleWebhook(event);
+  res.json({ received: true, result });
+}));
 
 app.post("/payments/initiate", requireAuth, requireScope("payments:write"), handler(async (req: Request, res: Response) => {
   const parsed = PaymentRequestSchema.parse(req.body);
@@ -724,6 +758,15 @@ app.patch("/refund-policies", requireAuth, requireScope("policies:write"), handl
 
 app.post("/reconciliation/:transactionId", requireAuth, handler(async (req: Request, res: Response) => {
   const { transactionId } = req.params;
+  const snapshot = await orchestrator.getTransaction(transactionId);
+  if (!snapshot) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (snapshot.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "payment does not belong to merchant" });
+    return;
+  }
   const parsed = ReconciliationSchema.parse(req.body);
   const record = await orchestrator.reconcileTransaction(
     transactionId,
@@ -755,6 +798,10 @@ app.get("/settlements/:id", requireAuth, handler(async (req: Request, res: Respo
   const settlement = await orchestrator.getSettlement(id);
   if (!settlement) {
     res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (settlement.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "settlement does not belong to merchant" });
     return;
   }
   res.json({ settlement });
@@ -795,9 +842,16 @@ app.post("/transfers/create", requireAuth, handler(async (req: Request, res: Res
 
 app.post("/transfers/:id/verify", requireAuth, handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const transfer = await orchestrator.getTransfer(id);
+  if (!transfer) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (transfer.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "transfer does not belong to merchant" });
+    return;
+  }
   const result = await orchestrator.verifyTransfer(id);
-  // Verify merchant owns this transfer
-  const transfer = await orchestrator.getTransaction?.(id); // Not available, would need transferRepo access
   res.json({ result });
 }));
 
@@ -814,6 +868,15 @@ app.post("/chargebacks/create", requireAuth, handler(async (req: Request, res: R
 
 app.post("/chargebacks/:id/contest", requireAuth, handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const existing = await orchestrator.getChargeback(id);
+  if (!existing) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (existing.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "chargeback does not belong to merchant" });
+    return;
+  }
   const { evidence } = req.body as { evidence: Record<string, unknown> };
   const result = await orchestrator.contestChargeback(id, evidence);
   res.json({ result });
@@ -821,12 +884,30 @@ app.post("/chargebacks/:id/contest", requireAuth, handler(async (req: Request, r
 
 app.post("/chargebacks/:id/accept", requireAuth, handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const existing = await orchestrator.getChargeback(id);
+  if (!existing) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (existing.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "chargeback does not belong to merchant" });
+    return;
+  }
   const result = await orchestrator.acceptChargeback(id);
   res.json({ result });
 }));
 
 app.post("/chargebacks/:id/resolve", requireAuth, handler(async (req: Request, res: Response) => {
   const { id } = req.params;
+  const existing = await orchestrator.getChargeback(id);
+  if (!existing) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  if (existing.merchantId !== (req as any).auth.merchantId) {
+    res.status(403).json({ error: "forbidden", message: "chargeback does not belong to merchant" });
+    return;
+  }
   const { won } = req.body as { won: boolean };
   const result = await orchestrator.resolveChargeback(id, won);
   res.json({ result });

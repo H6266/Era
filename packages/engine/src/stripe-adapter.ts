@@ -14,6 +14,7 @@
 
 import type { Channel, Currency, PaymentRequest, PaymentResult, TransactionStatus } from "./types.js";
 import { ChannelAdapter, type EventPublisher } from "./orchestrator.js";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 interface StripePaymentIntent {
   id: string;
@@ -274,23 +275,28 @@ export class StripeAdapter implements ChannelAdapter {
     toleranceMs = 300_000
   ): boolean {
     try {
-      const parts = Object.fromEntries(
-        signatureHeader.split(",").map((part) => {
-          const [k, v] = part.split("=");
-          return [k, v];
-        })
-      );
+      const parts = signatureHeader.split(",").map((part) => part.trim());
+      const timestampText = parts
+        .find((part) => part.startsWith("t="))
+        ?.slice(2);
+      const timestamp = Number(timestampText);
+      if (!Number.isFinite(timestamp)) return false;
 
-      const timestamp = parseInt(parts["t"] ?? "0", 10);
-      const signatures = (parts["v1"] ?? "").split(";");
+      const ageSeconds = Math.abs(Date.now() / 1000 - timestamp);
+      if (ageSeconds > toleranceMs / 1000) return false;
 
-      const now = Date.now();
-      if (Math.abs(now - timestamp) > toleranceMs) return false;
+      const signedPayload = `${timestampText}.${payload}`;
+      const expected = createHmac("sha256", secret).update(signedPayload).digest();
+      const signatures = parts
+        .filter((part) => part.startsWith("v1="))
+        .map((part) => part.slice(3))
+        .filter((signature) => /^[a-f0-9]+$/i.test(signature));
 
-      const signedPayload = `${timestamp}.${payload}`;
-      const expected = signatures.some((sig) => sig.length > 0);
-
-      return expected;
+      return signatures.some((signature) => {
+        const provided = Buffer.from(signature, "hex");
+        return provided.length === expected.length &&
+          timingSafeEqual(provided, expected);
+      });
     } catch {
       return false;
     }

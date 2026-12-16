@@ -57,6 +57,8 @@ Services expose:
   `ERA_ALLOW_SANDBOX_PROVIDERS=true` and `ERA_ALLOW_SANDBOX_AUTH=true`.
 - `ERA_BOOTSTRAP_API_KEY` creates or updates the initial database-backed API key
   and merchant on startup.
+- `STRIPE_WEBHOOK_SECRET` enables HMAC verification for
+  `POST /webhooks/providers/stripe`.
 
 ### Recommended API Surface
 

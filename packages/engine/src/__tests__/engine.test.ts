@@ -5,6 +5,7 @@
  */
 
 import assert from "node:assert";
+import { createHmac } from "node:crypto";
 import {
   canTransition,
   transition,
@@ -13,6 +14,7 @@ import {
   validNextStates,
   StateMachineError,
 } from "../state-machine.js";
+import { StripeAdapter } from "../stripe-adapter.js";
 
 /* ------------------------------------------------------------------ */
 /* State machine                                                      */
@@ -114,6 +116,28 @@ async function main() {
   assert.equal(result2.fromCache, true);
 
   console.log("PASS: idempotency tests");
+
+  const stripe = new StripeAdapter(
+    { publish: async () => {} },
+    { apiKey: "sk_test_unused" }
+  );
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const payload = '{"type":"payment_intent.succeeded"}';
+  const secret = "whsec_test_secret";
+  const signature = createHmac("sha256", secret)
+    .update(`${timestamp}.${payload}`)
+    .digest("hex");
+  assert.ok(stripe.verifyWebhookSignature(
+    `t=${timestamp},v1=${signature}`,
+    payload,
+    secret
+  ));
+  assert.ok(!stripe.verifyWebhookSignature(
+    `t=${timestamp},v1=${"0".repeat(64)}`,
+    payload,
+    secret
+  ));
+  console.log("PASS: Stripe webhook signature tests");
 }
 
 main().then(() => {

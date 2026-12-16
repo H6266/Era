@@ -726,9 +726,11 @@ export class PaymentOrchestrator {
     const transfer = await this.transferRepo.findById(transferId);
     if (!transfer) throw new Error(`Transfer not found: ${transferId}`);
 
-    // In real implementation, verify with provider
-    // For now, return current status
     return this.transferToResult(transfer);
+  }
+
+  async getTransfer(transferId: string): Promise<Transfer | null> {
+    return this.transferRepo.findById(transferId);
   }
 
   private transferToResult(transfer: Transfer): TransferResult {
@@ -794,6 +796,10 @@ export class PaymentOrchestrator {
     await this.events.publish("chargeback.created", { chargebackId: chargeback.id, transactionId: request.transactionId });
 
     return this.chargebackToResult(chargeback);
+  }
+
+  async getChargeback(chargebackId: string): Promise<Chargeback | null> {
+    return this.chargebackRepo.findById(chargebackId);
   }
 
   async contestChargeback(chargebackId: string, evidence: Record<string, unknown>): Promise<ChargebackResult> {

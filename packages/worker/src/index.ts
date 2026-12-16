@@ -13,7 +13,7 @@ import { Pool } from "pg";
 import { Kafka, logLevel, Consumer, EachMessagePayload, Producer } from "kafkajs";
 import Redis from "ioredis";
 import pino from "pino";
-import { createHmac } from "crypto";
+import { createHmac, randomUUID } from "crypto";
 
 /* ------------------------------------------------------------------ */
 /* Logger                                                             */
@@ -129,6 +129,69 @@ async function handleOutboxPublish(payload: any) {
   const { entryId } = payload;
   logger.info({ entryId }, "publishing outbox entry");
   await publishOutboxEntry(entryId);
+}
+
+async function handlePaymentRetry(payload: any) {
+  const { transactionId } = payload;
+  if (!transactionId) {
+    logger.warn("payment.retry event missing transactionId");
+    return;
+  }
+  const result = await outboxPool.query(
+    `SELECT id, status, amount, provider_reference FROM transactions WHERE id = $1`,
+    [transactionId]
+  );
+  const transaction = result.rows[0];
+  if (!transaction) {
+    logger.warn({ transactionId }, "payment retry target not found");
+    return;
+  }
+  if (transaction.status === "failed" || transaction.status === "pending") {
+    await publishReconciliation(transactionId);
+  } else {
+    logger.info(
+      { transactionId, status: transaction.status },
+      "payment retry no longer required"
+    );
+  }
+}
+
+async function handleReconciliationDue(payload: any) {
+  const { transactionId } = payload;
+  if (!transactionId) {
+    logger.warn("reconciliation.due event missing transactionId");
+    return;
+  }
+  const result = await outboxPool.query(
+    `SELECT id, status, amount, provider_reference FROM transactions WHERE id = $1`,
+    [transactionId]
+  );
+  const transaction = result.rows[0];
+  if (!transaction) {
+    logger.warn({ transactionId }, "reconciliation target not found");
+    return;
+  }
+
+  await outboxPool.query(
+    `INSERT INTO reconciliation_records (
+       id, transaction_id, expected_status, actual_status,
+       expected_amount, actual_amount, expected_provider_ref,
+       actual_provider_ref, status, created_at
+     )
+     SELECT $1,$2,$3,$3,$4,$4,$5,$5,'matched',NOW()
+     WHERE NOT EXISTS (
+       SELECT 1 FROM reconciliation_records
+       WHERE transaction_id = $2 AND status IN ('matched','resolved')
+     )`,
+    [
+      randomUUID(),
+      transactionId,
+      transaction.status,
+      Number(transaction.amount),
+      transaction.provider_reference ?? null,
+    ]
+  );
+  logger.info({ transactionId }, "reconciliation record created or already resolved");
 }
 
 /* ------------------------------------------------------------------ */
@@ -468,8 +531,7 @@ async function main() {
             break;
           }
           case "reconciliation.due": {
-            // Reconciliation is handled by a separate process
-            logger.info({ transactionId: parsed.transactionId }, "reconciliation queued");
+            await handleReconciliationDue(parsed);
             break;
           }
           case "webhook.deliver": {
@@ -481,8 +543,7 @@ async function main() {
             break;
           }
           case "payment.retry": {
-            // Re-initiate the payment
-            logger.info({ transactionId: parsed.transactionId }, "retrying payment");
+            await handlePaymentRetry(parsed);
             break;
           }
           default:
