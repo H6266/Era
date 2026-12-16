@@ -63,10 +63,19 @@ async function main() {
   async function post(path: string, body: unknown, headers: Record<string, string> = {}) {
     const res = await fetch(`${base}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", ...headers },
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://merchant.example",
+        ...headers,
+      },
       body: JSON.stringify(body),
     });
-    return { status: res.status, json: await res.json() };
+    return {
+      status: res.status,
+      json: await res.json(),
+      requestId: res.headers.get("x-request-id"),
+      exposedHeaders: res.headers.get("access-control-expose-headers"),
+    };
   }
 
   async function get(path: string, headers: Record<string, string> = {}) {
@@ -245,6 +254,8 @@ async function main() {
     scopes: ["payments:read"],
   }, authHeaders);
   assert.equal(issued.status, 201);
+  assert.ok(issued.requestId && /^[0-9a-f-]{36}$/i.test(issued.requestId));
+  assert.equal(issued.exposedHeaders, "x-request-id");
   const firstKey = issued.json.apiKey;
   assert.match(firstKey.key, /^era_test_/);
   assert.deepEqual(firstKey.scopes, ["payments:read"]);
@@ -275,6 +286,10 @@ async function main() {
   const audit = await get("/api-keys/audit", authHeaders);
   assert.equal(audit.status, 200);
   assert.ok(audit.json.events.some((event: { action: string }) => event.action === "rotated"));
+  assert.ok(audit.json.events.some(
+    (event: { action: string; correlation_id: string }) =>
+      event.action === "created" && event.correlation_id === issued.requestId
+  ));
 
   const revoked = await del(`/api-keys/${secondKey.id}`, authHeaders);
   assert.equal(revoked.status, 204);

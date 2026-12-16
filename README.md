@@ -81,6 +81,8 @@ Services expose:
   and merchant on startup.
 - Authenticated merchants can create, list, rotate, and revoke scoped keys with
   the `/api-keys` endpoints. A newly issued key is returned only once.
+- Each response includes an `x-request-id`; API-key lifecycle audit events store
+  the same identifier as `correlation_id` for log-to-audit tracing.
 - Production API requests are limited per API key (or source IP before
   authentication), with a default of 120 requests per API key and 600 per IP
   per minute. Configure these with `API_RATE_LIMIT_PER_MINUTE` and

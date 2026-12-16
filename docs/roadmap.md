@@ -58,6 +58,8 @@ Implemented so far:
 - Added scope enforcement across API operations, per-key and per-IP rate
   limits backed by Redis, and production fail-closed repository fallback
   behavior.
+- Added generated request IDs to HTTP responses and request logs, and persisted
+  those IDs with API-key lifecycle audit events.
 - Added Stripe runtime configuration and an explicit sandbox-provider mode.
 - Added merchant ownership checks for payment, settlement, transfer,
   chargeback, and reconciliation operations.
@@ -72,8 +74,9 @@ Implemented so far:
 
 Still required to finish this phase:
 
-- Add request/audit correlation. Existing API integration tests cover
-  database-backed authentication, key lifecycle, and cross-merchant denials.
+- Extend request/audit correlation to financial and operational audit events.
+  Existing API integration tests cover database-backed authentication, key
+  lifecycle, and cross-merchant denials.
 - Add a separate, least-privilege operator identity model for operational
   reconciliation and dead-letter access; API scopes currently provide the
   initial boundary.
@@ -88,6 +91,11 @@ Still required to finish this phase:
 
 **Goal:** Replace simulated channel success with provider-backed payment
 execution.
+
+Launch market selected: Ghana (GHS). The requested provider and non-card
+method scope is currently “all,” which is not a finite integration list, and
+sandbox credentials are not yet available. Define the first provider/method
+pair and configure sandbox credentials before claiming verified provider flows.
 
 Scope:
 

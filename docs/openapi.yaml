@@ -105,7 +105,10 @@ paths:
         - apiKey: []
       responses:
         '200':
-          description: Up to 100 recent events for the authenticated merchant
+          description: >-
+            Up to 100 recent events for the authenticated merchant. New events
+            include the originating x-request-id as correlation_id; historical
+            events may have a null correlation_id.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':

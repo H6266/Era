@@ -291,6 +291,11 @@ function getAuthContext(req: Request): AuthContext {
   return context;
 }
 
+function getRequestId(req: Request): string {
+  if (typeof req.id !== "string") throw new Error("Request correlation ID missing");
+  return req.id;
+}
+
 function createApiKeyMaterial(): { value: string; hash: string; prefix: string } {
   const mode = process.env.NODE_ENV === "production" ? "live" : "test";
   const value = `era_${mode}_${randomBytes(32).toString("base64url")}`;
@@ -306,12 +311,13 @@ async function insertApiKeyAudit(
   merchantId: string,
   apiKeyId: string,
   actorApiKeyId: string,
-  action: ApiKeyAuditAction
+  action: ApiKeyAuditAction,
+  correlationId: string
 ): Promise<void> {
   await client.query(
-    `INSERT INTO api_key_audit_events (id, merchant_id, api_key_id, actor_api_key_id, action)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [randomUUID(), merchantId, apiKeyId, actorApiKeyId, action]
+    `INSERT INTO api_key_audit_events (id, merchant_id, api_key_id, actor_api_key_id, action, correlation_id)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [randomUUID(), merchantId, apiKeyId, actorApiKeyId, action, correlationId]
   );
 }
 
@@ -645,8 +651,13 @@ function buildOrchestrator(): {
 
 const app = express();
 app.use(helmet());
-app.use(cors());
+app.use(cors({ exposedHeaders: ["x-request-id"] }));
 app.use(pinoHttp({
+  genReqId: (_req, res) => {
+    const requestId = randomUUID();
+    res.setHeader("x-request-id", requestId);
+    return requestId;
+  },
   redact: {
     paths: ["req.headers.x-api-key", "req.headers.stripe-signature"],
     censor: "[REDACTED]",
@@ -740,7 +751,7 @@ app.get("/api-keys", requireAuth, requireScope("api_keys:read"), handler(async (
 app.get("/api-keys/audit", requireAuth, requireScope("api_keys:read"), handler(async (req, res) => {
   const context = getAuthContext(req);
   const result = await authPool.query(
-    `SELECT id, api_key_id, actor_api_key_id, action, created_at
+    `SELECT id, api_key_id, actor_api_key_id, action, correlation_id, created_at
      FROM api_key_audit_events
      WHERE merchant_id = $1
      ORDER BY created_at DESC
@@ -768,7 +779,14 @@ app.post("/api-keys", requireAuth, requireScope("api_keys:write"), handler(async
        VALUES ($1, $2, $3, $4, $5, $6, $7)`,
       [id, context.merchantId, key.hash, key.prefix, parsed.name, parsed.scopes, parsed.expiresAt ?? null]
     );
-    await insertApiKeyAudit(client, context.merchantId, id, context.apiKeyId, "created");
+    await insertApiKeyAudit(
+      client,
+      context.merchantId,
+      id,
+      context.apiKeyId,
+      "created",
+      getRequestId(req)
+    );
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK");
@@ -828,8 +846,23 @@ app.post("/api-keys/:id/rotate", requireAuth, requireScope("api_keys:write"), ha
       [id, context.merchantId, key.hash, key.prefix, existing.name, scopes, existing.expires_at]
     );
     await client.query(`UPDATE api_keys SET status = 'revoked' WHERE id = $1`, [existing.id]);
-    await insertApiKeyAudit(client, context.merchantId, existing.id, context.apiKeyId, "rotated");
-    await insertApiKeyAudit(client, context.merchantId, id, context.apiKeyId, "created");
+    const correlationId = getRequestId(req);
+    await insertApiKeyAudit(
+      client,
+      context.merchantId,
+      existing.id,
+      context.apiKeyId,
+      "rotated",
+      correlationId
+    );
+    await insertApiKeyAudit(
+      client,
+      context.merchantId,
+      id,
+      context.apiKeyId,
+      "created",
+      correlationId
+    );
     await client.query("COMMIT");
     res.status(201).json({
       apiKey: {
@@ -869,7 +902,14 @@ app.delete("/api-keys/:id", requireAuth, requireScope("api_keys:write"), handler
       res.status(404).json({ error: "not_found" });
       return;
     }
-    await insertApiKeyAudit(client, context.merchantId, req.params.id, context.apiKeyId, "revoked");
+    await insertApiKeyAudit(
+      client,
+      context.merchantId,
+      req.params.id,
+      context.apiKeyId,
+      "revoked",
+      getRequestId(req)
+    );
     await client.query("COMMIT");
     res.status(204).send();
   } catch (err) {

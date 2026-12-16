@@ -45,8 +45,12 @@ CREATE TABLE IF NOT EXISTS api_key_audit_events (
   api_key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
   actor_api_key_id TEXT NOT NULL,
   action TEXT NOT NULL CHECK (action IN ('created','rotated','revoked')),
+  correlation_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE api_key_audit_events
+  ADD COLUMN IF NOT EXISTS correlation_id TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_api_key_audit_merchant_created
   ON api_key_audit_events(merchant_id, created_at DESC);
