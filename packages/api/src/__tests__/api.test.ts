@@ -20,6 +20,8 @@ import {
   randomUUID,
   sign as signJwt,
 } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import { Pool } from "pg";
 import { app, close } from "../index.js";
 
@@ -475,6 +477,42 @@ async function main() {
   const sessionToken = randomBytes(32).toString("base64url");
   const sessionSecret = randomBytes(32).toString("base64url");
   const portalOrigin = "http://localhost:5173";
+  const authEnvironmentNames = [
+    "ERA_OIDC_ISSUER",
+    "ERA_OIDC_CLIENT_ID",
+    "ERA_OIDC_CLIENT_SECRET",
+    "ERA_OIDC_REDIRECT_URI",
+    "ERA_GOOGLE_CLIENT_ID",
+    "ERA_GOOGLE_CLIENT_SECRET",
+    "ERA_GOOGLE_REDIRECT_URI",
+    "ERA_APPLE_CLIENT_ID",
+    "ERA_APPLE_CLIENT_SECRET",
+    "ERA_APPLE_REDIRECT_URI",
+    "ERA_SESSION_SECRET",
+    "ERA_PORTAL_ORIGIN",
+  ];
+  const originalEnvironment = Object.fromEntries(
+    authEnvironmentNames.map((name) => [name, process.env[name]])
+  );
+  for (const name of authEnvironmentNames) delete process.env[name];
+  const unconfiguredStatus = await get("/auth/oidc/status");
+  assert.equal(unconfiguredStatus.status, 200);
+  assert.equal(unconfiguredStatus.json.configured, false);
+  assert.equal(unconfiguredStatus.json.sessionConfigured, false);
+  assert.deepEqual(unconfiguredStatus.json.providers, {
+    google: false,
+    apple: false,
+    custom: false,
+  });
+  assert.deepEqual(unconfiguredStatus.json.missingConfiguration.session, [
+    "ERA_SESSION_SECRET",
+    "ERA_PORTAL_ORIGIN",
+  ]);
+  assert.ok(unconfiguredStatus.json.missingConfiguration.providers.custom.includes("ERA_OIDC_ISSUER"));
+  for (const [name, value] of Object.entries(originalEnvironment)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
   const originalPortalEnvironment = {
     ERA_OIDC_ISSUER: process.env.ERA_OIDC_ISSUER,
     ERA_OIDC_CLIENT_ID: process.env.ERA_OIDC_CLIENT_ID,
@@ -505,12 +543,21 @@ async function main() {
   assert.equal(providerStatus.status, 200, JSON.stringify(providerStatus.json));
   assert.deepEqual(providerStatus.json, {
     configured: true,
+    sessionConfigured: true,
     providers: { google: true, apple: true, custom: true },
+    missingConfiguration: {
+      session: [],
+      providers: { google: [], apple: [], custom: [] },
+    },
+    invalidConfiguration: [],
   });
 
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const publicJwk = publicKey.export({ format: "jwk" });
   const signupEmail = `signup-${testRunId}@example.test`;
+  let mockEmail = signupEmail;
+  let mockSubject = `signup-${testRunId}`;
+  let mockClaimsOverrides: Record<string, unknown> = {};
   let oidcNonce = "";
   const mockIssuer = createServer((req, res) => {
     const requestPath = new URL(req.url ?? "/", "http://localhost").pathname;
@@ -538,17 +585,19 @@ async function main() {
     if (requestPath === "/token") {
       const base64url = (value: unknown) =>
         Buffer.from(JSON.stringify(value)).toString("base64url");
-      const unsignedToken = `${base64url({ alg: "RS256", kid: "auth-test-key", typ: "JWT" })}.${base64url({
+      const claims = {
         iss: "http://127.0.0.1:9000/",
-        sub: `signup-${testRunId}`,
+        sub: mockSubject,
         aud: "portal-integration-test",
         exp: Math.floor(Date.now() / 1000) + 3600,
         iat: Math.floor(Date.now() / 1000),
         nonce: oidcNonce,
-        email: signupEmail,
+        email: mockEmail,
         email_verified: true,
         name: "Signup Test User",
-      })}`;
+        ...mockClaimsOverrides,
+      };
+      const unsignedToken = `${base64url({ alg: "RS256", kid: "auth-test-key", typ: "JWT" })}.${base64url(claims)}`;
       const signature = signJwt("RSA-SHA256", Buffer.from(unsignedToken), privateKey).toString("base64url");
       res.end(JSON.stringify({
         access_token: "integration-test-access-token",
@@ -565,30 +614,39 @@ async function main() {
     mockIssuer.once("error", reject);
     mockIssuer.listen(9000, "0.0.0.0", resolve);
   });
-  async function submitSignupRequest() {
-    const signupStart = await fetch(`${base}/auth/oidc/custom/start?intent=signup`, {
+  async function submitOidcCallback(intent: "login" | "signup") {
+    const oidcStart = await fetch(`${base}/auth/oidc/custom/start?intent=${intent}`, {
       redirect: "manual",
     });
-    assert.equal(signupStart.status, 302);
-    const signupAuthorizationUrl = new URL(signupStart.headers.get("location") ?? "");
-    const signupState = signupAuthorizationUrl.searchParams.get("state");
-    oidcNonce = signupAuthorizationUrl.searchParams.get("nonce") ?? "";
-    const signupStateCookie = signupStart.headers.get("set-cookie")?.split(";")[0];
-    assert.ok(signupState);
+    assert.equal(oidcStart.status, 302);
+    const authorizationUrl = new URL(oidcStart.headers.get("location") ?? "");
+    const state = authorizationUrl.searchParams.get("state");
+    oidcNonce = authorizationUrl.searchParams.get("nonce") ?? "";
+    const stateCookie = oidcStart.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(state);
     assert.ok(oidcNonce);
-    assert.ok(signupStateCookie);
-    const signupCallback = await fetch(
-      `${base}/auth/oidc/callback?state=${encodeURIComponent(signupState)}&code=integration-test-code`,
-      { headers: { Cookie: signupStateCookie }, redirect: "manual" }
+    assert.ok(stateCookie);
+    const callback = await fetch(
+      `${base}/auth/oidc/callback?state=${encodeURIComponent(state)}&code=integration-test-code`,
+      { headers: { Cookie: stateCookie }, redirect: "manual" }
     );
-    assert.equal(signupCallback.status, 303);
-    assert.equal(signupCallback.headers.get("location"), "/login?status=access_request_submitted");
+    assert.equal(callback.status, 303);
+    const callbackCookies = callback.headers.getSetCookie();
     return {
-      callbackRequestId: signupCallback.headers.get("x-request-id"),
-      startRequestId: signupStart.headers.get("x-request-id"),
+      status: callback.status,
+      location: callback.headers.get("location"),
+      cookie: callbackCookies.find((value) => value.startsWith("era_portal_session=")) ?? null,
+      callbackRequestId: callback.headers.get("x-request-id"),
+      startRequestId: oidcStart.headers.get("x-request-id"),
     };
   }
-  const signupAttempts = [await submitSignupRequest(), await submitSignupRequest()];
+  const signupAttempts = [
+    await submitOidcCallback("signup"),
+    await submitOidcCallback("signup"),
+  ];
+  assert.ok(signupAttempts.every((attempt) =>
+    attempt.location === "/login?status=access_request_submitted"
+  ));
   const pendingSignup = await testDatabase.query(
     `SELECT id, display_name, provider, status
      FROM portal_signup_requests WHERE email = $1`,
@@ -628,6 +686,146 @@ async function main() {
     event.event === "signup_requested" &&
     event.outcome === "pending" &&
     event.email_hash === createHmac("sha256", sessionSecret).update(signupEmail).digest("hex")));
+  async function removeAttemptAudit(attempt: { callbackRequestId: string | null; startRequestId: string | null }) {
+    const requestIds = [attempt.callbackRequestId, attempt.startRequestId]
+      .filter((requestId): requestId is string => requestId !== null);
+    await testDatabase.query(
+      `DELETE FROM portal_auth_events WHERE request_id = ANY($1::TEXT[])`,
+      [requestIds]
+    );
+  }
+
+  mockEmail = `nonce-${testRunId}@example.test`;
+  mockSubject = `nonce-${testRunId}`;
+  mockClaimsOverrides = { nonce: "incorrect-nonce" };
+  const invalidNonceAttempt = await submitOidcCallback("login");
+  assert.equal(invalidNonceAttempt.location, "/login?error=sign_in_failed");
+  await removeAttemptAudit(invalidNonceAttempt);
+
+  mockEmail = `expired-${testRunId}@example.test`;
+  mockSubject = `expired-${testRunId}`;
+  mockClaimsOverrides = { exp: Math.floor(Date.now() / 1000) - 60 };
+  const expiredIdentityAttempt = await submitOidcCallback("login");
+  assert.equal(expiredIdentityAttempt.location, "/login?error=sign_in_failed");
+  await removeAttemptAudit(expiredIdentityAttempt);
+
+  mockEmail = `unverified-${testRunId}@example.test`;
+  mockSubject = `unverified-${testRunId}`;
+  mockClaimsOverrides = { email_verified: false };
+  const unverifiedEmailAttempt = await submitOidcCallback("login");
+  assert.equal(unverifiedEmailAttempt.location, "/login?error=verified_email_required");
+  await removeAttemptAudit(unverifiedEmailAttempt);
+
+  mockEmail = `unprovisioned-${testRunId}@example.test`;
+  mockSubject = `unprovisioned-${testRunId}`;
+  mockClaimsOverrides = {};
+  const unprovisionedLoginAttempt = await submitOidcCallback("login");
+  assert.equal(unprovisionedLoginAttempt.location, "/login?error=access_not_provisioned");
+  const unprovisionedUser = await testDatabase.query(
+    `SELECT 1 FROM portal_users WHERE email = $1`,
+    [mockEmail]
+  );
+  assert.equal(unprovisionedUser.rowCount, 0);
+  await removeAttemptAudit(unprovisionedLoginAttempt);
+
+  const approvedEmail = `approved-${testRunId}@example.test`;
+  const approvedSubject = `approved-${testRunId}`;
+  await testDatabase.query(
+    `INSERT INTO merchant_portal_memberships
+       (id, merchant_id, invited_email, role, status)
+     VALUES ($1, 'merchant_sandbox_1', $2, 'viewer', 'active')`,
+    [randomUUID(), approvedEmail]
+  );
+  mockEmail = approvedEmail;
+  mockSubject = approvedSubject;
+  const approvedLoginAttempt = await submitOidcCallback("login");
+  assert.equal(approvedLoginAttempt.location, "/");
+  const approvedSessionCookie = approvedLoginAttempt.cookie
+    ?.match(/(?:^|,\s*)era_portal_session=[^;,]+/)?.[0].trim() ?? "";
+  assert.ok(approvedSessionCookie.startsWith("era_portal_session="));
+  const approvedSession = await get("/auth/session", { Cookie: approvedSessionCookie });
+  assert.equal(approvedSession.status, 200);
+  assert.equal(approvedSession.json.memberships[0].role, "viewer");
+  assert.ok(!approvedSession.json.scopes.includes("operations:read"));
+  assert.ok(!approvedSession.json.scopes.includes("operations:write"));
+  const approvedUser = await testDatabase.query(
+    `SELECT u.id, mp.status AS membership_status, mp.user_id
+     FROM portal_users u
+     JOIN merchant_portal_memberships mp ON mp.user_id = u.id
+     WHERE u.email = $1`,
+    [approvedEmail]
+  );
+  assert.equal(approvedUser.rowCount, 1);
+  assert.equal(approvedUser.rows[0].membership_status, "active");
+  assert.ok(approvedUser.rows[0].user_id);
+  await removeAttemptAudit(approvedLoginAttempt);
+
+  await testDatabase.query(
+    `UPDATE merchant_portal_memberships
+     SET status = 'suspended'
+     WHERE user_id = $1`,
+    [approvedUser.rows[0].id]
+  );
+  assert.equal((await get("/auth/session", { Cookie: approvedSessionCookie })).status, 401);
+  const suspendedMembershipLogin = await submitOidcCallback("login");
+  assert.equal(suspendedMembershipLogin.location, "/login?error=access_not_provisioned");
+  await removeAttemptAudit(suspendedMembershipLogin);
+
+  await testDatabase.query(
+    `UPDATE merchant_portal_memberships SET status = 'active' WHERE user_id = $1`,
+    [approvedUser.rows[0].id]
+  );
+  await testDatabase.query(
+    `UPDATE portal_users SET status = 'suspended' WHERE id = $1`,
+    [approvedUser.rows[0].id]
+  );
+  const suspendedUserLogin = await submitOidcCallback("login");
+  assert.equal(suspendedUserLogin.location, "/login?error=access_not_provisioned");
+  await removeAttemptAudit(suspendedUserLogin);
+  await testDatabase.query(
+    `UPDATE portal_users SET status = 'active' WHERE id = $1`,
+    [approvedUser.rows[0].id]
+  );
+
+  await testDatabase.query(
+    `UPDATE merchant_portal_sessions
+     SET expires_at = NOW() - INTERVAL '1 second'
+     WHERE user_id = $1`,
+    [approvedUser.rows[0].id]
+  );
+  assert.equal((await get("/auth/session", { Cookie: approvedSessionCookie })).status, 401);
+
+  const invalidStateStart = await fetch(`${base}/auth/oidc/custom/start?intent=login`, {
+    redirect: "manual",
+  });
+  const invalidStateUrl = new URL(invalidStateStart.headers.get("location") ?? "");
+  const invalidStateCookie = invalidStateStart.headers.get("set-cookie")?.split(";")[0] ?? "";
+  const validState = invalidStateUrl.searchParams.get("state") ?? "";
+  oidcNonce = invalidStateUrl.searchParams.get("nonce") ?? "";
+  const invalidStateCallback = await fetch(
+    `${base}/auth/oidc/callback?state=${encodeURIComponent(`${validState}mismatch`)}&code=integration-test-code`,
+    { headers: { Cookie: invalidStateCookie }, redirect: "manual" }
+  );
+  assert.equal(invalidStateCallback.headers.get("location"), "/login?error=sign_in_failed");
+  const invalidStateRequestIds = [
+    invalidStateCallback.headers.get("x-request-id"),
+    invalidStateStart.headers.get("x-request-id"),
+  ].filter((requestId): requestId is string => requestId !== null);
+  await testDatabase.query(
+    `DELETE FROM portal_auth_events WHERE request_id = ANY($1::TEXT[])`,
+    [invalidStateRequestIds]
+  );
+
+  await testDatabase.query(
+    `DELETE FROM merchant_portal_sessions WHERE user_id = $1`,
+    [approvedUser.rows[0].id]
+  );
+  await testDatabase.query(
+    `DELETE FROM merchant_portal_memberships WHERE invited_email = $1`,
+    [approvedEmail]
+  );
+  await testDatabase.query(`DELETE FROM portal_users WHERE id = $1`, [approvedUser.rows[0].id]);
+
   await testDatabase.query(`DELETE FROM portal_signup_requests WHERE id = $1`, [pendingSignup.rows[0].id]);
   const signupAuditRequestIds = signupAttempts.flatMap((attempt) =>
     [attempt.callbackRequestId, attempt.startRequestId]
@@ -814,6 +1012,102 @@ async function main() {
   assert.equal(logoutEvent.rowCount, 1);
   const expiredSession = await get("/auth/session", { Cookie: sessionCookie });
   assert.equal(expiredSession.status, 401);
+
+  const provisionEmail = `provision-${testRunId}@example.test`;
+  const provisionSignupId = randomUUID();
+  await testDatabase.query(
+    `INSERT INTO portal_signup_requests (id, email, display_name, provider, request_id)
+     VALUES ($1, $2, 'Provision Test User', 'custom', $3)`,
+    [provisionSignupId, provisionEmail, `provision-request-${testRunId}`]
+  );
+  const provisionScript = resolve(process.cwd(), "scripts/provision-membership.mjs");
+  const provisionArguments = [
+    "--merchant-id",
+    "merchant_sandbox_1",
+    "--verified-email",
+    provisionEmail,
+    "--role",
+    "admin",
+    "--environment",
+    "sandbox",
+    "--confirm-verified-email",
+  ];
+  const provisionEnvironment = {
+    ...process.env,
+    ERA_ENVIRONMENT: "sandbox",
+    ERA_PORTAL_PROVISIONED_BY: "operator@example.test",
+  };
+  const disabledProvisioning = spawnSync(
+    process.execPath,
+    [provisionScript, ...provisionArguments],
+    {
+      encoding: "utf8",
+      env: { ...provisionEnvironment, ERA_PORTAL_PROVISIONING_ENABLED: "false" },
+    }
+  );
+  assert.equal(disabledProvisioning.status, 1);
+  assert.match(disabledProvisioning.stderr, /Provisioning is disabled/);
+  const successfulProvisioning = spawnSync(
+    process.execPath,
+    [provisionScript, ...provisionArguments],
+    {
+      encoding: "utf8",
+      env: { ...provisionEnvironment, ERA_PORTAL_PROVISIONING_ENABLED: "true" },
+    }
+  );
+  assert.equal(successfulProvisioning.status, 0, successfulProvisioning.stderr);
+  const provisionedMembership = await testDatabase.query(
+    `SELECT user_id, role, status
+     FROM merchant_portal_memberships
+     WHERE merchant_id = 'merchant_sandbox_1' AND LOWER(invited_email) = $1`,
+    [provisionEmail]
+  );
+  assert.deepEqual(provisionedMembership.rows[0], {
+    user_id: null,
+    role: "admin",
+    status: "active",
+  });
+  const approvedSignup = await testDatabase.query(
+    `SELECT status FROM portal_signup_requests WHERE id = $1`,
+    [provisionSignupId]
+  );
+  assert.equal(approvedSignup.rows[0].status, "approved");
+  const provisioningAudit = await testDatabase.query(
+    `SELECT actor_email, merchant_id, invited_email, role, environment
+     FROM portal_membership_provisioning_audit
+     WHERE invited_email = $1`,
+    [provisionEmail]
+  );
+  assert.deepEqual(provisioningAudit.rows[0], {
+    actor_email: "operator@example.test",
+    merchant_id: "merchant_sandbox_1",
+    invited_email: provisionEmail,
+    role: "admin",
+    environment: "sandbox",
+  });
+  const duplicateProvisioning = spawnSync(
+    process.execPath,
+    [provisionScript, ...provisionArguments],
+    {
+      encoding: "utf8",
+      env: { ...provisionEnvironment, ERA_PORTAL_PROVISIONING_ENABLED: "true" },
+    }
+  );
+  assert.equal(duplicateProvisioning.status, 1);
+  assert.match(duplicateProvisioning.stderr, /membership already exists/);
+  await testDatabase.query(
+    `DELETE FROM portal_membership_provisioning_audit WHERE invited_email = $1`,
+    [provisionEmail]
+  );
+  await testDatabase.query(
+    `DELETE FROM merchant_portal_memberships
+     WHERE merchant_id = 'merchant_sandbox_1' AND invited_email = $1`,
+    [provisionEmail]
+  );
+  await testDatabase.query(
+    `DELETE FROM portal_signup_requests WHERE id = $1`,
+    [provisionSignupId]
+  );
 
   await testDatabase.query(
     `DELETE FROM merchant_portal_audit_events WHERE user_id = $1`,

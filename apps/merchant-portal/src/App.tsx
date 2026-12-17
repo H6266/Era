@@ -141,12 +141,24 @@ function LoginPage() {
     sign_in_failed: "Sign-in could not be completed. Please try again.",
     sign_in_expired: "Your sign-in request expired. Please start again.",
     verified_email_required: "Your identity provider must return a verified email address.",
-    access_not_provisioned: "Your verified account does not have an active ERA merchant membership.",
-    provider_unavailable: "The identity provider could not be reached. Please try again shortly."
+    access_not_provisioned: "This verified email does not have approved merchant access yet. If you have requested access, wait for an ERA administrator to review it.",
+    provider_unavailable: "ERA could not reach the configured sign-in provider. Check your connection or try again shortly.",
+    authentication_not_configured: "Secure sign-in is not configured for this ERA environment. Contact an ERA administrator."
   };
   const providers: Array<{ provider: PortalAuthProvider; label: string }> = [
     { provider: "google", label: "Google (Gmail)" },
     { provider: "apple", label: "Apple" }
+  ];
+  const configuredProviders = providers.filter(({ provider }) =>
+    authStatus.data?.providers[provider] === true
+  );
+  const customProviderConfigured = authStatus.data?.providers.custom === true;
+  const missingSessionConfiguration = authStatus.data?.missingConfiguration?.session ?? [];
+  const missingCustomProviderConfiguration =
+    authStatus.data?.missingConfiguration?.providers?.custom ?? [];
+  const authConfigurationMissing = [
+    ...missingSessionConfiguration,
+    ...missingCustomProviderConfiguration,
   ];
 
   return (
@@ -157,12 +169,30 @@ function LoginPage() {
           <span>ERA</span>
         </div>
         <div className="login-eyebrow">MERCHANT PORTAL</div>
-        <h1 aria-label={intent === "signup" ? "Request access to ERA" : "Your business, in clear view"}>
-          {intent === "signup" ? <>Request access<br />to ERA.</> : <>Your business,<br />in clear view.</>}
+        <div className="login-journey" role="group" aria-label="Choose an account action">
+          <button
+            type="button"
+            className={intent === "login" ? "login-journey-active" : ""}
+            aria-pressed={intent === "login"}
+            onClick={() => setIntent("login")}
+          >
+            Sign in
+          </button>
+          <button
+            type="button"
+            className={intent === "signup" ? "login-journey-active" : ""}
+            aria-pressed={intent === "signup"}
+            onClick={() => setIntent("signup")}
+          >
+            Request access
+          </button>
+        </div>
+        <h1 aria-label={intent === "signup" ? "Request access to ERA" : "Welcome back to ERA"}>
+          {intent === "signup" ? <>Request access<br />to ERA.</> : <>Welcome back<br />to ERA.</>}
         </h1>
         <p>{intent === "signup"
-          ? "Verify your email with a trusted provider. An ERA administrator must approve your merchant access."
-          : "Sign in securely to manage payments, developer tools, and your ERA account."}</p>
+          ? "Verify your email with an approved sign-in method. An administrator must approve your merchant access before you can enter the portal."
+          : "Continue securely with your organisation’s identity provider to open your merchant workspace."}</p>
         {signInError && (
           <div className="notice notice-error" role="alert">
             {signInMessages[signInError] ?? "Sign-in could not be completed."}
@@ -173,52 +203,92 @@ function LoginPage() {
             Your access request was recorded. An ERA administrator must approve your merchant membership before you can sign in.
           </div>
         )}
-        {authStatus.isError && (
-          <div className="notice notice-error" role="alert">
-            Secure sign-in status could not be verified. Please try again later.
+        {authStatus.isPending && (
+          <div className="login-status" role="status">
+            <span className="loading-indicator" aria-hidden="true" />
+            Checking secure sign-in options…
           </div>
         )}
-        {authStatus.data?.configured === false && (
-          <div className="notice notice-error" role="status">
-            Secure sign-in is not configured. Contact your ERA administrator.
+        {authStatus.isError && (
+          <div className="notice notice-error login-status-error" role="alert">
+            <div>
+              <strong>Sign-in options could not be checked.</strong>
+              <p>ERA could not confirm whether authentication is available. Try checking again.</p>
+              <button className="login-retry" type="button" onClick={() => void authStatus.refetch()}>
+                Check again
+              </button>
+            </div>
           </div>
         )}
         <div className="login-provider-list">
-          {providers.map(({ provider, label }) => {
-            const configured = authStatus.data?.providers?.[provider] === true;
+          {configuredProviders.map(({ provider, label }) => {
             return (
               <button
                 key={provider}
                 className="button button-secondary login-provider-button"
-                disabled={authStatus.isPending || authStatus.isError || !configured}
                 onClick={() => portalApi.startLogin(provider, intent)}
               >
                 {intent === "signup" ? "Request access with" : "Continue with"} {label}
-                {!configured && !authStatus.isPending && <span className="provider-unavailable">Not configured</span>}
               </button>
             );
           })}
-          {authStatus.data?.providers?.custom && (
+          {customProviderConfigured && (
             <button
               className="button button-primary login-button"
-              disabled={authStatus.isPending || authStatus.isError}
               onClick={() => portalApi.startLogin("custom", intent)}
             >
-              {intent === "signup" ? "Request access with" : "Continue with"} configured identity provider
+              {intent === "signup" ? "Continue to request access" : "Continue with secure sign-in"}
               <ShieldCheck size={17} />
             </button>
           )}
+          {authStatus.data?.configured && customProviderConfigured && (
+            <p className="login-provider-help">
+              Google, Apple, and other sign-in options configured by your organisation appear on the secure sign-in page.
+            </p>
+          )}
         </div>
-        <button
-          type="button"
-          className="login-mode-toggle"
-          onClick={() => setIntent((current) => current === "login" ? "signup" : "login")}
-        >
-          {intent === "signup" ? "Already have access? Sign in" : "New to ERA? Request access"}
-        </button>
+        {authStatus.data?.configured === false && !authStatus.isPending && !authStatus.isError && (
+          <div className="notice notice-info login-unavailable" role="status">
+            <ShieldCheck size={17} aria-hidden="true" />
+            <div>
+              <strong>Secure sign-in is not available yet.</strong>
+              <p>An ERA administrator must configure a verified identity provider and session settings. Access requests remain unavailable until then.</p>
+              <details>
+                <summary>Configuration details for an administrator</summary>
+                <ul>
+                  {missingSessionConfiguration.map((name) => <li key={name}>{name} is missing.</li>)}
+                  {authConfigurationMissing.length > missingSessionConfiguration.length && (
+                    <li>For Auth0 OIDC, configure: {missingCustomProviderConfiguration.join(", ")}.</li>
+                  )}
+                  {authStatus.data.invalidConfiguration.map((name) => <li key={name}>Check the {name} configuration.</li>)}
+                </ul>
+              </details>
+              <button className="login-retry" type="button" onClick={() => void authStatus.refetch()}>
+                Check again
+              </button>
+            </div>
+          </div>
+        )}
+        {authStatus.data?.configured && configuredProviders.length === 0 && !customProviderConfigured && (
+          <div className="notice notice-info login-unavailable" role="status">
+            <ShieldCheck size={17} aria-hidden="true" />
+            <div>
+              <strong>No sign-in method is available.</strong>
+              <p>Contact an ERA administrator to configure an identity provider.</p>
+              <button className="login-retry" type="button" onClick={() => void authStatus.refetch()}>
+                Check again
+              </button>
+            </div>
+          </div>
+        )}
+        {intent === "signup" && authStatus.data?.configured && (
+          <p className="login-approval-note">
+            Requesting access does not create an account or grant access to merchant information. Approval is required.
+          </p>
+        )}
         <div className="login-footnote">
           <ShieldCheck size={15} />
-          Protected by your organisation's identity provider
+          ERA verifies merchant membership after identity verification
         </div>
       </div>
       <div className="login-aside">

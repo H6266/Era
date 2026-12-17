@@ -139,6 +139,19 @@ CREATE INDEX IF NOT EXISTS idx_portal_auth_events_user_created
 CREATE INDEX IF NOT EXISTS idx_portal_auth_events_email_created
   ON portal_auth_events (email_hash, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS portal_membership_provisioning_audit (
+  id UUID PRIMARY KEY,
+  actor_email TEXT NOT NULL,
+  merchant_id TEXT NOT NULL,
+  invited_email TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'developer', 'finance', 'viewer')),
+  environment TEXT NOT NULL CHECK (environment IN ('sandbox', 'live')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_membership_provisioning_audit_created
+  ON portal_membership_provisioning_audit (created_at DESC);
+
 CREATE TABLE IF NOT EXISTS api_keys (
   id TEXT PRIMARY KEY,
   merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,

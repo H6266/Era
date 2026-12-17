@@ -59,54 +59,204 @@ instructs the user not to retry. Provider-side verification and authorized
 resolution of an unknown refund are not yet available in the portal; this is a
 known operational prerequisite, not a self-service workflow.
 
-## Authentication and deployment
+## Authentication and Auth0 setup
 
-The portal supports separate Google (Gmail) and Apple OIDC Authorization Code
-flows with PKCE, provider-bound state, and nonce. Each provider requires a
-verified email claim. An existing active membership is required to sign in.
-People without one can submit a request using the “Request access” flow; a
-request remains pending and never creates a user membership or grants merchant
-access. A trusted administrator must review and provision it.
+Auth0 is the recommended identity provider for the portal. ERA uses its existing
+generic OIDC Authorization Code flow; Auth0 Universal Login can present Google,
+Apple, and other connections without putting provider credentials in the
+browser or adding a second authentication system. Google and Apple may also be
+configured directly, but that is optional.
 
-The API stores only a hash of the opaque session token, sends it in a `Secure`
-(in production), `HttpOnly`, `SameSite=Lax` cookie, and uses an origin-bound
-CSRF token for session-authenticated mutations. Session lifetime is eight
-hours. API-key authentication remains available for machine clients and is not
-used by browser code.
+The flow is:
 
-Register these exact HTTPS callback URLs in the provider consoles, then set the
-provider-specific credentials in the API environment:
+1. A user chooses **Sign in** or **Request access** in ERA.
+2. ERA starts a server-side OIDC Authorization Code flow with PKCE, state, and
+   nonce. Auth0 Universal Login presents the enabled connections.
+3. ERA validates the callback and signed ID token, including issuer, audience,
+   expiry, state, nonce, and `email_verified`.
+4. Sign-in requires an active ERA user, merchant, and membership. A request
+   access callback records a pending request and creates no user, membership,
+   session, or access to merchant data.
+5. After administrator provisioning, the user signs in again and ERA creates
+   its own eight-hour session.
 
-```text
-ERA_SESSION_SECRET=<at least 32 cryptographically random bytes>
-ERA_PORTAL_ORIGIN=https://portal.example.com
-ERA_GOOGLE_CLIENT_ID=<Google OAuth client id>
-ERA_GOOGLE_CLIENT_SECRET=<secret from the deployment secret manager>
-ERA_GOOGLE_REDIRECT_URI=https://portal.example.com/auth/oidc/google/callback
-ERA_APPLE_CLIENT_ID=<Sign in with Apple Services ID>
-ERA_APPLE_CLIENT_SECRET=<short-lived ES256 client-secret JWT>
-ERA_APPLE_REDIRECT_URI=https://portal.example.com/auth/oidc/apple/callback
+### Configure Auth0
+
+1. Create an account at [auth0.com/signup](https://auth0.com/signup) and create
+   a tenant. Keep the tenant domain and region available.
+2. In **Applications → Applications**, choose **Create Application**, select
+   **Regular Web Application**, and create it.
+3. In the application settings, configure these exact values for local
+   development:
+
+   | Auth0 setting | Local value |
+   | --- | --- |
+   | Allowed Callback URLs | `http://localhost:5173/auth/oidc/callback` |
+   | Allowed Logout URLs | `http://localhost:5173` |
+   | Allowed Web Origins | `http://localhost:5173` |
+   | Allowed Origins (CORS) | `http://localhost:5173` |
+
+   Add the corresponding production portal origin and callback separately when
+   deploying. Do not use wildcard callbacks or localhost in production.
+4. Copy the application **Client ID** and **Client Secret** from its settings.
+   The OIDC issuer is the tenant's issuer URL from the Auth0 domain/discovery
+   metadata, normally `https://YOUR_TENANT.REGION.auth0.com/`; preserve the
+   exact issuer, including its trailing slash. Do not use the management API
+   audience as `ERA_OIDC_CLIENT_ID`.
+5. Under **Authentication → Social**, create and enable Google/Gmail and/or
+   Apple connections, then enable each connection for this Regular Web
+   Application. Google requires a Google OAuth client configured with Auth0's
+   own callback (`https://YOUR_AUTH0_DOMAIN/login/callback`). For Apple, follow
+   the connection's Auth0 setup guide and use Apple Developer credentials.
+   These external provider credentials belong in Auth0, not in ERA.
+6. To require MFA, open **Security → Multi-factor Auth**, enable and configure
+   at least one factor, then set the tenant policy to **Always** (or an
+   organization policy with equivalent enforcement). Plan availability varies.
+   Requiring MFA for all portal logins also covers privileged merchant roles.
+   ERA does not configure or verify your tenant's MFA policy; test it in Auth0
+   and confirm the resulting login prompt before representing MFA as enabled.
+
+Official references:
+
+- [Register a Regular Web Application](https://auth0.com/docs/get-started/auth0-overview/create-applications/regular-web-apps)
+- [Auth0 application settings and callback/origin fields](https://auth0.com/docs/get-started/applications/application-settings)
+- [Authorization Code Flow](https://auth0.com/docs/get-started/authentication-and-authorization-flow/authorization-code-flow)
+- [Social identity providers](https://auth0.com/docs/authenticate/identity-providers/social-identity-providers)
+- [Google social connection](https://auth0.com/docs/authenticate/identity-providers/social-identity-providers/google)
+- [Enable MFA](https://auth0.com/docs/secure/multi-factor-authentication/enable-mfa)
+
+### Configure ERA
+
+Copy the root example and edit the root `.env` file. Keep secrets out of
+source control and browser/build-time variables:
+
+```bash
+cp .env.example .env
+```
+
+Set these values in `.env`:
+
+```dotenv
+NODE_ENV=development
+ERA_OIDC_ISSUER=https://YOUR_TENANT.REGION.auth0.com/
+ERA_OIDC_CLIENT_ID=your-auth0-application-client-id
+ERA_OIDC_CLIENT_SECRET=your-auth0-application-client-secret
+ERA_OIDC_REDIRECT_URI=http://localhost:5173/auth/oidc/callback
+ERA_SESSION_SECRET=replace-with-at-least-32-random-bytes
+ERA_PORTAL_ORIGIN=http://localhost:5173
 ERA_ENVIRONMENT=sandbox
 ```
 
-For Apple, generate the client-secret JWT using the Apple Developer team ID,
-key ID, and Sign in with Apple private key. Do not commit the key or paste
-secrets into source control or chat. The API accepts each provider's credentials
-independently. The older `ERA_OIDC_*` variables remain available for one
-additional generic OIDC provider using `/auth/oidc/callback`.
+Generate a session secret locally with `openssl rand -base64 48`. In
+production, use HTTPS and a deployment secret manager, set
+`NODE_ENV=production`, and use the exact production callback and portal origin
+registered in Auth0. Restart the API after changing `.env`. Auth0 client
+secrets and tokens are used only by the API.
 
-`ERA_PORTAL_ORIGIN` must exactly match the origin that serves the portal and
-proxies API requests; the browser uses same-origin requests. Set these values
-through the deployment secret manager or the local root `.env` file. The API
-development command loads that file, and Docker Compose passes the values
-through to the API container. Use the identity provider's policy to require MFA
-and appropriate sign-in controls; the portal does not implement MFA itself.
+The direct Google and Apple flows are optional alternatives. They use
+`ERA_GOOGLE_CLIENT_ID`, `ERA_GOOGLE_CLIENT_SECRET`,
+`ERA_GOOGLE_REDIRECT_URI` and the corresponding `ERA_APPLE_*` settings. Do not
+set these when Auth0 is the sole identity provider.
 
-Pending access requests are stored in `portal_signup_requests` for trusted
-administrator review. After verifying the request, use the normal merchant
-provisioning process to create the merchant and active membership, then mark
-the request `approved`; set it to `rejected` when declining it. For example,
-administrators can review pending rows with:
+The API status endpoint reports which providers are configured and the names of
+missing environment variables, never their values:
+
+```bash
+curl http://localhost:8080/auth/oidc/status
+```
+
+An enabled status means the local configuration is structurally complete; it
+does not prove that the Auth0 application, social connections, or MFA policy
+are configured correctly. Do not claim live sign-in works until an actual
+provider callback and authorized dashboard access have been tested.
+
+### Local development and diagnostics
+
+The example `.env` is for local development (`NODE_ENV=development`). This
+allows the localhost HTTP callback and non-Secure development cookie; the API
+container defaults to production mode unless `NODE_ENV` is explicitly set.
+Production must remain `NODE_ENV=production`. The Vite server proxies `/auth`
+and merchant API routes to `http://localhost:8080`, so browser requests and
+cookies remain same-origin at `http://localhost:5173`.
+
+Start the local dependencies, apply the schema, and run API and portal in
+separate terminals:
+
+```bash
+docker compose up -d postgres redis kafka
+npm run db:migrate
+npm run dev --workspace @era/api
+npm run dev --workspace @era/merchant-portal
+```
+
+Run the secret-safe diagnostic command:
+
+```bash
+npm run auth:doctor
+```
+
+It checks database connectivity, session configuration, OIDC provider fields
+and callback consistency, API health/status, required auth tables, active
+merchants, and active memberships. It prints no secret values and exits
+non-zero when a required check fails.
+
+### Signup, approval, and first-user provisioning
+
+**Sign in** is for a user whose verified email already has an active ERA
+membership. **Request access** authenticates the person and records a pending
+request only. Pending users do not receive a portal user, membership, session,
+or access to financial APIs. ERA does not create an administrator from a
+Google, Apple, or Auth0 login.
+
+For a local first user:
+
+1. Finish Auth0 setup and confirm `npm run auth:doctor` reports the Auth0
+   configuration, database, API, and active merchant as ready. Before the
+   first membership is provisioned, the doctor will correctly report that no
+   active membership exists yet.
+2. Sign in through **Request access** once. Verify the email with Auth0; the
+   access request remains pending.
+3. As the authorized local operator, confirm that the email is verified
+   (including in Auth0) and run the provisioning command below. The command
+   requires an explicit environment, an operator identity, a verified-email
+   confirmation, and `ERA_PORTAL_PROVISIONING_ENABLED=true`. It only accepts an
+   existing active merchant, uses an explicit role, rejects duplicate
+   memberships, marks a matching request approved, and records an audit event.
+   It does not create a portal identity or session.
+4. Sign in normally. ERA verifies the Auth0 email claim and active membership,
+   creates the user identity and session, then opens the dashboard.
+
+Example for a local sandbox merchant:
+
+```bash
+ERA_PORTAL_PROVISIONING_ENABLED=true \
+ERA_PORTAL_PROVISIONED_BY="operator@example.com" \
+npm run auth:provision-membership -- \
+  --merchant-id merchant_sandbox_1 \
+  --verified-email "you@example.com" \
+  --role owner \
+  --environment sandbox \
+  --confirm-verified-email
+```
+
+The sample merchant must already exist and be active; this command never
+creates merchants. Use only a trusted operator shell and turn the provisioning
+gate back off immediately afterward. Production provisioning requires
+`ERA_ENVIRONMENT=live`, matching `--environment live`, and the same explicit
+operator gate. The audit table is `portal_membership_provisioning_audit`.
+Supported roles are `owner`, `admin`, `developer`, `finance`, and `viewer`.
+
+The API checks active user, membership, and merchant status on each request and
+on merchant selection. Suspended or removed memberships cannot access
+merchant data. Portal roles never receive operational scopes. Browser
+permission checks are presentational; API authorization remains authoritative.
+Sessions use hashed random tokens, `HttpOnly`, `SameSite=Lax` cookies, `Secure`
+in production, origin-bound CSRF checks, eight-hour expiry, and server-side
+logout invalidation. Auth0's own SSO cookie may remain after ERA logout; this
+does not preserve the invalidated ERA session.
+
+Pending signup requests are available to trusted operators in
+`portal_signup_requests`:
 
 ```sql
 SELECT id, email, display_name, provider, created_at
@@ -115,49 +265,9 @@ WHERE status = 'pending'
 ORDER BY created_at;
 ```
 
-There is deliberately no unauthenticated approval endpoint or automatic
-membership creation. The portal's **Sign-in activity** page shows the current
-user's recent provider and access-request events. Audit events contain a
-keyed email hash rather than the raw email and never store tokens, codes, or
-client secrets.
-
-Set `ERA_ENVIRONMENT` explicitly to `sandbox` or `live` only when that accurately
-describes the deployment. Otherwise the UI shows that the environment has not
-been configured. The API does not infer a live/sandbox label from a payment
-status.
-
-For local development, the Vite server proxies API paths to `localhost:8080`.
-Use `http://localhost:5173/auth/oidc/google/callback` and
-`http://localhost:5173/auth/oidc/apple/callback` as local callback URLs.
-Plain HTTP is accepted only for localhost outside production.
-
-Apply the database schema before starting the API:
-
-```bash
-npm run db:migrate
-npm run dev --workspace @era/api
-npm run dev --workspace @era/merchant-portal
-```
-
-The membership table is `merchant_portal_memberships`. A trusted administrator
-must provision an active merchant and verified email before that person can
-sign in. For example, after creating the merchant through the normal merchant
-provisioning process:
-
-```sql
-INSERT INTO merchant_portal_memberships
-  (id, merchant_id, invited_email, role, status)
-VALUES
-  (gen_random_uuid(), 'merchant_123', 'owner@example.com', 'owner', 'active');
-```
-
-Supported roles are `owner`, `admin`, `developer`, `finance`, and `viewer`.
-Membership removal or suspension should be performed by an authorized
-administrator; there is not yet a portal-based invitation or team-management
-screen. The session endpoint returns the active merchant's effective scopes so
-the portal can hide unauthorized navigation and actions; API authorization
-remains authoritative. Portal users receive only merchant scopes for their
-active role, and operational scopes are never granted to portal sessions.
+Auth activity stores a keyed email hash rather than the raw email and never
+stores tokens, codes, or client secrets. API-key authentication remains
+available for server-to-server clients and is not used by browser code.
 
 ## Security boundaries
 

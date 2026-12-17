@@ -338,6 +338,17 @@ interface PortalSettings {
 type OidcProvider = "google" | "apple" | "custom";
 type OidcIntent = "login" | "signup";
 
+const OIDC_PROVIDER_ENVIRONMENT_VARIABLES: Record<OidcProvider, readonly string[]> = {
+  google: ["ERA_GOOGLE_CLIENT_ID", "ERA_GOOGLE_CLIENT_SECRET", "ERA_GOOGLE_REDIRECT_URI"],
+  apple: ["ERA_APPLE_CLIENT_ID", "ERA_APPLE_CLIENT_SECRET", "ERA_APPLE_REDIRECT_URI"],
+  custom: [
+    "ERA_OIDC_ISSUER",
+    "ERA_OIDC_CLIENT_ID",
+    "ERA_OIDC_CLIENT_SECRET",
+    "ERA_OIDC_REDIRECT_URI",
+  ],
+};
+
 interface OidcProviderSettings extends PortalSettings {
   provider: OidcProvider;
   issuer: URL;
@@ -374,9 +385,15 @@ const RATE_LIMIT_IP_MAX_REQUESTS = Number(
   process.env.API_RATE_LIMIT_PER_IP_PER_MINUTE ??
   Math.max(RATE_LIMIT_MAX_REQUESTS * 5, 600)
 );
+const AUTH_LOGIN_RATE_LIMIT = Number(process.env.ERA_AUTH_LOGIN_RATE_LIMIT_PER_MINUTE ?? 20);
+const AUTH_ACCESS_REQUEST_RATE_LIMIT = Number(
+  process.env.ERA_AUTH_ACCESS_REQUEST_RATE_LIMIT_PER_MINUTE ?? 5
+);
 if (
   !Number.isSafeInteger(RATE_LIMIT_MAX_REQUESTS) || RATE_LIMIT_MAX_REQUESTS < 1 ||
-  !Number.isSafeInteger(RATE_LIMIT_IP_MAX_REQUESTS) || RATE_LIMIT_IP_MAX_REQUESTS < 1
+  !Number.isSafeInteger(RATE_LIMIT_IP_MAX_REQUESTS) || RATE_LIMIT_IP_MAX_REQUESTS < 1 ||
+  !Number.isSafeInteger(AUTH_LOGIN_RATE_LIMIT) || AUTH_LOGIN_RATE_LIMIT < 1 ||
+  !Number.isSafeInteger(AUTH_ACCESS_REQUEST_RATE_LIMIT) || AUTH_ACCESS_REQUEST_RATE_LIMIT < 1
 ) {
   throw new Error("API rate limit settings must be positive integers");
 }
@@ -447,8 +464,8 @@ function getOidcProviderSettings(
           redirectUri: process.env.ERA_OIDC_REDIRECT_URI,
         };
   const credentials = [variables.clientId, variables.clientSecret, variables.redirectUri];
-  if (credentials.every((value) => !value)) return null;
-  if (credentials.some((value) => !value) || !variables.issuer) {
+  if (credentials.every((value) => !value?.trim())) return null;
+  if (credentials.some((value) => !value?.trim()) || !variables.issuer) {
     throw new Error(`All ${provider} OIDC settings must be configured together`);
   }
   if (!variables.issuer || !variables.clientId || !variables.clientSecret || !variables.redirectUri) {
@@ -491,12 +508,50 @@ function getOidcProviderSettings(
   };
 }
 
-function getOidcProviderStatus(): Record<OidcProvider, boolean> {
-  const settings = getPortalSettings();
+function getOidcProviderStatus() {
+  const missingSessionConfiguration = ["ERA_SESSION_SECRET", "ERA_PORTAL_ORIGIN"]
+    .filter((name) => !process.env[name]?.trim());
+  const missingProviderConfiguration = Object.fromEntries(
+    Object.entries(OIDC_PROVIDER_ENVIRONMENT_VARIABLES).map(([provider, names]) => [
+      provider,
+      names.filter((name) => !process.env[name]?.trim()),
+    ])
+  ) as Record<OidcProvider, string[]>;
+  const invalidConfiguration: string[] = [];
+  let portalSettings: PortalSettings | null = null;
+  if (missingSessionConfiguration.length === 0) {
+    try {
+      portalSettings = getPortalSettings();
+    } catch {
+      invalidConfiguration.push("session");
+    }
+  }
+
+  const providers: Record<OidcProvider, boolean> = {
+    google: false,
+    apple: false,
+    custom: false,
+  };
+  if (portalSettings) {
+    for (const provider of Object.keys(providers) as OidcProvider[]) {
+      if (missingProviderConfiguration[provider].length > 0) continue;
+      try {
+        providers[provider] = getOidcProviderSettings(provider, portalSettings) !== null;
+      } catch {
+        invalidConfiguration.push(provider);
+      }
+    }
+  }
+
   return {
-    google: getOidcProviderSettings("google", settings) !== null,
-    apple: getOidcProviderSettings("apple", settings) !== null,
-    custom: getOidcProviderSettings("custom", settings) !== null,
+    configured: portalSettings !== null && Object.values(providers).some(Boolean),
+    sessionConfigured: portalSettings !== null,
+    providers,
+    missingConfiguration: {
+      session: missingSessionConfiguration,
+      providers: missingProviderConfiguration,
+    },
+    invalidConfiguration,
   };
 }
 
@@ -1228,6 +1283,13 @@ async function rateLimitMiddleware(
   const apiKey = req.headers["x-api-key"];
   const buckets = [`era:rate:ip:${req.ip}`];
   const limits = [RATE_LIMIT_IP_MAX_REQUESTS];
+  const isOidcStart = /^\/auth\/oidc(?:\/[^/]+)?\/start$/.test(req.path);
+  const isOidcCallback = /^\/auth\/oidc(?:\/[^/]+)?\/callback$/.test(req.path);
+  if (isOidcStart || isOidcCallback) {
+    const isAccessRequest = isOidcStart && req.query.intent === "signup";
+    buckets.push(`era:rate:auth:${isAccessRequest ? "access-request" : "login"}:${req.ip}`);
+    limits.push(isAccessRequest ? AUTH_ACCESS_REQUEST_RATE_LIMIT : AUTH_LOGIN_RATE_LIMIT);
+  }
   if (typeof apiKey === "string") {
     buckets.push(`era:rate:key:${hashApiKey(apiKey)}`);
     limits.push(RATE_LIMIT_MAX_REQUESTS);
@@ -1246,7 +1308,7 @@ async function rateLimitMiddleware(
       RATE_LIMIT_WINDOW_MS
     ) as number[];
     const remaining = Math.min(...counts.map((count, index) => limits[index] - count));
-    res.setHeader("RateLimit-Limit", limits.length === 2 ? RATE_LIMIT_MAX_REQUESTS : RATE_LIMIT_IP_MAX_REQUESTS);
+    res.setHeader("RateLimit-Limit", Math.min(...limits));
     res.setHeader("RateLimit-Remaining", Math.max(0, remaining));
     if (counts.some((count, index) => count > limits[index])) {
       res.setHeader("Retry-After", Math.ceil(RATE_LIMIT_WINDOW_MS / 1000));
@@ -1263,8 +1325,7 @@ async function rateLimitMiddleware(
 
 app.get("/auth/oidc/status", handler(async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  const providers = getOidcProviderStatus();
-  res.json({ configured: Object.values(providers).some(Boolean), providers });
+  res.json(getOidcProviderStatus());
 }));
 
 async function startOidcLogin(provider: OidcProvider, req: Request, res: Response): Promise<void> {
@@ -1462,7 +1523,7 @@ async function completeOidcLogin(provider: OidcProvider, req: Request, res: Resp
       reasonCode: "provider_response_invalid",
       requestId: getRequestId(req),
     });
-    res.redirect(303, "/login?error=verified_email_required");
+    res.redirect(303, "/login?error=sign_in_failed");
     return;
   }
 

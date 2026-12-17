@@ -34,7 +34,23 @@ async function main() {
     assert.equal((await second.json()).error, "rate_limit_exceeded");
     assert.equal(second.headers.get("retry-after"), "60");
 
-    console.log("PASS: per-key rate limit");
+    const loginStartUrl = url.replace("/payments/initiate", "/auth/oidc/custom/start");
+    const firstLoginStart = await fetch(loginStartUrl);
+    assert.equal(firstLoginStart.status, 503);
+    await firstLoginStart.arrayBuffer();
+    const limitedLoginStart = await fetch(loginStartUrl);
+    assert.equal(limitedLoginStart.status, 429);
+    assert.equal((await limitedLoginStart.json()).error, "rate_limit_exceeded");
+
+    const accessRequestUrl = `${loginStartUrl}?intent=signup`;
+    const firstAccessRequest = await fetch(accessRequestUrl);
+    assert.equal(firstAccessRequest.status, 503);
+    await firstAccessRequest.arrayBuffer();
+    const limitedAccessRequest = await fetch(accessRequestUrl);
+    assert.equal(limitedAccessRequest.status, 429);
+    assert.equal((await limitedAccessRequest.json()).error, "rate_limit_exceeded");
+
+    console.log("PASS: API-key, login, and access-request rate limits");
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => {

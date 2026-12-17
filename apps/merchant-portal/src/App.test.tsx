@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
 afterEach(() => {
+  cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -579,10 +580,68 @@ describe("merchant portal overview", () => {
     const googleButton = await screen.findByRole("button", { name: /Continue with Google \(Gmail\)/ });
     await waitFor(() => expect(googleButton).toBeEnabled());
     expect(screen.getByRole("button", { name: /Continue with Apple/ })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "New to ERA? Request access" }));
+    fireEvent.click(screen.getByRole("button", { name: "Request access" }));
 
     expect(screen.getByRole("heading", { name: /Request access to ERA/ })).toBeInTheDocument();
-    expect(screen.getByText(/An ERA administrator must approve your merchant access/)).toBeInTheDocument();
+    expect(screen.getByText(/An administrator must approve your merchant access/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Request access with Google \(Gmail\)/ })).toBeEnabled();
+  });
+
+  it("hides unconfigured providers and explains why login and access requests are unavailable", async () => {
+    let configured = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({ error: "unauthorized" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (path === "/auth/oidc/status") {
+        return new Response(JSON.stringify({
+          configured,
+          sessionConfigured: configured,
+          providers: { google: false, apple: false, custom: configured },
+          missingConfiguration: {
+            session: configured ? [] : ["ERA_SESSION_SECRET", "ERA_PORTAL_ORIGIN"],
+            providers: {
+              google: ["ERA_GOOGLE_CLIENT_ID", "ERA_GOOGLE_CLIENT_SECRET", "ERA_GOOGLE_REDIRECT_URI"],
+              apple: ["ERA_APPLE_CLIENT_ID", "ERA_APPLE_CLIENT_SECRET", "ERA_APPLE_REDIRECT_URI"],
+              custom: configured ? [] : [
+                "ERA_OIDC_ISSUER",
+                "ERA_OIDC_CLIENT_ID",
+                "ERA_OIDC_CLIENT_SECRET",
+                "ERA_OIDC_REDIRECT_URI"
+              ]
+            }
+          },
+          invalidConfiguration: []
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/login"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByText("Secure sign-in is not available yet.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Continue with Google/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Continue with Apple/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Continue with secure sign-in/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Request access" }));
+    expect(screen.getByRole("heading", { name: /Request access to ERA/ })).toBeInTheDocument();
+    expect(screen.getByText(/Access requests remain unavailable until then/)).toBeInTheDocument();
+
+    configured = true;
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByRole("button", { name: /Continue to request access/ })).toBeEnabled();
   });
 });

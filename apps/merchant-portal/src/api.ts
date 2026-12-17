@@ -18,11 +18,17 @@ export interface PortalSession {
 
 export interface PortalAuthStatus {
   configured: boolean;
+  sessionConfigured: boolean;
   providers: {
     google: boolean;
     apple: boolean;
     custom: boolean;
   };
+  missingConfiguration: {
+    session: string[];
+    providers: Record<PortalAuthProvider, string[]>;
+  };
+  invalidConfiguration: string[];
 }
 
 export type PortalAuthProvider = keyof PortalAuthStatus["providers"];

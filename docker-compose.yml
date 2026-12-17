@@ -17,10 +17,12 @@ services:
       migrate:
         condition: service_completed_successfully
     environment:
-      - NODE_ENV=production
+      - NODE_ENV=${NODE_ENV:-production}
       - PORT=8080
       - API_RATE_LIMIT_PER_MINUTE=${API_RATE_LIMIT_PER_MINUTE:-120}
       - API_RATE_LIMIT_PER_IP_PER_MINUTE=${API_RATE_LIMIT_PER_IP_PER_MINUTE:-600}
+      - ERA_AUTH_LOGIN_RATE_LIMIT_PER_MINUTE=${ERA_AUTH_LOGIN_RATE_LIMIT_PER_MINUTE:-20}
+      - ERA_AUTH_ACCESS_REQUEST_RATE_LIMIT_PER_MINUTE=${ERA_AUTH_ACCESS_REQUEST_RATE_LIMIT_PER_MINUTE:-5}
       - DATABASE_URL=postgres://era:era@postgres:5432/era
       - REDIS_URL=redis://redis:6379
       - KAFKA_BROKERS=kafka:9092
