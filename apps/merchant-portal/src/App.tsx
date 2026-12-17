@@ -14,11 +14,14 @@ import {
   Navigate,
   Route,
   Routes,
+  useLocation,
 } from "react-router-dom";
 import { ApiError, portalApi, type ApiScope, type PortalAuthProvider } from "./api";
 import { SessionContext, usePortalSession } from "./session-context";
 import { formatMinorUnits } from "./format";
 import AppLayout from "./components/layout/AppLayout";
+import DemoPortal from "./DemoPortal";
+import AdminDemoPortal from "./AdminDemoPortal";
 import { Card, CardHeader } from "./components/ui/Card";
 import { PageHeader } from "./components/ui/PageHeader";
 import { StatusBadge } from "./components/ui/StatusBadge";
@@ -45,11 +48,22 @@ function FeatureLoading() {
 }
 
 function App() {
+  const location = useLocation();
+  const isDemoPath = location.pathname === "/demo" || location.pathname.startsWith("/demo/");
+  const isAdminDemoPath = location.pathname === "/admin-demo" || location.pathname.startsWith("/admin-demo/");
   const sessionQuery = useQuery({
     queryKey: ["portal-session"],
     queryFn: portalApi.getSession,
-    retry: false
+    retry: false,
+    enabled: !isDemoPath && !isAdminDemoPath,
   });
+
+  if (isAdminDemoPath) {
+    return import.meta.env.DEV ? <AdminDemoPortal /> : <Navigate to="/login" replace />;
+  }
+  if (isDemoPath) {
+    return import.meta.env.DEV ? <DemoPortal /> : <Navigate to="/login" replace />;
+  }
 
   if (sessionQuery.isPending) {
     return (
@@ -290,6 +304,15 @@ function LoginPage() {
           <ShieldCheck size={15} />
           ERA verifies merchant membership after identity verification
         </div>
+        {import.meta.env.DEV && (
+          <div className="demo-preview-offer">
+            <p>Preview either workspace with fictional data. Nothing is sent to ERA.</p>
+            <div className="demo-preview-links">
+              <Link className="button button-secondary" to="/demo">Open user demo</Link>
+              <Link className="button button-secondary" to="/admin-demo">Open admin demo</Link>
+            </div>
+          </div>
+        )}
       </div>
       <div className="login-aside">
         <div className="aside-glow" />
