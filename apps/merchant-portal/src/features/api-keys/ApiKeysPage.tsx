@@ -6,6 +6,8 @@ import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { portalApi, type ApiScope, type IssuedApiKey } from "../../api";
 import { usePortalSession } from "../../session-context";
+import { PageHeader } from "../../components/ui/PageHeader";
+import { StatusBadge } from "../../components/ui/StatusBadge";
 
 const availableScopes = [
   "payments:read",
@@ -131,16 +133,14 @@ export default function ApiKeysPage() {
 
   return (
     <div className="page-wrap">
-      <div className="eyebrow">DEVELOPER</div>
-      <div className="feature-heading">
-        <div>
-          <h1>API keys</h1>
-          <p className="page-subtitle">Create and manage credentials for server-to-server integrations.</p>
-        </div>
-        {canWrite && <button className="button button-primary" onClick={() => setFormOpen((open) => !open)}>
+      <PageHeader
+        eyebrow="DEVELOPER"
+        title="API keys"
+        description="Create and manage credentials for server-to-server integrations."
+        actions={canWrite ? <button className="button button-primary" onClick={() => setFormOpen((open) => !open)}>
           <Plus size={16} /> Create API key
-        </button>}
-      </div>
+        </button> : undefined}
+      />
 
       <div className="notice notice-info key-security-note">
         <div className="notice-icon"><Shield size={17} /></div>
@@ -190,7 +190,7 @@ export default function ApiKeysPage() {
                     <td><strong>{key.name}</strong><small>Created {formatDate(key.created_at)}</small></td>
                     <td><code>{key.key_prefix}…</code></td>
                     <td><span className="scope-count">{key.scopes.length} permissions</span></td>
-                    <td><span className={`status-pill status-${key.status}`}>{key.status}</span></td>
+                    <td><StatusBadge status={key.status} /></td>
                     <td>{formatDate(key.last_used_at)}</td>
                     <td className="row-actions">
                       {canWrite && key.status === "active" && <>
@@ -221,7 +221,7 @@ export default function ApiKeysPage() {
               <thead><tr><th>Action</th><th>Actor</th><th>Credential</th><th>Time</th><th>Request</th></tr></thead>
               <tbody>{auditQuery.data.map((event) => (
                 <tr key={event.id}>
-                  <td><span className={`status-pill status-${event.action}`}>{event.action}</span></td>
+                  <td><StatusBadge status={event.action} /></td>
                   <td>{event.actor_user_id ? "Portal user" : "API credential"}</td>
                   <td><code>{event.api_key_id.slice(0, 8)}…</code></td>
                   <td>{formatDate(event.created_at)}</td>

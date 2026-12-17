@@ -1,0 +1,163 @@
+.era-page-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  margin: 0 0 24px;
+}
+.era-eyebrow {
+  margin: 0 0 8px;
+  color: var(--era-neutral-700);
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 800;
+  letter-spacing: 1.4px;
+}
+.era-page-header h1 {
+  margin: 0;
+  color: var(--era-primary-900);
+  font-size: 30px;
+  line-height: 1.16;
+  letter-spacing: -1.1px;
+  font-weight: 720;
+}
+.era-page-description {
+  margin: 8px 0 0;
+  color: var(--era-neutral-700);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.era-page-actions { flex: 0 0 auto; }
+.era-meta-control {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 11px;
+  border: 1px solid var(--era-border);
+  border-radius: var(--era-radius-sm);
+  background: #fff;
+  color: #5d6c64;
+  font-size: 12px;
+  font-weight: 650;
+}
+.era-card {
+  border: 1px solid var(--era-border);
+  border-radius: var(--era-radius-md);
+  background: #fff;
+  box-shadow: var(--era-shadow-card);
+}
+.era-card-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--era-border);
+}
+.era-card-header h2 {
+  margin: 0;
+  color: var(--era-neutral-950);
+  font-size: 15px;
+  line-height: 1.35;
+  font-weight: 700;
+}
+.era-card-header p {
+  margin: 5px 0 0;
+  color: var(--era-neutral-700);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.era-card-actions { flex: 0 0 auto; }
+.era-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 26px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 750;
+  text-transform: capitalize;
+  white-space: nowrap;
+}
+.era-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.era-status-success { background: #edf7f1; color: #1b7650; }
+.era-status-warning { background: #fff6e7; color: #9a681d; }
+.era-status-error { background: #fff0ee; color: #a33c35; }
+.era-status-neutral { background: #f1f3f2; color: #66736d; }
+.era-button {
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-radius: var(--era-radius-sm);
+  border: 1px solid transparent;
+  font-size: 12px;
+  line-height: 1;
+  font-weight: 750;
+  transition: border-color 160ms ease, background 160ms ease, color 160ms ease;
+}
+.era-button-primary { background: var(--era-primary-700); color: #fff; }
+.era-button-primary:hover { background: #12583e; }
+.era-button-secondary { border-color: var(--era-border); background: #fff; color: #40544a; }
+.era-button-secondary:hover { border-color: #b9ccc2; background: #f7faf8; }
+.era-button-danger { background: var(--era-error); color: #fff; }
+.era-state {
+  min-height: 180px;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 8px;
+  padding: 28px;
+  text-align: center;
+  color: var(--era-neutral-700);
+}
+.era-state-icon {
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: #edf4f0;
+  color: var(--era-primary-700);
+}
+.era-state strong { color: var(--era-neutral-950); font-size: 14px; }
+.era-state p { max-width: 460px; margin: 0; font-size: 12px; line-height: 1.55; }
+.era-state-error .era-state-icon { background: #fff0ee; color: var(--era-error); }
+.era-loading { position: relative; }
+.era-loading-spinner {
+  width: 28px;
+  height: 28px;
+  border: 3px solid #dde7e1;
+  border-top-color: var(--era-primary-700);
+  border-radius: 50%;
+  animation: era-spin 800ms linear infinite;
+}
+@keyframes era-spin { to { transform: rotate(360deg); } }
+.era-skeleton-line {
+  width: 180px;
+  height: 10px;
+  border-radius: 999px;
+  background: #edf1ef;
+  animation: era-pulse 1.4s ease-in-out infinite;
+}
+.era-skeleton-short { width: 120px; margin-top: 2px; }
+.era-state-label { position: absolute; bottom: 18px; font-size: 11px; }
+@keyframes era-pulse { 50% { opacity: .45; } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

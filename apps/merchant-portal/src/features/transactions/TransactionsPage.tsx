@@ -3,16 +3,14 @@ import { Search } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { portalApi, type TransactionListFilters, type TransactionStatus } from "../../api";
+import { PageHeader } from "../../components/ui/PageHeader";
+import { StatusBadge } from "../../components/ui/StatusBadge";
+import { formatMinorUnits } from "../../format";
 
 const statuses: TransactionStatus[] = [
   "pending", "authorized", "captured", "settled", "failed",
   "refunded", "partially_refunded", "chargebacked", "cancelled"
 ];
-
-export function formatMinorUnits(value: string): string {
-  if (!/^-?\d+$/.test(value)) return "Unavailable";
-  return BigInt(value).toLocaleString();
-}
 
 function formatDate(value: string): string {
   const date = new Date(value);
@@ -54,10 +52,11 @@ export default function TransactionsPage() {
 
   return (
     <div className="page-wrap">
-      <div className="eyebrow">WORKSPACE</div>
-      <div className="feature-heading">
-        <div><h1>Transactions</h1><p className="page-subtitle">Search and inspect merchant-owned payment records.</p></div>
-      </div>
+      <PageHeader
+        eyebrow="WORKSPACE"
+        title="Transactions"
+        description="Search and inspect merchant-owned payment records."
+      />
       <form className="filter-panel" onSubmit={applyFilters}>
         <label className="filter-search">
           <Search size={16} />
@@ -84,7 +83,7 @@ export default function TransactionsPage() {
               <tbody>{transactionsQuery.data.transactions.map((transaction) => (
                 <tr key={transaction.id}>
                   <td><Link className="transaction-reference" to={`/transactions/${encodeURIComponent(transaction.id)}`}>{transaction.id}</Link><small>{transaction.providerReference ? `Provider ref: ${transaction.providerReference}` : "Provider reference unavailable"}</small></td>
-                  <td><span className={`status-pill status-${transaction.status}`}>{transaction.status.replaceAll("_", " ")}</span></td>
+                  <td><StatusBadge status={transaction.status} /></td>
                   <td><strong>{formatMinorUnits(transaction.amountMinor)} {transaction.currency}</strong><small>minor units</small></td>
                   <td><span className="method-name">{transaction.paymentMethod.replaceAll("_", " ")}</span><small>{transaction.provider}</small></td>
                   <td>{formatDate(transaction.createdAt)}</td>

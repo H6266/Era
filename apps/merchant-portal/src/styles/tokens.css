@@ -1,0 +1,15 @@
+:root {
+  --era-primary-900: #103b2e;
+  --era-primary-700: #176b4d;
+  --era-primary-600: #27845f;
+  --era-neutral-950: #17251f;
+  --era-neutral-700: #748078;
+  --era-border: #e7ece9;
+  --era-bg: #f7f9f8;
+  --era-success: #198754;
+  --era-warning: #b7791f;
+  --era-error: #c2413b;
+  --era-radius-sm: 8px;
+  --era-radius-md: 12px;
+  --era-shadow-card: 0 1px 2px rgba(16, 59, 46, 0.04), 0 8px 24px rgba(16, 59, 46, 0.04);
+}

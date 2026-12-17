@@ -6,6 +6,8 @@ import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { portalApi, type WebhookEndpoint } from "../../api";
 import { usePortalSession } from "../../session-context";
+import { PageHeader } from "../../components/ui/PageHeader";
+import { StatusBadge } from "../../components/ui/StatusBadge";
 
 const webhookEvents = [
   "payment.authorized",
@@ -103,16 +105,14 @@ export default function WebhooksPage() {
 
   return (
     <div className="page-wrap">
-      <div className="eyebrow">DEVELOPER</div>
-      <div className="feature-heading">
-        <div>
-          <h1>Webhooks</h1>
-          <p className="page-subtitle">Configure event destinations and monitor real delivery attempts.</p>
-        </div>
-        {canWrite && <button className="button button-primary" onClick={() => setFormOpen((open) => !open)}>
+      <PageHeader
+        eyebrow="DEVELOPER"
+        title="Webhooks"
+        description="Configure event destinations and monitor real delivery attempts."
+        actions={canWrite ? <button className="button button-primary" onClick={() => setFormOpen((open) => !open)}>
           <Plus size={16} /> Add endpoint
-        </button>}
-      </div>
+        </button> : undefined}
+      />
 
       <div className="notice notice-info key-security-note">
         <div className="notice-icon"><Shield size={17} /></div>
@@ -160,7 +160,7 @@ export default function WebhooksPage() {
                 <button className="endpoint-main" onClick={() => setSelectedEndpointId(endpoint.id)} aria-expanded={selectedEndpointId === endpoint.id}>
                   <span className="endpoint-icon"><Webhook size={17} /></span>
                   <span className="endpoint-info"><strong>{endpoint.url}</strong><small>{endpoint.events.length} event types · Updated {formatDate(endpoint.updatedAt)}</small></span>
-                  <span className={`status-pill ${endpoint.active ? "status-active" : "status-paused"}`}>{endpoint.active ? "active" : "paused"}</span>
+                  <StatusBadge status={endpoint.active ? "active" : "paused"} />
                 </button>
                 {canWrite && <div className="endpoint-actions">
                   <button className="text-action" disabled={updateMutation.isPending} onClick={() => updateMutation.mutate({ id: endpoint.id, active: !endpoint.active })}>{endpoint.active ? "Pause" : "Resume"}</button>
@@ -187,7 +187,7 @@ export default function WebhooksPage() {
                 <tbody>{deliveriesQuery.data.map((delivery) => (
                   <tr key={delivery.id}>
                     <td><strong>{delivery.eventType}</strong><small>{delivery.id.slice(0, 12)}{delivery.replayOfId ? " · replay" : ""}</small></td>
-                    <td><span className={`status-pill status-${delivery.status}`}>{delivery.status}</span></td>
+                    <td><StatusBadge status={delivery.status} /></td>
                     <td>{delivery.attempts}</td>
                     <td>{delivery.responseCode ?? "—"}</td>
                     <td>{formatDate(delivery.createdAt)}</td>

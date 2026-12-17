@@ -3,7 +3,9 @@ import { CircleHelp, Plus } from "lucide-react";
 import { useState } from "react";
 import { portalApi } from "../../api";
 import { usePortalSession } from "../../session-context";
-import { formatMinorUnits } from "../transactions/TransactionsPage";
+import { formatMinorUnits } from "../../format";
+import { PageHeader } from "../../components/ui/PageHeader";
+import { StatusBadge } from "../../components/ui/StatusBadge";
 
 function formatDate(value: string): string {
   const date = new Date(value);
@@ -52,11 +54,12 @@ export default function DisputesPage() {
 
   return (
     <div className="page-wrap">
-      <div className="eyebrow">WORKSPACE</div>
-      <div className="feature-heading">
-        <div><h1>Disputes</h1><p className="page-subtitle">Review and act on merchant chargeback records.</p></div>
-        {canWrite && <button className="button button-primary" onClick={() => setFormOpen((open) => !open)}><Plus size={16} /> Record dispute</button>}
-      </div>
+      <PageHeader
+        eyebrow="WORKSPACE"
+        title="Disputes"
+        description="Review and act on merchant chargeback records."
+        actions={canWrite ? <button className="button button-primary" onClick={() => setFormOpen((open) => !open)}><Plus size={16} /> Record dispute</button> : undefined}
+      />
       <div className="notice notice-info refund-note">
         <div className="notice-icon"><CircleHelp size={17} /></div>
         <div><strong>Dispute outcomes require evidence</strong><p>ERA creates and tracks chargebacks; external provider deadlines and evidence requirements must be reconciled before financial resolution.</p></div>
@@ -98,7 +101,7 @@ export default function DisputesPage() {
             {disputesQuery.data.map((chargeback) => (
               <tr key={chargeback.id}>
                 <td><code>{chargeback.id}</code></td>
-                <td><span className={`status-pill status-${chargeback.status}`}>{chargeback.status}</span></td>
+                <td><StatusBadge status={chargeback.status} /></td>
                 <td><strong>{formatMinorUnits(chargeback.amountMinor)} {chargeback.currency}</strong><small>minor units</small></td>
                 <td>{chargeback.reason.replaceAll("_", " ")}</td>
                 <td><code>{chargeback.transactionId}</code></td>

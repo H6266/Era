@@ -331,3 +331,7 @@ supporting API and merchant scopes exist.
 Operations Centre access remains blocked on a separate staff identity and
 authorization model. This workstream does not change the production-readiness
 status above.
+The portal frontend now uses shared layout and design-system components, scoped
+navigation, semantic accessible page structure, responsive mobile navigation,
+readable financial tables, route-level code splitting, and consistent status
+and state components.

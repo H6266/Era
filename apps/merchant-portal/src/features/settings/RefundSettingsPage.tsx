@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { useForm } from "react-hook-form";
 import { ApiError, portalApi, type RefundPolicy } from "../../api";
 import { usePortalSession } from "../../session-context";
+import { PageHeader } from "../../components/ui/PageHeader";
 
 interface PolicyFormValues {
   maxRefundPercentage: number;
@@ -105,10 +106,7 @@ export default function RefundSettingsPage() {
 
   return (
     <div className="page-wrap">
-      <div className="eyebrow">SETTINGS</div>
-      <div className="feature-heading">
-        <div><h1>Refund settings</h1><p className="page-subtitle">Configure the merchant policy enforced by ERA at refund time.</p></div>
-      </div>
+      <PageHeader eyebrow="SETTINGS" title="Refund settings" description="Configure the merchant policy enforced by ERA at refund time." />
       <div className="notice notice-info refund-note">
         <div className="notice-icon"><ShieldCheck size={17} /></div>
         <div><strong>ERA remains the source of truth</strong><p>The portal does not bypass provider or ledger safeguards. Leave the absolute cap blank if no additional minor-unit maximum is required.</p></div>

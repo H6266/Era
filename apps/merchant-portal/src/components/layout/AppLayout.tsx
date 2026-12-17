@@ -1,0 +1,199 @@
+import {
+  Activity,
+  ArrowDownLeft,
+  ArrowLeftRight,
+  ChevronDown,
+  CircleHelp,
+  Code2,
+  CreditCard,
+  KeyRound,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Settings,
+  ShieldCheck,
+  Webhook,
+  X,
+  type LucideIcon
+} from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { portalApi, type ApiScope } from "../../api";
+import { usePortalSession } from "../../session-context";
+
+export type NavigationItem = {
+  label: string;
+  to: string;
+  icon: LucideIcon;
+  scope: ApiScope;
+};
+
+export const primaryNavigation: NavigationItem[] = [
+  { label: "Overview", to: "/", icon: LayoutDashboard, scope: "payments:read" },
+  { label: "Transactions", to: "/transactions", icon: CreditCard, scope: "payments:read" },
+  { label: "Refunds", to: "/refunds", icon: ArrowDownLeft, scope: "refunds:read" },
+  { label: "Transfers", to: "/transfers", icon: ArrowLeftRight, scope: "transfers:read" },
+  { label: "Settlements", to: "/settlements", icon: Activity, scope: "settlements:read" },
+  { label: "Reconciliation", to: "/reconciliation", icon: ShieldCheck, scope: "reconciliation:read" },
+  { label: "Disputes", to: "/disputes", icon: CircleHelp, scope: "chargebacks:write" }
+];
+
+export default function AppLayout(): ReactNode {
+  const session = usePortalSession();
+  const [mobileOpen, setMobileOpen] = useState(false);
+  const [merchantMenuOpen, setMerchantMenuOpen] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [merchantSwitchError, setMerchantSwitchError] = useState<string | null>(null);
+  const navigate = useNavigate();
+  const location = useLocation();
+  const merchant = session.memberships.find((item) => item.merchantId === session.selectedMerchantId);
+  const canReadApiKeys = session.scopes.includes("api_keys:read");
+  const canReadWebhooks = session.scopes.includes("webhooks:read");
+  const canReadPolicies = session.scopes.includes("policies:read") || session.scopes.includes("policies:write");
+  const currentPage = [
+    ...primaryNavigation,
+    { label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope },
+    { label: "API keys", to: "/api-keys", icon: KeyRound, scope: "api_keys:read" as ApiScope },
+    { label: "Developer tools", to: "/developer", icon: Code2, scope: "api_keys:read" as ApiScope },
+    { label: "Settings", to: "/settings", icon: Settings, scope: "policies:read" as ApiScope }
+  ].find((item) => item.to === location.pathname)?.label ?? "Workspace";
+
+  async function handleLogout() {
+    try {
+      await portalApi.logout(session.csrfToken);
+      navigate("/login", { replace: true });
+      window.location.reload();
+    } catch (error) {
+      setLogoutError(error instanceof Error ? error.message : "Sign-out failed");
+    }
+  }
+
+  return (
+    <div className="portal-shell">
+      {mobileOpen && (
+        <button
+          className="mobile-backdrop"
+          aria-label="Close navigation"
+          onClick={() => setMobileOpen(false)}
+        />
+      )}
+      <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`} aria-label="ERA Merchant Portal">
+        <div className="sidebar-brand">
+          <div className="brand-mark" aria-hidden="true">E</div>
+          <span>ERA</span>
+          <span className="brand-label">MERCHANT</span>
+          <button className="mobile-close" aria-label="Close navigation" onClick={() => setMobileOpen(false)}>
+            <X size={18} />
+          </button>
+        </div>
+        <div className="merchant-switcher-wrap">
+          <button
+            className="merchant-switcher"
+            onClick={() => setMerchantMenuOpen((open) => !open)}
+            aria-expanded={merchantMenuOpen}
+            aria-haspopup="menu"
+          >
+            <span className="merchant-avatar" aria-hidden="true">{merchant?.merchantName.slice(0, 1).toUpperCase() ?? "M"}</span>
+            <span className="merchant-switcher-text">
+              <strong>{merchant?.merchantName ?? "Your business"}</strong>
+              <small>Merchant account</small>
+            </span>
+            <ChevronDown size={16} aria-hidden="true" />
+          </button>
+          {merchantMenuOpen && session.memberships.length > 1 && (
+            <div className="merchant-menu" role="menu">
+              {session.memberships.map((membership) => (
+                <button
+                  key={membership.merchantId}
+                  role="menuitem"
+                  onClick={async () => {
+                    try {
+                      await portalApi.selectMerchant(membership.merchantId, session.csrfToken);
+                      window.location.reload();
+                    } catch (error) {
+                      setMerchantSwitchError(error instanceof Error ? error.message : "Merchant selection failed");
+                    }
+                  }}
+                >
+                  {membership.merchantName}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <nav className="main-nav" aria-label="Main navigation">
+          <div className="nav-section-label">WORKSPACE</div>
+          {primaryNavigation.filter((item) => session.scopes.includes(item.scope)).map(({ label, to, icon: Icon }) => (
+            <NavLink
+              key={to}
+              to={to}
+              end={to === "/"}
+              className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`}
+              onClick={() => setMobileOpen(false)}
+            >
+              <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
+              <span>{label}</span>
+            </NavLink>
+          ))}
+          {(canReadApiKeys || canReadWebhooks) && <div className="nav-section-label nav-section-spaced">DEVELOPER</div>}
+          {canReadWebhooks && (
+            <NavLink to="/webhooks" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+              <Webhook size={17} strokeWidth={1.8} aria-hidden="true" /><span>Webhooks</span>
+            </NavLink>
+          )}
+          {(canReadApiKeys || canReadWebhooks) && (
+            <NavLink to="/developer" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+              <Code2 size={17} strokeWidth={1.8} aria-hidden="true" /><span>Developer tools</span>
+            </NavLink>
+          )}
+          {canReadApiKeys && (
+            <NavLink to="/api-keys" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+              <KeyRound size={17} strokeWidth={1.8} aria-hidden="true" /><span>API keys</span>
+            </NavLink>
+          )}
+        </nav>
+        <div className="sidebar-bottom">
+          {canReadPolicies && (
+            <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+              <Settings size={17} strokeWidth={1.8} aria-hidden="true" /><span>Settings</span>
+            </NavLink>
+          )}
+          <div className="sidebar-divider" />
+          <div className="profile-row">
+            <div className="profile-avatar" aria-hidden="true">{session.user.displayName.slice(0, 1).toUpperCase()}</div>
+            <div className="profile-info"><strong>{session.user.displayName}</strong><small>{session.user.email}</small></div>
+            <button className="icon-button" title="Sign out" aria-label="Sign out" onClick={() => void handleLogout()}>
+              <LogOut size={16} />
+            </button>
+          </div>
+        </div>
+      </aside>
+      <main className="main-area">
+        <header className="topbar">
+          <button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileOpen(true)}>
+            <Menu size={20} />
+          </button>
+          <nav className="breadcrumb" aria-label="Breadcrumb">
+            <span>Merchant Portal</span>
+            <span className="breadcrumb-separator" aria-hidden="true">/</span>
+            <strong>{currentPage}</strong>
+          </nav>
+          <div className="topbar-right">
+            <span className={`environment-badge environment-${session.environment}`}>
+              {session.environment !== "unknown" && <span aria-hidden="true" />}
+              {session.environment === "unknown" ? "ENVIRONMENT NOT SET" : session.environment.toUpperCase()}
+            </span>
+            <div className="topbar-avatar" aria-label={session.user.displayName}>
+              {session.user.displayName.slice(0, 1).toUpperCase()}
+            </div>
+          </div>
+        </header>
+        <div className="page-content">
+          {logoutError && <div className="notice notice-error page-alert" role="alert">{logoutError}</div>}
+          {merchantSwitchError && <div className="notice notice-error page-alert" role="alert">{merchantSwitchError}</div>}
+          <Outlet />
+        </div>
+      </main>
+    </div>
+  );
+}

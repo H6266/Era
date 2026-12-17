@@ -2,7 +2,9 @@ import { useQuery } from "@tanstack/react-query";
 import { Activity, ArrowLeft, CalendarClock, ExternalLink } from "lucide-react";
 import { Link, useParams } from "react-router-dom";
 import { portalApi } from "../../api";
-import { formatMinorUnits } from "../transactions/TransactionsPage";
+import { formatMinorUnits } from "../../format";
+import { PageHeader } from "../../components/ui/PageHeader";
+import { StatusBadge } from "../../components/ui/StatusBadge";
 
 function formatDate(value: string | undefined): string {
   if (!value) return "Not recorded";
@@ -37,7 +39,7 @@ export default function SettlementsPage() {
         <div className="eyebrow">FINANCIAL RECORD</div>
         <div className="feature-heading">
           <div><h1>Settlement batch</h1><p className="page-subtitle"><code>{id}</code></p></div>
-          {settlement && <span className={`status-pill status-${settlement.status}`}>{settlement.status}</span>}
+          {settlement && <StatusBadge status={settlement.status} />}
         </div>
         {detailQuery.isPending && <div className="table-state">Loading settlement record…</div>}
         {detailQuery.isError && <div className="notice notice-error" role="alert">{detailQuery.error.message}</div>}
@@ -66,8 +68,7 @@ export default function SettlementsPage() {
 
   return (
     <div className="page-wrap">
-      <div className="eyebrow">WORKSPACE</div>
-      <div className="feature-heading"><div><h1>Settlements</h1><p className="page-subtitle">Merchant-scoped settlement batches recorded by ERA.</p></div></div>
+      <PageHeader eyebrow="WORKSPACE" title="Settlements" description="Merchant-scoped settlement batches recorded by ERA." />
       <div className="notice notice-info refund-note">
         <div className="notice-icon"><CalendarClock size={17} /></div>
         <div><strong>Settlement records are not payout receipts</strong><p>ERA currently provides batch status and totals, not verified external bank or Mobile Money payout confirmation.</p></div>
@@ -84,7 +85,7 @@ export default function SettlementsPage() {
               <tbody>{listQuery.data.map((settlement) => (
                 <tr key={settlement.id}>
                   <td><Link className="transaction-reference" to={`/settlements/${encodeURIComponent(settlement.id)}`}>{settlement.id}</Link><small>{formatBatchType(settlement.settlementType)}</small></td>
-                  <td><span className={`status-pill status-${settlement.status}`}>{settlement.status}</span></td>
+                  <td><StatusBadge status={settlement.status} /></td>
                   <td><strong>{formatMinorUnits(settlement.totalAmountMinor)} {settlement.currency}</strong><small>minor units</small></td>
                   <td>{settlement.transactionCount}</td>
                   <td>{formatDate(settlement.scheduleAt)}</td>

@@ -27,6 +27,18 @@ merchant application.
 The portal is a product foundation, not a production-ready dashboard. Features
 remain unavailable until their APIs return authoritative, merchant-scoped data.
 
+## Frontend architecture and redesign
+
+The portal uses a shared application layout with a fixed desktop sidebar,
+responsive mobile drawer, sticky top navigation, merchant switcher, scoped
+navigation, and page-level permission guards. Shared components provide page
+headers, cards, status badges, loading, empty, error, and button states.
+
+Feature routes are loaded lazily so the overview and shared layout do not need
+to download every feature bundle at startup. The visual system uses restrained
+forest-green tokens, white and light-neutral surfaces, readable table typography,
+visible keyboard focus, consistent status semantics, and reduced-motion support.
+
 The overview amounts are exact minor-unit strings from the API and are grouped
 by currency. Captured totals are derived from ERA ledger entries; they are not
 available balances, net settlement obligations, or confirmation of a payout.

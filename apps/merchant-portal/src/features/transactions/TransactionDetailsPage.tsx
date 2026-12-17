@@ -4,7 +4,8 @@ import { useRef, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
 import { ApiError, portalApi } from "../../api";
 import { usePortalSession } from "../../session-context";
-import { formatMinorUnits } from "./TransactionsPage";
+import { formatMinorUnits } from "../../format";
+import { StatusBadge } from "../../components/ui/StatusBadge";
 
 function formatDate(value: string | null): string {
   if (!value) return "Not recorded";
@@ -99,7 +100,7 @@ export default function TransactionDetailsPage() {
           <div className="eyebrow">TRANSACTION DETAILS</div>
           <div className="feature-heading transaction-detail-heading">
             <div><h1>Payment record</h1><p className="page-subtitle"><code>{transaction.id}</code></p></div>
-            <span className={`status-pill status-${transaction.status}`}>{transaction.status.replaceAll("_", " ")}</span>
+            <StatusBadge status={transaction.status} />
           </div>
           <section className="data-card transaction-summary-card">
             <div className="transaction-total"><span>Recorded amount</span><strong>{formatMinorUnits(transaction.amountMinor)} <small>{transaction.currency} · minor units</small></strong></div>

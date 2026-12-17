@@ -3,7 +3,9 @@ import { ArrowLeftRight, Plus } from "lucide-react";
 import { useState } from "react";
 import { portalApi } from "../../api";
 import { usePortalSession } from "../../session-context";
-import { formatMinorUnits } from "../transactions/TransactionsPage";
+import { formatMinorUnits } from "../../format";
+import { PageHeader } from "../../components/ui/PageHeader";
+import { StatusBadge } from "../../components/ui/StatusBadge";
 
 function formatDate(value: string): string {
   const date = new Date(value);
@@ -51,11 +53,12 @@ export default function TransfersPage() {
 
   return (
     <div className="page-wrap">
-      <div className="eyebrow">WORKSPACE</div>
-      <div className="feature-heading">
-        <div><h1>Transfers</h1><p className="page-subtitle">Create and monitor merchant-scoped transfer records.</p></div>
-        {canWrite && <button className="button button-primary" onClick={() => setFormOpen((open) => !open)}><Plus size={16} /> Create transfer</button>}
-      </div>
+      <PageHeader
+        eyebrow="WORKSPACE"
+        title="Transfers"
+        description="Create and monitor merchant-scoped transfer records."
+        actions={canWrite ? <button className="button button-primary" onClick={() => setFormOpen((open) => !open)}><Plus size={16} /> Create transfer</button> : undefined}
+      />
       <div className="notice notice-info refund-note">
         <div className="notice-icon"><ArrowLeftRight size={17} /></div>
         <div><strong>Authoritative transfer status only</strong><p>ERA creates and verifies transfer records; external payout confirmation must not be inferred from a pending or authorized status.</p></div>
@@ -100,7 +103,7 @@ export default function TransfersPage() {
             {transfersQuery.data.map((transfer) => (
               <tr key={transfer.id}>
                 <td><code>{transfer.id}</code></td>
-                <td><span className={`status-pill status-${transfer.status}`}>{transfer.status}</span></td>
+                <td><StatusBadge status={transfer.status} /></td>
                 <td><strong>{formatMinorUnits(transfer.amountMinor)} {transfer.currency}</strong><small>minor units</small></td>
                 <td><strong>{transfer.destinationAccount}</strong><small>{transfer.sourceAccount}</small></td>
                 <td>{formatDate(transfer.createdAt)}</td>
