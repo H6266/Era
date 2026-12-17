@@ -65,6 +65,7 @@ a { color: inherit; text-decoration: none; }
 .brand-label { margin-left: 3px; padding: 4px 6px; border-radius: 4px; background: #eff5f1; color: #42806a; font-size: 8px; letter-spacing: .65px; font-weight: 750; }
 .merchant-switcher-wrap { position: relative; margin-bottom: 24px; }
 .merchant-switcher { width: 100%; border: 1px solid #e8ece9; border-radius: 8px; background: #fff; display: flex; align-items: center; gap: 9px; padding: 9px; text-align: left; }
+.merchant-switcher:disabled { cursor: default; }
 .merchant-switcher:hover { background: #f8faf9; }
 .merchant-avatar, .profile-avatar, .topbar-avatar { flex: 0 0 31px; width: 31px; height: 31px; border-radius: 8px; display: grid; place-items: center; background: #e9f2ed; color: #256849; font-size: 12px; font-weight: 700; }
 .merchant-switcher-text, .profile-info { min-width: 0; flex: 1; display: grid; gap: 3px; }
@@ -267,6 +268,11 @@ a { color: inherit; text-decoration: none; }
 .currency-summary-grid small { color: #89958e; font-size: 8px; }
 .currency-summary-grid strong { color: #2c4436; font-size: 12px; font-weight: 700; overflow-wrap: anywhere; }
 .currency-summary-grid span { color: #99a39e; font-size: 8px; }
+.currency-summary-counts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid #f0f2f1; }
+.currency-summary-counts > div { min-width: 0; display: grid; gap: 5px; padding: 12px 14px; border-right: 1px solid #f0f2f1; }
+.currency-summary-counts > div:last-child { border-right: 0; }
+.currency-summary-counts small { color: #89958e; font-size: 10px; }
+.currency-summary-counts strong { color: #2c4436; font-size: 15px; font-weight: 700; }
 .summary-balance-note { margin-top: 12px; }
 .recent-list { margin-top: 9px; }
 .recent-item { min-height: 48px; display: flex; align-items: center; gap: 8px; border-top: 1px solid #f0f2f1; }
@@ -514,6 +520,16 @@ body { background: var(--era-bg); }
 .login-card > p { font-size: 15px; }
 .login-footnote { font-size: 12px; }
 .login-aside { background: var(--era-primary-900); }
+.reconciliation-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
+.reconciliation-fields .filter-control { display: grid; gap: 7px; color: #47574f; font-size: 11px; font-weight: 650; }
+.reconciliation-fields .filter-control small { color: #87938d; font-weight: 400; }
+.reconciliation-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.reconciliation-comparison > div { padding: 18px 20px; }
+.reconciliation-comparison > div + div { border-left: 1px solid #edf0ee; }
+.reconciliation-comparison h3 { margin: 0 0 12px; color: #293b32; font-size: 13px; }
+.reconciliation-comparison p { display: flex; justify-content: space-between; gap: 14px; margin: 0; padding: 9px 0; border-top: 1px solid #f0f2f1; color: #77847c; font-size: 11px; }
+.reconciliation-comparison strong { color: #35483e; text-align: right; overflow-wrap: anywhere; }
+.reconciliation-mismatch { margin: 0 18px 18px; }
 
 @media (max-width: 1050px) {
   .main-area { margin-left: 224px; }
@@ -542,6 +558,9 @@ body { background: var(--era-bg); }
   .filter-control input { width: 100%; }
   .scope-grid { grid-template-columns: 1fr; }
   .transaction-meta-grid { grid-template-columns: 1fr 1fr; }
+  .reconciliation-fields { grid-template-columns: 1fr; }
+  .reconciliation-comparison { grid-template-columns: 1fr; }
+  .reconciliation-comparison > div + div { border-left: 0; border-top: 1px solid #edf0ee; }
   .refund-policy-grid { grid-template-columns: 1fr; }
   .form-actions { width: 100%; }
   .form-actions .button { width: 100%; }
@@ -558,6 +577,9 @@ body { background: var(--era-bg); }
   .welcome-copy h2 { font-size: 24px; }
   .transaction-meta-grid { grid-template-columns: 1fr; }
   .currency-summary-grid { grid-template-columns: 1fr; }
+  .currency-summary-counts { grid-template-columns: 1fr 1fr; }
+  .currency-summary-counts > div:nth-child(2n) { border-right: 0; }
+  .currency-summary-counts > div:nth-child(-n+2) { border-bottom: 1px solid #f0f2f1; }
   .currency-summary-grid > div { border-right: 0; }
   .currency-summary-grid > div:nth-last-child(-n+2) { border-bottom: 1px solid #f0f2f1; }
   .currency-summary-grid > div:last-child { border-bottom: 0; }

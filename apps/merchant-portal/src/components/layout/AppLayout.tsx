@@ -90,8 +90,9 @@ export default function AppLayout(): ReactNode {
           <button
             className="merchant-switcher"
             onClick={() => setMerchantMenuOpen((open) => !open)}
-            aria-expanded={merchantMenuOpen}
-            aria-haspopup="menu"
+            disabled={session.memberships.length < 2}
+            aria-expanded={session.memberships.length > 1 ? merchantMenuOpen : undefined}
+            aria-haspopup={session.memberships.length > 1 ? "menu" : undefined}
           >
             <span className="merchant-avatar" aria-hidden="true">{merchant?.merchantName.slice(0, 1).toUpperCase() ?? "M"}</span>
             <span className="merchant-switcher-text">
@@ -154,9 +155,12 @@ export default function AppLayout(): ReactNode {
         </nav>
         <div className="sidebar-bottom">
           {canReadPolicies && (
-            <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-              <Settings size={17} strokeWidth={1.8} aria-hidden="true" /><span>Settings</span>
-            </NavLink>
+            <>
+              <div className="nav-section-label">ACCOUNT</div>
+              <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+                <Settings size={17} strokeWidth={1.8} aria-hidden="true" /><span>Settings</span>
+              </NavLink>
+            </>
           )}
           <div className="sidebar-divider" />
           <div className="profile-row">

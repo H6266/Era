@@ -105,6 +105,21 @@ export type TransactionStatus =
   | "chargebacked"
   | "cancelled";
 
+export interface ReconciliationRecord {
+  id: string;
+  transactionId: string;
+  expectedStatus: TransactionStatus;
+  actualStatus: TransactionStatus;
+  expectedAmount: number;
+  actualAmount: number;
+  expectedProviderRef?: string | null;
+  actualProviderRef?: string | null;
+  status: "matched" | "mismatched" | "resolved" | "ignored";
+  resolvedBy?: string | null;
+  resolvedAt?: string | null;
+  createdAt: string;
+}
+
 export interface TransactionListItem {
   id: string;
   status: TransactionStatus;
@@ -366,6 +381,20 @@ export const portalApi = {
     (await request<{ chargebacks: ChargebackRecord[] }>(`/chargebacks?limit=${limit}`)).chargebacks,
   getChargeback: async (id: string) =>
     (await request<{ chargeback: ChargebackRecord }>(`/chargebacks/${encodeURIComponent(id)}`)).chargeback,
+  reconcileTransaction: async (
+    transactionId: string,
+    body: {
+      expectedStatus: TransactionStatus;
+      expectedAmount: number;
+      expectedProviderRef?: string;
+    },
+    csrfToken: string
+  ) =>
+    (await request<{ record: ReconciliationRecord }>(
+      `/reconciliation/${encodeURIComponent(transactionId)}`,
+      { method: "POST", body: JSON.stringify(body) },
+      csrfToken
+    )).record,
   createChargeback: async (
     body: {
       transactionId: string;

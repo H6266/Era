@@ -155,11 +155,11 @@ export interface ReconciliationRecord {
   actualStatus: TransactionStatus;
   expectedAmount: number;
   actualAmount: number;
-  expectedProviderRef?: string;
-  actualProviderRef?: string;
+  expectedProviderRef?: string | null;
+  actualProviderRef?: string | null;
   status: "matched" | "mismatched" | "resolved" | "ignored";
-  resolvedBy?: string;
-  resolvedAt?: string;
+  resolvedBy?: string | null;
+  resolvedAt?: string | null;
   createdAt: string;
 }
 

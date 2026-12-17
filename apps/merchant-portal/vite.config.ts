@@ -1,24 +1,31 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import type { IncomingMessage } from "node:http";
 import { defineConfig } from "vitest/config";
+
+const apiProxy = () => ({
+  target: "http://localhost:8080",
+  bypass: (request: IncomingMessage) =>
+    request.headers.accept?.includes("text/html") ? request.url : undefined
+});
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,
     proxy: {
-      "/auth": "http://localhost:8080",
-      "/merchant": "http://localhost:8080",
-      "/payments": "http://localhost:8080",
-      "/refunds": "http://localhost:8080",
-      "/api-keys": "http://localhost:8080",
-      "/webhooks": "http://localhost:8080",
-      "/refund-policies": "http://localhost:8080",
-      "/settlements": "http://localhost:8080",
-      "/transfers": "http://localhost:8080",
-      "/chargebacks": "http://localhost:8080",
-      "/reconciliation": "http://localhost:8080",
-      "/health": "http://localhost:8080"
+      "/auth": apiProxy(),
+      "/merchant": apiProxy(),
+      "/payments": apiProxy(),
+      "/refunds": apiProxy(),
+      "/api-keys": apiProxy(),
+      "/webhooks": apiProxy(),
+      "/refund-policies": apiProxy(),
+      "/settlements": apiProxy(),
+      "/transfers": apiProxy(),
+      "/chargebacks": apiProxy(),
+      "/reconciliation": apiProxy(),
+      "/health": apiProxy()
     }
   },
   test: {

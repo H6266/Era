@@ -285,6 +285,9 @@ async function main() {
   );
   assert.equal(reconMatch.status, 200);
   assert.equal(reconMatch.json.record.status, "matched");
+  assert.equal(reconMatch.json.record.transactionId, reconTxnId);
+  assert.equal(reconMatch.json.record.expectedAmount, 5000);
+  assert.equal(reconMatch.json.record.actualAmount, 5000);
   console.log("PASS: reconciliation matched");
 
   // Reconcile - mismatched (wrong amount)
@@ -299,6 +302,8 @@ async function main() {
   );
   assert.equal(reconMismatch.status, 200);
   assert.equal(reconMismatch.json.record.status, "mismatched");
+  assert.equal(reconMismatch.json.record.expectedAmount, 9999);
+  assert.equal(reconMismatch.json.record.actualAmount, 5000);
   console.log("PASS: reconciliation mismatched detected");
 
   // Get mismatches

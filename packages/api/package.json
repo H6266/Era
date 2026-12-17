@@ -7,7 +7,7 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "dev": "tsc --watch",
+    "dev": "npm run build --workspace @era/engine && npm run build && node --watch dist/index.js",
     "start": "node dist/index.js",
     "test": "node dist/__tests__/api.test.js && node dist/__tests__/phase3.test.js && npm run test:production-safety",
     "test:rate-limit": "node dist/__tests__/rate-limit.test.js",

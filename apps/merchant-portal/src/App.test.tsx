@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -48,6 +48,63 @@ describe("merchant portal overview", () => {
     expect(await screen.findByText("Financial summary unavailable for this test.")).toBeInTheDocument();
     expect(screen.getByText("ENVIRONMENT NOT SET")).toBeInTheDocument();
     expect(screen.queryByText("$12,450.00")).not.toBeInTheDocument();
+  });
+
+  it("shows all merchant summary counts returned by the API", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+          memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "owner" }],
+          selectedMerchantId: "merchant-1",
+          scopes: ["payments:read"],
+          csrfToken: "csrf-token",
+          environment: "sandbox"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/merchant/summary") {
+        return new Response(JSON.stringify({ currencies: [{
+          currency: "USD",
+          transactionCount: 10,
+          pendingCount: 2,
+          pendingAmountMinor: "2500",
+          failedCount: 1,
+          capturedCount: 4,
+          settledCount: 3,
+          refundedCount: 1,
+          capturedGrossMinor: "12500",
+          refundedMinor: "500",
+          netCapturedMinor: "12000"
+        }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/payments?limit=5&page=1") {
+        return new Response(JSON.stringify({ transactions: [], pagination: {
+          page: 1, limit: 5, total: 0, totalPages: 0
+        } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    const summary = await screen.findByText("Pending / authorized");
+    const summaryCard = summary.closest("section");
+    expect(summaryCard).not.toBeNull();
+    expect(within(summaryCard!).getByText("Transactions")).toBeInTheDocument();
+    expect(within(summaryCard!).getByText("Captured")).toBeInTheDocument();
+    expect(within(summaryCard!).getByText("Failed")).toBeInTheDocument();
+    expect(screen.getByText("12,500 USD")).toBeInTheDocument();
+    expect(screen.getByText("2,500 USD")).toBeInTheDocument();
   });
 
   it("creates an API key through the session API and clears its one-time secret when closed", async () => {
@@ -415,5 +472,78 @@ describe("merchant portal overview", () => {
     expect(refundCalls).toHaveLength(1);
     expect(new Headers(refundCalls[0][1]?.headers).get("Idempotency-Key")).toBeTruthy();
     expect(new Headers(refundCalls[0][1]?.headers).get("X-CSRF-Token")).toBe("csrf-test-token");
+  });
+
+  it("reconciles an owned transaction through the merchant-scoped engine route", async () => {
+    const record = {
+      id: "reconciliation-1",
+      transactionId: "txn-reconciliation",
+      expectedStatus: "captured",
+      actualStatus: "captured",
+      expectedAmount: 12500,
+      actualAmount: 12500,
+      expectedProviderRef: "provider-1",
+      actualProviderRef: "provider-1",
+      status: "matched",
+      createdAt: "2025-01-01T00:00:00.000Z"
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+          memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "owner" }],
+          selectedMerchantId: "merchant-1",
+          scopes: ["reconciliation:read", "reconciliation:write"],
+          csrfToken: "csrf-reconciliation-token",
+          environment: "sandbox"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/reconciliation/txn-reconciliation" && init?.method === "POST") {
+        return new Response(JSON.stringify({ record }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/reconciliation"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    fireEvent.change(await screen.findByLabelText("ERA transaction reference"), {
+      target: { value: "txn-reconciliation" }
+    });
+    fireEvent.change(screen.getByLabelText("Expected amount · minor units"), {
+      target: { value: "12500" }
+    });
+    fireEvent.change(screen.getByLabelText("Expected provider reference (optional)"), {
+      target: { value: "provider-1" }
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Compare with ERA" }));
+
+    expect(await screen.findByText("Reconciliation result")).toBeInTheDocument();
+    expect(screen.getByText("matched", { exact: true })).toBeInTheDocument();
+    expect(within(screen.getByRole("heading", { name: "Expected" }).parentElement!).getByText("12,500", { exact: true })).toBeInTheDocument();
+    expect(within(screen.getByRole("heading", { name: "ERA record" }).parentElement!).getByText("12,500", { exact: true })).toBeInTheDocument();
+    const call = fetchMock.mock.calls.find(([input, init]) =>
+      String(input) === "/reconciliation/txn-reconciliation" && init?.method === "POST"
+    );
+    expect(call).toBeDefined();
+    expect(new Headers(call?.[1]?.headers).get("X-CSRF-Token")).toBe("csrf-reconciliation-token");
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({
+      expectedStatus: "captured",
+      expectedAmount: 12500,
+      expectedProviderRef: "provider-1"
+    });
   });
 });

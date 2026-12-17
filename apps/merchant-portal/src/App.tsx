@@ -29,6 +29,7 @@ const SettlementsPage = lazy(() => import("./features/settlements/SettlementsPag
 const RefundSettingsPage = lazy(() => import("./features/settings/RefundSettingsPage"));
 const TransfersPage = lazy(() => import("./features/transfers/TransfersPage"));
 const DisputesPage = lazy(() => import("./features/disputes/DisputesPage"));
+const ReconciliationPage = lazy(() => import("./features/reconciliation/ReconciliationPage"));
 const TransactionDetailsPage = lazy(() => import("./features/transactions/TransactionDetailsPage"));
 const TransactionsPage = lazy(() => import("./features/transactions/TransactionsPage"));
 const WebhooksPage = lazy(() => import("./features/webhooks/WebhooksPage"));
@@ -76,12 +77,12 @@ function App() {
             <p>Configure event endpoints, review delivery attempts, and replay eligible failures.</p>
             <span className="developer-card-link">Manage webhooks <span>→</span></span>
           </Link>}
-          <div className="developer-card developer-card-muted">
+          <a className="developer-card" href="https://github.com/H6266/Era/blob/main/docs/openapi.yaml" target="_blank" rel="noreferrer">
             <span className="developer-card-icon"><BookOpenText size={19} /></span>
             <strong>API reference</strong>
-            <p>Documentation will be linked here when the portal deployment serves the current API contract.</p>
-            <span className="developer-card-status">Not connected</span>
-          </div>
+            <p>Browse ERA’s OpenAPI contract, including routes, request formats, and response schemas.</p>
+            <span className="developer-card-link">View API contract <span>↗</span></span>
+          </a>
         </div>
       </div>
     );
@@ -111,7 +112,7 @@ function App() {
             <Route path="/transfers" element={<ScopeRequired scope="transfers:read"><TransfersPage /></ScopeRequired>} />
             <Route path="/settlements" element={<ScopeRequired scope="settlements:read"><SettlementsPage /></ScopeRequired>} />
             <Route path="/settlements/:id" element={<ScopeRequired scope="settlements:read"><SettlementsPage /></ScopeRequired>} />
-            <Route path="/reconciliation" element={<UnavailablePage title="Reconciliation" />} />
+            <Route path="/reconciliation" element={<ScopeRequired scope="reconciliation:read"><ReconciliationPage /></ScopeRequired>} />
             <Route path="/disputes" element={<ScopeRequired scope="chargebacks:write"><DisputesPage /></ScopeRequired>} />
             <Route path="/api-keys" element={<ScopeRequired scope="api_keys:read"><ApiKeysPage /></ScopeRequired>} />
             <Route path="/webhooks" element={<ScopeRequired scope="webhooks:read"><WebhooksPage /></ScopeRequired>} />
@@ -274,11 +275,17 @@ function OverviewPage() {
                 title={`${currency.currency} activity`}
                 description={`${currency.transactionCount} transactions · ${currency.capturedCount} captured`}
               />
+              <div className="currency-summary-counts">
+                <div><small>Transactions</small><strong>{currency.transactionCount}</strong></div>
+                <div><small>Pending / authorized</small><strong>{currency.pendingCount}</strong></div>
+                <div><small>Captured</small><strong>{currency.capturedCount}</strong></div>
+                <div><small>Failed</small><strong>{currency.failedCount}</strong></div>
+              </div>
               <div className="currency-summary-grid">
                 <div><small>Captured gross · minor units</small><strong>{formatMinorUnits(currency.capturedGrossMinor)} {currency.currency}</strong></div>
                 <div><small>Refunded · minor units</small><strong>{formatMinorUnits(currency.refundedMinor)} {currency.currency}</strong></div>
                 <div><small>Captured less refunds · minor units</small><strong>{formatMinorUnits(currency.netCapturedMinor)} {currency.currency}</strong></div>
-                <div><small>Pending value · minor units</small><strong>{formatMinorUnits(currency.pendingAmountMinor)} {currency.currency}</strong><span>{currency.pendingCount} pending / authorized</span></div>
+                <div><small>Pending value · minor units</small><strong>{formatMinorUnits(currency.pendingAmountMinor)} {currency.currency}</strong></div>
               </div>
             </Card>
           ))}
@@ -319,20 +326,6 @@ function formatDate(value: string): string {
   return Number.isNaN(date.getTime())
     ? "Unavailable"
     : new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(date);
-}
-
-function UnavailablePage({ title }: { title: string }) {
-  return (
-    <div className="page-wrap">
-      <div className="eyebrow">WORKSPACE</div>
-      <h1>{title}</h1>
-      <p className="page-subtitle">This workspace is not available until the supporting ERA API workflow is ready.</p>
-      <div className="notice notice-info" role="status">
-        <div className="notice-icon"><Activity size={17} /></div>
-        <div><strong>Connected data is required</strong><p>This page will only be enabled when ERA can provide and authorize the underlying data. No demonstration or estimated financial data is shown.</p></div>
-      </div>
-    </div>
-  );
 }
 
 function ErrorScreen({ message }: { message: string }) {

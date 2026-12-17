@@ -21,7 +21,7 @@ merchant application.
 | Refund settings | Create/read/update merchant refund policy endpoints | Connected for roles with `policies:read` or `policies:write` |
 | Transfers | Create, verify, list, and detail merchant-scoped transfer endpoints | Connected; external payout confirmation is not claimed |
 | Disputes | Create, list, detail, accept, contest, and resolve chargeback endpoints | Connected for roles with `chargebacks:write`; evidence and provider deadlines remain externally governed |
-| Reconciliation | Merchant reconciliation creation exists; mismatch resolution uses operational scopes | Not connected for merchant resolution; operational actions are not exposed |
+| Reconciliation | `POST /reconciliation/:transactionId` compares expected merchant transaction state with ERA's current record; mismatch listing and resolution require operational scopes | Connected for merchant-scoped checks; no merchant mismatch history or resolution workflow |
 | Team management and Operations Centre | No complete user invitation or staff identity workflow | Not implemented |
 
 The portal is a product foundation, not a production-ready dashboard. Features
@@ -45,6 +45,10 @@ available balances, net settlement obligations, or confirmation of a payout.
 The transaction list exposes only supported filters. Dates are interpreted as
 UTC boundaries by the portal. Transaction details show stored lifecycle
 timestamps and references, not a complete audit timeline.
+The merchant reconciliation page submits one expected transaction snapshot to
+the engine and displays the returned comparison. The API verifies transaction
+ownership and records the compared minor-unit amounts. Merchant users cannot list or
+resolve mismatches; those operations require staff authorization.
 
 Refund requests accept positive integer minor units. The API records each
 request with a hashed idempotency key and reserves its amount before calling a

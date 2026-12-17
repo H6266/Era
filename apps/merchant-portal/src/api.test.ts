@@ -91,4 +91,43 @@ describe("portalApi", () => {
       refundWindowDays: 45
     });
   });
+
+  it("submits a merchant reconciliation check with session CSRF protection", async () => {
+    const record = {
+      id: "reconciliation-1",
+      transactionId: "txn-1",
+      expectedStatus: "captured",
+      actualStatus: "captured",
+      expectedAmount: 12500,
+      actualAmount: 12500,
+      expectedProviderRef: "provider-1",
+      actualProviderRef: "provider-1",
+      status: "matched",
+      createdAt: "2025-01-01T00:00:00.000Z"
+    };
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ record }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(portalApi.reconcileTransaction("txn-1", {
+      expectedStatus: "captured",
+      expectedAmount: 12500,
+      expectedProviderRef: "provider-1"
+    }, "csrf-reconciliation-token")).resolves.toEqual(record);
+
+    const [path, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(path).toBe("/reconciliation/txn-1");
+    expect(options.method).toBe("POST");
+    expect(options.credentials).toBe("include");
+    expect(new Headers(options.headers).get("X-CSRF-Token")).toBe("csrf-reconciliation-token");
+    expect(JSON.parse(String(options.body))).toEqual({
+      expectedStatus: "captured",
+      expectedAmount: 12500,
+      expectedProviderRef: "provider-1"
+    });
+  });
 });

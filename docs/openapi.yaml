@@ -2040,6 +2040,9 @@ components:
           enum: [pending, authorized, captured, settled, failed, refunded, partially_refunded, chargebacked, cancelled]
         expectedAmount:
           type: number
+          minimum: 1
+          maximum: 9007199254740991
+          multipleOf: 1
         expectedProviderRef:
           type: string
 
@@ -2056,20 +2059,26 @@ components:
           type: string
         expectedAmount:
           type: number
+          description: Expected amount in currency minor units.
         actualAmount:
           type: number
+          description: Amount recorded by ERA in currency minor units.
         expectedProviderRef:
           type: string
+          nullable: true
         actualProviderRef:
           type: string
+          nullable: true
         status:
           type: string
           enum: [matched, mismatched, resolved, ignored]
         resolvedBy:
           type: string
+          nullable: true
         resolvedAt:
           type: string
           format: date-time
+          nullable: true
         createdAt:
           type: string
           format: date-time

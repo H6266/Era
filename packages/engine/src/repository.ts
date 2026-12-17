@@ -1836,6 +1836,38 @@ export class PostgresRefundPolicyRepository implements RefundPolicyRepository {
   }
 }
 
+type ReconciliationDbRow = Omit<ReconciliationRecord, "createdAt" | "resolvedAt" | "expectedAmount" | "actualAmount"> & {
+  expectedAmount: number | string;
+  actualAmount: number | string;
+  createdAt: string | Date;
+  resolvedAt?: string | Date | null;
+};
+
+function reconciliationRecordFromDb(row: ReconciliationDbRow): ReconciliationRecord {
+  return {
+    ...row,
+    expectedAmount: Number(row.expectedAmount),
+    actualAmount: Number(row.actualAmount),
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
+    resolvedAt: row.resolvedAt instanceof Date ? row.resolvedAt.toISOString() : row.resolvedAt,
+  };
+}
+
+const RECONCILIATION_RECORD_COLUMNS = `
+  id,
+  transaction_id AS "transactionId",
+  expected_status AS "expectedStatus",
+  actual_status AS "actualStatus",
+  expected_amount AS "expectedAmount",
+  actual_amount AS "actualAmount",
+  expected_provider_ref AS "expectedProviderRef",
+  actual_provider_ref AS "actualProviderRef",
+  status,
+  resolved_by AS "resolvedBy",
+  resolved_at AS "resolvedAt",
+  created_at AS "createdAt"
+`;
+
 export class PostgresReconciliationRepository implements ReconciliationRepository {
   private readonly pool: pg.Pool;
   private readonly fallback: MemoryReconciliationStore;
@@ -1867,11 +1899,11 @@ export class PostgresReconciliationRepository implements ReconciliationRepositor
       const query = `
         INSERT INTO reconciliation_records (id, transaction_id, expected_status, actual_status, expected_amount, actual_amount, expected_provider_ref, actual_provider_ref, status, resolved_by, resolved_at, created_at)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-        RETURNING id, transaction_id, expected_status, actual_status, expected_amount, actual_amount, expected_provider_ref, actual_provider_ref, status, resolved_by, resolved_at, created_at
+        RETURNING ${RECONCILIATION_RECORD_COLUMNS}
       `;
       const values = [id, record.transactionId, record.expectedStatus, record.actualStatus, record.expectedAmount, record.actualAmount, record.expectedProviderRef ?? null, record.actualProviderRef ?? null, record.status, record.resolvedBy ?? null, record.resolvedAt ?? null, now];
-      const result = await this.pool.query<ReconciliationRecord>(query, values);
-      return result.rows[0];
+      const result = await this.pool.query<ReconciliationDbRow>(query, values);
+      return reconciliationRecordFromDb(result.rows[0]);
     } catch {
       this.available = false;
       return this.fallback.create(record);
@@ -1881,9 +1913,9 @@ export class PostgresReconciliationRepository implements ReconciliationRepositor
   async findByTransaction(transactionId: string): Promise<ReconciliationRecord | null> {
     if (!this.available) return this.fallback.findByTransaction(transactionId);
     try {
-      const query = `SELECT * FROM reconciliation_records WHERE transaction_id = $1 ORDER BY created_at DESC LIMIT 1`;
-      const result = await this.pool.query<ReconciliationRecord>(query, [transactionId]);
-      return result.rows[0] ?? null;
+      const query = `SELECT ${RECONCILIATION_RECORD_COLUMNS} FROM reconciliation_records WHERE transaction_id = $1 ORDER BY created_at DESC LIMIT 1`;
+      const result = await this.pool.query<ReconciliationDbRow>(query, [transactionId]);
+      return result.rows[0] ? reconciliationRecordFromDb(result.rows[0]) : null;
     } catch {
       this.available = false;
       return this.fallback.findByTransaction(transactionId);
@@ -1893,9 +1925,9 @@ export class PostgresReconciliationRepository implements ReconciliationRepositor
   async findMismatched(limit = 100): Promise<ReconciliationRecord[]> {
     if (!this.available) return this.fallback.findMismatched(limit);
     try {
-      const query = `SELECT * FROM reconciliation_records WHERE status = 'mismatched' ORDER BY created_at ASC LIMIT $1`;
-      const result = await this.pool.query<ReconciliationRecord>(query, [limit]);
-      return result.rows;
+      const query = `SELECT ${RECONCILIATION_RECORD_COLUMNS} FROM reconciliation_records WHERE status = 'mismatched' ORDER BY created_at ASC LIMIT $1`;
+      const result = await this.pool.query<ReconciliationDbRow>(query, [limit]);
+      return result.rows.map(reconciliationRecordFromDb);
     } catch {
       this.available = false;
       return this.fallback.findMismatched(limit);

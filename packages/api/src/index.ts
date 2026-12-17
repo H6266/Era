@@ -165,7 +165,7 @@ const ReconciliationSchema = z.object({
     "pending", "authorized", "captured", "settled", "failed",
     "refunded", "partially_refunded", "chargebacked", "cancelled"
   ]),
-  expectedAmount: z.number().positive(),
+  expectedAmount: z.number().int().safe().positive(),
   expectedProviderRef: z.string().optional(),
 });
 
