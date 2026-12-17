@@ -8,7 +8,9 @@ export default defineConfig({
     port: 5173,
     proxy: {
       "/auth": "http://localhost:8080",
+      "/merchant": "http://localhost:8080",
       "/payments": "http://localhost:8080",
+      "/refunds": "http://localhost:8080",
       "/api-keys": "http://localhost:8080",
       "/webhooks": "http://localhost:8080",
       "/refund-policies": "http://localhost:8080",
