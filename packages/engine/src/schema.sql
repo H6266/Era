@@ -21,6 +21,23 @@ CREATE TABLE IF NOT EXISTS portal_users (
   UNIQUE (issuer, subject)
 );
 
+CREATE TABLE IF NOT EXISTS portal_user_identities (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  issuer TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (issuer, subject)
+);
+
+INSERT INTO portal_user_identities (id, user_id, issuer, subject)
+SELECT gen_random_uuid(), id, issuer, subject
+FROM portal_users
+ON CONFLICT (issuer, subject) DO NOTHING;
+
+CREATE INDEX IF NOT EXISTS idx_portal_user_identities_user
+  ON portal_user_identities (user_id);
+
 CREATE TABLE IF NOT EXISTS merchant_portal_memberships (
   id UUID PRIMARY KEY,
   user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
@@ -42,10 +59,15 @@ CREATE TABLE IF NOT EXISTS merchant_portal_sessions (
   token_hash TEXT NOT NULL UNIQUE,
   user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
   selected_merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  auth_provider TEXT NOT NULL DEFAULT 'custom'
+    CHECK (auth_provider IN ('google', 'apple', 'custom')),
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE merchant_portal_sessions
+  ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'custom';
 
 CREATE INDEX IF NOT EXISTS idx_portal_sessions_expiry
   ON merchant_portal_sessions (expires_at);
@@ -66,12 +88,56 @@ CREATE TABLE IF NOT EXISTS portal_oidc_requests (
   state_hash TEXT PRIMARY KEY,
   nonce TEXT NOT NULL,
   pkce_verifier TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'custom'
+    CHECK (provider IN ('google', 'apple', 'custom')),
+  intent TEXT NOT NULL DEFAULT 'login'
+    CHECK (intent IN ('login', 'signup')),
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE portal_oidc_requests
+  ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'custom';
+ALTER TABLE portal_oidc_requests
+  ADD COLUMN IF NOT EXISTS intent TEXT NOT NULL DEFAULT 'login';
+
 CREATE INDEX IF NOT EXISTS idx_portal_oidc_requests_expiry
   ON portal_oidc_requests (expires_at);
+
+CREATE TABLE IF NOT EXISTS portal_signup_requests (
+  id UUID PRIMARY KEY,
+  email TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  provider TEXT NOT NULL CHECK (provider IN ('google', 'apple', 'custom')),
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'approved', 'rejected')),
+  request_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_portal_signup_requests_pending_email
+  ON portal_signup_requests (LOWER(email))
+  WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS portal_auth_events (
+  id UUID PRIMARY KEY,
+  user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
+  email_hash TEXT,
+  provider TEXT NOT NULL CHECK (provider IN ('google', 'apple', 'custom')),
+  event TEXT NOT NULL CHECK (event IN (
+    'login_started', 'login_succeeded', 'login_denied', 'signup_requested', 'logout'
+  )),
+  outcome TEXT NOT NULL CHECK (outcome IN ('started', 'success', 'denied', 'pending')),
+  reason_code TEXT,
+  request_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_auth_events_user_created
+  ON portal_auth_events (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_portal_auth_events_email_created
+  ON portal_auth_events (email_hash, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS api_keys (
   id TEXT PRIMARY KEY,

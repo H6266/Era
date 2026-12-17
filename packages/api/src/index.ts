@@ -19,10 +19,11 @@
 import express, { Request, Response, NextFunction } from "express";
 import helmet from "helmet";
 import cors from "cors";
-import pinoHttp from "pino-http";
+import pinoHttp, { stdSerializers } from "pino-http";
 import { z, ZodError } from "zod";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
+  allowInsecureRequests,
   authorizationCodeGrant,
   buildAuthorizationUrl,
   calculatePKCECodeChallenge,
@@ -203,6 +204,7 @@ interface AuthContext {
   userId?: string;
   sessionId?: string;
   sessionToken?: string;
+  authProvider?: OidcProvider;
   portalUser?: {
     email: string;
     displayName: string;
@@ -329,18 +331,24 @@ const PORTAL_ROLE_SCOPES: Record<PortalRole, ApiScope[]> = {
 };
 
 interface PortalSettings {
-  issuer: URL;
-  clientId: string;
-  clientSecret: string;
-  redirectUri: URL;
   portalOrigin: string;
   sessionSecret: string;
 }
 
+type OidcProvider = "google" | "apple" | "custom";
+type OidcIntent = "login" | "signup";
+
+interface OidcProviderSettings extends PortalSettings {
+  provider: OidcProvider;
+  issuer: URL;
+  clientId: string;
+  clientSecret: string;
+  redirectUri: URL;
+}
+
 const PORTAL_SESSION_COOKIE = "era_portal_session";
-const OIDC_STATE_COOKIE = "era_oidc_state";
 const PORTAL_SESSION_DURATION_SECONDS = 8 * 60 * 60;
-let oidcConfigurationPromise: Promise<OidcConfiguration> | undefined;
+const oidcConfigurationPromises = new Map<string, Promise<OidcConfiguration>>();
 
 const ApiKeyCreateSchema = z.object({
   name: z.string().trim().min(1).max(100),
@@ -385,40 +393,18 @@ function hashApiKey(apiKey: string): string {
 }
 
 function getPortalSettings(): PortalSettings | null {
-  const issuer = process.env.ERA_OIDC_ISSUER;
-  const clientId = process.env.ERA_OIDC_CLIENT_ID;
-  const clientSecret = process.env.ERA_OIDC_CLIENT_SECRET;
-  const redirectUri = process.env.ERA_OIDC_REDIRECT_URI;
   const sessionSecret = process.env.ERA_SESSION_SECRET;
-  const configuredValues = [issuer, clientId, clientSecret, redirectUri, sessionSecret];
-  if (configuredValues.every((value) => !value)) return null;
-  if (configuredValues.some((value) => !value)) {
-    throw new Error("All ERA dashboard authentication settings must be configured together");
+  const portalOrigin = process.env.ERA_PORTAL_ORIGIN;
+  if (!sessionSecret && !portalOrigin) return null;
+  if (!sessionSecret || !portalOrigin) {
+    throw new Error("ERA_SESSION_SECRET and ERA_PORTAL_ORIGIN must be configured together");
   }
-  if (!issuer || !clientId || !clientSecret || !redirectUri || !sessionSecret) return null;
 
-  const issuerUrl = new URL(issuer);
-  const callbackUrl = new URL(redirectUri);
-  const portalOriginUrl = process.env.ERA_PORTAL_ORIGIN
-    ? new URL(process.env.ERA_PORTAL_ORIGIN)
-    : callbackUrl;
+  const portalOriginUrl = new URL(portalOrigin);
   const allowLocalHttp = process.env.NODE_ENV !== "production" &&
-    ["localhost", "127.0.0.1", "::1"].includes(issuerUrl.hostname) &&
-    ["localhost", "127.0.0.1", "::1"].includes(callbackUrl.hostname) &&
     ["localhost", "127.0.0.1", "::1"].includes(portalOriginUrl.hostname);
   if (
-    (issuerUrl.protocol !== "https:" && !allowLocalHttp) ||
-    (callbackUrl.protocol !== "https:" && !allowLocalHttp) ||
     (portalOriginUrl.protocol !== "https:" && !allowLocalHttp) ||
-    issuerUrl.username ||
-    issuerUrl.password ||
-    issuerUrl.search ||
-    issuerUrl.hash ||
-    callbackUrl.username ||
-    callbackUrl.password ||
-    callbackUrl.search ||
-    callbackUrl.hash ||
-    callbackUrl.pathname !== "/auth/oidc/callback" ||
     portalOriginUrl.username ||
     portalOriginUrl.password ||
     portalOriginUrl.pathname !== "/" ||
@@ -429,27 +415,175 @@ function getPortalSettings(): PortalSettings | null {
     throw new Error("Invalid secure portal authentication configuration");
   }
   return {
-    issuer: issuerUrl,
-    clientId,
-    clientSecret,
-    redirectUri: callbackUrl,
     portalOrigin: portalOriginUrl.origin,
     sessionSecret,
   };
 }
 
-async function getOidcConfiguration(settings: PortalSettings): Promise<OidcConfiguration> {
-  if (!oidcConfigurationPromise) {
-    oidcConfigurationPromise = discovery(
+function getOidcProviderSettings(
+  provider: OidcProvider,
+  portalSettings = getPortalSettings()
+): OidcProviderSettings | null {
+  if (!portalSettings) return null;
+
+  const variables = provider === "google"
+    ? {
+        issuer: "https://accounts.google.com",
+        clientId: process.env.ERA_GOOGLE_CLIENT_ID,
+        clientSecret: process.env.ERA_GOOGLE_CLIENT_SECRET,
+        redirectUri: process.env.ERA_GOOGLE_REDIRECT_URI,
+      }
+    : provider === "apple"
+      ? {
+          issuer: "https://appleid.apple.com",
+          clientId: process.env.ERA_APPLE_CLIENT_ID,
+          clientSecret: process.env.ERA_APPLE_CLIENT_SECRET,
+          redirectUri: process.env.ERA_APPLE_REDIRECT_URI,
+        }
+      : {
+          issuer: process.env.ERA_OIDC_ISSUER,
+          clientId: process.env.ERA_OIDC_CLIENT_ID,
+          clientSecret: process.env.ERA_OIDC_CLIENT_SECRET,
+          redirectUri: process.env.ERA_OIDC_REDIRECT_URI,
+        };
+  const credentials = [variables.clientId, variables.clientSecret, variables.redirectUri];
+  if (credentials.every((value) => !value)) return null;
+  if (credentials.some((value) => !value) || !variables.issuer) {
+    throw new Error(`All ${provider} OIDC settings must be configured together`);
+  }
+  if (!variables.issuer || !variables.clientId || !variables.clientSecret || !variables.redirectUri) {
+    return null;
+  }
+
+  const issuer = new URL(variables.issuer);
+  const redirectUri = new URL(variables.redirectUri);
+  const expectedPath = provider === "custom"
+    ? "/auth/oidc/callback"
+    : `/auth/oidc/${provider}/callback`;
+  const localRedirect = process.env.NODE_ENV !== "production" &&
+    ["localhost", "127.0.0.1", "::1"].includes(redirectUri.hostname) &&
+    ["localhost", "127.0.0.1", "::1"].includes(new URL(portalSettings.portalOrigin).hostname);
+  const localHttpIssuer = localRedirect &&
+    ["localhost", "127.0.0.1", "::1"].includes(issuer.hostname);
+  if (
+    (issuer.protocol !== "https:" && !localHttpIssuer) ||
+    (redirectUri.protocol !== "https:" && !localRedirect) ||
+    issuer.username ||
+    issuer.password ||
+    issuer.search ||
+    issuer.hash ||
+    redirectUri.username ||
+    redirectUri.password ||
+    redirectUri.search ||
+    redirectUri.hash ||
+    redirectUri.origin !== portalSettings.portalOrigin ||
+    redirectUri.pathname !== expectedPath
+  ) {
+    throw new Error(`Invalid secure ${provider} OIDC configuration`);
+  }
+  return {
+    ...portalSettings,
+    provider,
+    issuer,
+    clientId: variables.clientId,
+    clientSecret: variables.clientSecret,
+    redirectUri,
+  };
+}
+
+function getOidcProviderStatus(): Record<OidcProvider, boolean> {
+  const settings = getPortalSettings();
+  return {
+    google: getOidcProviderSettings("google", settings) !== null,
+    apple: getOidcProviderSettings("apple", settings) !== null,
+    custom: getOidcProviderSettings("custom", settings) !== null,
+  };
+}
+
+function getOidcStateCookie(provider: OidcProvider): string {
+  return `era_oidc_state_${provider}`;
+}
+
+function portalAuthEmailHash(email: string | undefined, sessionSecret: string): string | null {
+  if (!email) return null;
+  return createHmac("sha256", sessionSecret).update(email.trim().toLowerCase()).digest("hex");
+}
+
+async function insertPortalAuthEvent(
+  client: PoolClient,
+  settings: PortalSettings,
+  event: {
+    userId?: string | null;
+    email?: string;
+    provider: OidcProvider;
+    event: "login_started" | "login_succeeded" | "login_denied" | "signup_requested" | "logout";
+    outcome: "started" | "success" | "denied" | "pending";
+    reasonCode?: string | null;
+    requestId: string;
+  }
+): Promise<void> {
+  await client.query(
+    `INSERT INTO portal_auth_events
+       (id, user_id, email_hash, provider, event, outcome, reason_code, request_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [
+      randomUUID(),
+      event.userId ?? null,
+      portalAuthEmailHash(event.email, settings.sessionSecret),
+      event.provider,
+      event.event,
+      event.outcome,
+      event.reasonCode ?? null,
+      event.requestId,
+    ]
+  );
+}
+
+async function recordPortalAuthEvent(
+  settings: PortalSettings,
+  event: Parameters<typeof insertPortalAuthEvent>[2]
+): Promise<void> {
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    await insertPortalAuthEvent(client, settings, event);
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function getOidcConfiguration(settings: OidcProviderSettings): Promise<OidcConfiguration> {
+  const key = `${settings.issuer.href}\u0000${settings.clientId}`;
+  let configurationPromise = oidcConfigurationPromises.get(key);
+  if (!configurationPromise) {
+    configurationPromise = discovery(
       settings.issuer,
       settings.clientId,
-      { client_secret: settings.clientSecret }
+      { client_secret: settings.clientSecret },
+      undefined,
+      settings.issuer.protocol === "https:"
+        ? undefined
+        : { execute: [allowInsecureRequests] }
     ).catch((error: unknown) => {
-      oidcConfigurationPromise = undefined;
+      oidcConfigurationPromises.delete(key);
       throw error;
     });
+    oidcConfigurationPromises.set(key, configurationPromise);
   }
-  return oidcConfigurationPromise;
+  return configurationPromise;
+}
+
+function parseOidcProvider(value: string): OidcProvider | null {
+  return value === "google" || value === "apple" || value === "custom" ? value : null;
+}
+
+function getOidcCallbackQuery(req: Request): URLSearchParams {
+  const savedQuery = (req as Request & { oidcCallbackQuery?: URLSearchParams }).oidcCallbackQuery;
+  return savedQuery ?? new URL(req.originalUrl, "http://localhost").searchParams;
 }
 
 function getCookieValue(req: Request, name: string): string | undefined {
@@ -480,22 +614,23 @@ function setAuthCookie(
   res: Response,
   name: string,
   value: string,
-  maxAgeSeconds: number
+  maxAgeSeconds: number,
+  sameSite: "lax" | "none" = "lax"
 ): void {
   res.cookie(name, value, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production" || sameSite === "none",
+    sameSite,
     path: "/",
     maxAge: maxAgeSeconds * 1000,
   });
 }
 
-function clearAuthCookie(res: Response, name: string): void {
+function clearAuthCookie(res: Response, name: string, sameSite: "lax" | "none" = "lax"): void {
   res.clearCookie(name, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production" || sameSite === "none",
+    sameSite,
     path: "/",
   });
 }
@@ -585,7 +720,7 @@ async function authenticatePortalSession(req: Request): Promise<AuthContext | nu
   if (!settings || !token || !/^[A-Za-z0-9_-]{40,}$/.test(token)) return null;
 
   const result = await authPool.query(
-    `SELECT s.id AS session_id, s.user_id, s.selected_merchant_id,
+    `SELECT s.id AS session_id, s.user_id, s.selected_merchant_id, s.auth_provider,
             u.email, u.display_name, mp.role
      FROM merchant_portal_sessions s
      JOIN portal_users u ON u.id = s.user_id AND u.status = 'active'
@@ -600,11 +735,14 @@ async function authenticatePortalSession(req: Request): Promise<AuthContext | nu
   const row = result.rows[0];
   if (!row) return null;
   const role = PortalRoleSchema.parse(row.role);
+  const authProvider = parseOidcProvider(row.auth_provider);
+  if (!authProvider) throw new Error("Portal session contains an unsupported authentication provider");
   return {
     merchantId: row.selected_merchant_id,
     userId: row.user_id,
     sessionId: row.session_id,
     sessionToken: token,
+    authProvider,
     authType: "portal_session",
     scopes: PORTAL_ROLE_SCOPES[role],
     portalUser: {
@@ -1011,6 +1149,16 @@ const app = express();
 app.use(helmet());
 app.use(cors({ exposedHeaders: ["x-request-id"] }));
 app.use(pinoHttp({
+  serializers: {
+    req: (req: Request) => {
+      const serialized = stdSerializers.req(req);
+      const requestPath = new URL(req.url ?? "/", "http://localhost").pathname;
+      if (requestPath.startsWith("/auth/oidc/") && requestPath.endsWith("/callback")) {
+        return { ...serialized, url: requestPath, query: {} };
+      }
+      return serialized;
+    },
+  },
   genReqId: (_req, res) => {
     const requestId = randomUUID();
     res.setHeader("x-request-id", requestId);
@@ -1024,10 +1172,21 @@ app.use(pinoHttp({
       "req.headers.cookie",
       "req.headers.x-csrf-token",
       "req.headers.authorization",
+      "res.headers.set-cookie",
+      "res.headers.location",
     ],
     censor: "[REDACTED]",
   },
 }));
+app.use((req, _res, next) => {
+  const callbackPath = req.path.startsWith("/auth/oidc/") && req.path.endsWith("/callback");
+  if (callbackPath) {
+    // OIDC GET callbacks carry authorization codes and state in the query string.
+    (req as Request & { oidcCallbackQuery?: URLSearchParams }).oidcCallbackQuery =
+      new URL(req.originalUrl, "http://localhost").searchParams;
+  }
+  next();
+});
 app.use(rateLimitMiddleware);
 app.use(express.json({
   limit: "1mb",
@@ -1035,6 +1194,7 @@ app.use(express.json({
     (req as any).rawBody = Buffer.from(body);
   },
 }));
+app.use(express.urlencoded({ extended: false, limit: "8kb" }));
 
 const { orchestrator, outbox, stripeAdapter, routing, close } = buildOrchestrator();
 
@@ -1103,17 +1263,45 @@ async function rateLimitMiddleware(
 
 app.get("/auth/oidc/status", handler(async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  res.json({ configured: getPortalSettings() !== null });
+  const providers = getOidcProviderStatus();
+  res.json({ configured: Object.values(providers).some(Boolean), providers });
 }));
 
-app.get("/auth/oidc/start", handler(async (_req, res) => {
-  const settings = getPortalSettings();
+async function startOidcLogin(provider: OidcProvider, req: Request, res: Response): Promise<void> {
+  const portalSettings = getPortalSettings();
+  const settings = getOidcProviderSettings(provider, portalSettings);
   res.setHeader("Cache-Control", "no-store");
-  if (!settings) {
+  if (!portalSettings || !settings) {
     res.status(503).json({
       error: "authentication_not_configured",
-      message: "Secure merchant sign-in is not configured",
+      message: `${provider} sign-in is not configured`,
     });
+    return;
+  }
+
+  const intentValue = typeof req.query.intent === "string" ? req.query.intent : undefined;
+  if (
+    (req.query.intent !== undefined && intentValue === undefined) ||
+    (intentValue !== undefined && intentValue !== "login" && intentValue !== "signup")
+  ) {
+    res.status(400).json({ error: "invalid_auth_intent" });
+    return;
+  }
+  const intent: OidcIntent = intentValue === "signup" ? "signup" : "login";
+
+  let configuration: OidcConfiguration;
+  try {
+    configuration = await getOidcConfiguration(settings);
+  } catch (error) {
+    req.log.error({ err: error, provider }, "OIDC provider discovery failed");
+    await recordPortalAuthEvent(portalSettings, {
+      provider,
+      event: "login_denied",
+      outcome: "denied",
+      reasonCode: "provider_unavailable",
+      requestId: getRequestId(req),
+    });
+    res.redirect(303, "/login?error=provider_unavailable");
     return;
   }
 
@@ -1121,41 +1309,72 @@ app.get("/auth/oidc/start", handler(async (_req, res) => {
   const nonce = randomNonce();
   const verifier = randomPKCECodeVerifier();
   const challenge = await calculatePKCECodeChallenge(verifier);
-  await authPool.query(
-    `DELETE FROM portal_oidc_requests WHERE expires_at <= NOW()`
-  );
-  await authPool.query(
-    `INSERT INTO portal_oidc_requests (state_hash, nonce, pkce_verifier, expires_at)
-     VALUES ($1, $2, $3, NOW() + INTERVAL '5 minutes')`,
-    [hashApiKey(state), nonce, verifier]
-  );
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`DELETE FROM portal_oidc_requests WHERE expires_at <= NOW()`);
+    await client.query(
+      `INSERT INTO portal_oidc_requests
+         (state_hash, nonce, pkce_verifier, provider, intent, expires_at)
+       VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '5 minutes')`,
+      [hashApiKey(state), nonce, verifier, provider, intent]
+    );
+    await insertPortalAuthEvent(client, portalSettings, {
+      provider,
+      event: "login_started",
+      outcome: "started",
+      requestId: getRequestId(req),
+    });
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 
-  setAuthCookie(res, OIDC_STATE_COOKIE, state, 5 * 60);
-  const configuration = await getOidcConfiguration(settings);
+  setAuthCookie(
+    res,
+    getOidcStateCookie(provider),
+    state,
+    5 * 60,
+    provider === "apple" ? "none" : "lax"
+  );
   const authorizationUrl = buildAuthorizationUrl(configuration, {
     redirect_uri: settings.redirectUri.href,
     response_type: "code",
-    scope: "openid email profile",
+    scope: provider === "apple" ? "openid email name" : "openid email profile",
+    ...(provider === "apple" ? { response_mode: "form_post" } : {}),
     state,
     nonce,
     code_challenge: challenge,
     code_challenge_method: "S256",
+    ...(provider === "google" ? { prompt: "select_account" } : {}),
   });
   res.redirect(302, authorizationUrl.href);
-}));
+}
 
-app.get("/auth/oidc/callback", handler(async (req, res) => {
-  const settings = getPortalSettings();
+async function completeOidcLogin(provider: OidcProvider, req: Request, res: Response): Promise<void> {
+  const portalSettings = getPortalSettings();
+  const settings = getOidcProviderSettings(provider, portalSettings);
   res.setHeader("Cache-Control", "no-store");
-  clearAuthCookie(res, OIDC_STATE_COOKIE);
-  if (!settings) {
+  const stateCookieName = getOidcStateCookie(provider);
+  const stateCookieSameSite = provider === "apple" ? "none" : "lax";
+  clearAuthCookie(res, stateCookieName, stateCookieSameSite);
+  if (!portalSettings || !settings) {
     res.status(503).json({ error: "authentication_not_configured" });
     return;
   }
 
-  const state = typeof req.query.state === "string" ? req.query.state : "";
-  const stateCookie = getCookieValue(req, OIDC_STATE_COOKIE);
-  const code = typeof req.query.code === "string" ? req.query.code : "";
+  const callbackQuery = getOidcCallbackQuery(req);
+  const callbackValue = (name: string): string | undefined => {
+    const bodyValue = (req.body as Record<string, unknown> | undefined)?.[name];
+    if (typeof bodyValue === "string") return bodyValue;
+    return callbackQuery.get(name) ?? undefined;
+  };
+  const state = callbackValue("state") ?? "";
+  const stateCookie = getCookieValue(req, stateCookieName);
+  const code = callbackValue("code") ?? "";
   if (
     !state ||
     !stateCookie ||
@@ -1163,84 +1382,261 @@ app.get("/auth/oidc/callback", handler(async (req, res) => {
     Buffer.byteLength(state) !== Buffer.byteLength(stateCookie) ||
     !timingSafeEqual(Buffer.from(state), Buffer.from(stateCookie))
   ) {
+    await recordPortalAuthEvent(portalSettings, {
+      provider,
+      event: "login_denied",
+      outcome: "denied",
+      reasonCode: "invalid_state",
+      requestId: getRequestId(req),
+    });
     res.redirect(303, "/login?error=sign_in_failed");
     return;
   }
 
   const stateResult = await authPool.query(
     `DELETE FROM portal_oidc_requests
-     WHERE state_hash = $1 AND expires_at > NOW()
-     RETURNING nonce, pkce_verifier`,
-    [hashApiKey(state)]
+     WHERE state_hash = $1 AND provider = $2 AND expires_at > NOW()
+     RETURNING nonce, pkce_verifier, intent`,
+    [hashApiKey(state), provider]
   );
   const oidcRequest = stateResult.rows[0];
   if (!oidcRequest) {
+    await recordPortalAuthEvent(portalSettings, {
+      provider,
+      event: "login_denied",
+      outcome: "denied",
+      reasonCode: "expired_or_mismatched_state",
+      requestId: getRequestId(req),
+    });
     res.redirect(303, "/login?error=sign_in_expired");
     return;
   }
 
-  const callbackUrl = new URL(req.originalUrl, settings.redirectUri);
-  if (callbackUrl.pathname !== settings.redirectUri.pathname) {
+  if (callbackValue("error") !== undefined || !code) {
+    await recordPortalAuthEvent(portalSettings, {
+      provider,
+      event: "login_denied",
+      outcome: "denied",
+      reasonCode: "provider_declined",
+      requestId: getRequestId(req),
+    });
     res.redirect(303, "/login?error=sign_in_failed");
     return;
   }
-  const configuration = await getOidcConfiguration(settings);
-  const tokens = await authorizationCodeGrant(configuration, callbackUrl, {
-    expectedState: state,
-    expectedNonce: oidcRequest.nonce,
-    pkceCodeVerifier: oidcRequest.pkce_verifier,
-  });
-  const claims = tokens.claims();
+
+  const callbackUrl = new URL(settings.redirectUri.href);
+  for (const [name, value] of callbackQuery.entries()) {
+    callbackUrl.searchParams.set(name, value);
+  }
+  for (const [name, value] of Object.entries(req.body ?? {})) {
+    if (typeof value === "string") callbackUrl.searchParams.set(name, value);
+  }
   if (
-    !claims ||
-    typeof claims.sub !== "string" ||
-    typeof claims.email !== "string" ||
-    claims.email_verified !== true
+    callbackUrl.pathname !== settings.redirectUri.pathname ||
+    callbackUrl.origin !== settings.redirectUri.origin
   ) {
+    await recordPortalAuthEvent(portalSettings, {
+      provider,
+      event: "login_denied",
+      outcome: "denied",
+      reasonCode: "invalid_callback",
+      requestId: getRequestId(req),
+    });
+    res.redirect(303, "/login?error=sign_in_failed");
+    return;
+  }
+  let claims: ReturnType<Awaited<ReturnType<typeof authorizationCodeGrant>>["claims"]>;
+  try {
+    const configuration = await getOidcConfiguration(settings);
+    const tokens = await authorizationCodeGrant(configuration, callbackUrl, {
+      expectedState: state,
+      expectedNonce: oidcRequest.nonce,
+      pkceCodeVerifier: oidcRequest.pkce_verifier,
+    });
+    claims = tokens.claims();
+  } catch {
+    await recordPortalAuthEvent(portalSettings, {
+      provider,
+      event: "login_denied",
+      outcome: "denied",
+      reasonCode: "provider_response_invalid",
+      requestId: getRequestId(req),
+    });
     res.redirect(303, "/login?error=verified_email_required");
     return;
   }
 
-  const email = claims.email.trim().toLowerCase();
-  if (!email || email.length > 320) {
+  const claimEmail = claims && typeof claims.email === "string" ? claims.email : undefined;
+  if (!claims || typeof claims.sub !== "string" || claims.email_verified !== true) {
+    await recordPortalAuthEvent(portalSettings, {
+      email: claimEmail,
+      provider,
+      event: "login_denied",
+      outcome: "denied",
+      reasonCode: "verified_email_required",
+      requestId: getRequestId(req),
+    });
     res.redirect(303, "/login?error=verified_email_required");
     return;
   }
+
+  const emailResult = z.string().trim().email().max(320).safeParse(claimEmail);
+  if (!emailResult.success) {
+    await recordPortalAuthEvent(portalSettings, {
+      email: claimEmail,
+      provider,
+      event: "login_denied",
+      outcome: "denied",
+      reasonCode: "invalid_email",
+      requestId: getRequestId(req),
+    });
+    res.redirect(303, "/login?error=verified_email_required");
+    return;
+  }
+  const email = emailResult.data.toLowerCase();
+  const displayName = claims && typeof claims.name === "string" && claims.name.trim()
+    ? claims.name.trim().slice(0, 200)
+    : email.split("@")[0];
 
   const client = await authPool.connect();
   let sessionToken: string | undefined;
   try {
     await client.query("BEGIN");
     const invitation = await client.query(
-      `SELECT 1
+      `SELECT mp.user_id, u.status AS user_status
        FROM merchant_portal_memberships mp
        JOIN merchants m ON m.id = mp.merchant_id AND m.status = 'active'
+       LEFT JOIN portal_users u ON u.id = mp.user_id
        WHERE LOWER(mp.invited_email) = $1 AND mp.status = 'active'
+       ORDER BY (mp.user_id IS NULL), mp.created_at, mp.id
        LIMIT 1`,
       [email]
     );
     if (!invitation.rows[0]) {
-      await client.query("ROLLBACK");
+      if (oidcRequest.intent === "signup") {
+        await client.query(
+          `INSERT INTO portal_signup_requests
+             (id, email, display_name, provider, request_id)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (LOWER(email)) WHERE status = 'pending'
+           DO UPDATE SET
+             display_name = EXCLUDED.display_name,
+             provider = EXCLUDED.provider,
+             request_id = EXCLUDED.request_id,
+             updated_at = NOW()`,
+          [randomUUID(), email, displayName, provider, getRequestId(req)]
+        );
+        await insertPortalAuthEvent(client, portalSettings, {
+          email,
+          provider,
+          event: "signup_requested",
+          outcome: "pending",
+          reasonCode: "membership_approval_required",
+          requestId: getRequestId(req),
+        });
+        await client.query("COMMIT");
+        res.redirect(303, "/login?status=access_request_submitted");
+      } else {
+        await insertPortalAuthEvent(client, portalSettings, {
+          email,
+          provider,
+          event: "login_denied",
+          outcome: "denied",
+          reasonCode: "membership_required",
+          requestId: getRequestId(req),
+        });
+        await client.query("COMMIT");
+        res.redirect(303, "/login?error=access_not_provisioned");
+      }
+      return;
+    }
+
+    const identityResult = await client.query(
+      `SELECT u.id, u.status
+       FROM portal_user_identities i
+       JOIN portal_users u ON u.id = i.user_id
+       WHERE i.issuer = $1 AND i.subject = $2
+       FOR UPDATE OF u`,
+      [settings.issuer.href, claims.sub]
+    );
+    let user = identityResult.rows[0] as { id: string; status: string } | undefined;
+    if (user && invitation.rows[0].user_id && invitation.rows[0].user_id !== user.id) {
+      await insertPortalAuthEvent(client, portalSettings, {
+        email,
+        provider,
+        event: "login_denied",
+        outcome: "denied",
+        reasonCode: "membership_identity_conflict",
+        requestId: getRequestId(req),
+      });
+      await client.query("COMMIT");
       res.redirect(303, "/login?error=access_not_provisioned");
       return;
     }
 
-    const displayName = typeof claims.name === "string" && claims.name.trim()
-      ? claims.name.trim().slice(0, 200)
-      : email.split("@")[0];
-    const userResult = await client.query(
-      `INSERT INTO portal_users (id, issuer, subject, email, display_name)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (issuer, subject) DO UPDATE SET
-         email = EXCLUDED.email,
-         display_name = EXCLUDED.display_name,
-         updated_at = NOW()
-       RETURNING id, status`,
-      [randomUUID(), settings.issuer.href, claims.sub, email, displayName]
-    );
-    const user = userResult.rows[0];
+    if (!user && invitation.rows[0].user_id) {
+      user = {
+        id: invitation.rows[0].user_id,
+        status: invitation.rows[0].user_status,
+      };
+    }
+
+    if (!user) {
+      const userResult = await client.query(
+        `INSERT INTO portal_users (id, issuer, subject, email, display_name)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (issuer, subject) DO UPDATE SET
+           email = EXCLUDED.email,
+           display_name = EXCLUDED.display_name,
+           updated_at = NOW()
+         RETURNING id, status`,
+        [randomUUID(), settings.issuer.href, claims.sub, email, displayName]
+      );
+      user = userResult.rows[0];
+    }
+    if (!user) throw new Error("Portal user was not resolved");
+
     if (user.status !== "active") {
-      await client.query("ROLLBACK");
+      await insertPortalAuthEvent(client, portalSettings, {
+        userId: user.id,
+        email,
+        provider,
+        event: "login_denied",
+        outcome: "denied",
+        reasonCode: "account_suspended",
+        requestId: getRequestId(req),
+      });
+      await client.query("COMMIT");
+      res.redirect(303, "/login?error=access_not_provisioned");
+      return;
+    }
+
+    await client.query(
+      `UPDATE portal_users
+       SET email = $2, display_name = $3, updated_at = NOW()
+       WHERE id = $1`,
+      [user.id, email, displayName]
+    );
+    await client.query(
+      `INSERT INTO portal_user_identities (id, user_id, issuer, subject)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (issuer, subject) DO NOTHING`,
+      [randomUUID(), user.id, settings.issuer.href, claims.sub]
+    );
+    const identityOwner = await client.query(
+      `SELECT user_id FROM portal_user_identities WHERE issuer = $1 AND subject = $2`,
+      [settings.issuer.href, claims.sub]
+    );
+    if (identityOwner.rows[0]?.user_id !== user.id) {
+      await insertPortalAuthEvent(client, portalSettings, {
+        email,
+        provider,
+        event: "login_denied",
+        outcome: "denied",
+        reasonCode: "identity_conflict",
+        requestId: getRequestId(req),
+      });
+      await client.query("COMMIT");
       res.redirect(303, "/login?error=access_not_provisioned");
       return;
     }
@@ -1253,7 +1649,7 @@ app.get("/auth/oidc/callback", handler(async (req, res) => {
          AND m.status = 'active'
          AND mp.user_id IS NULL
          AND LOWER(mp.invited_email) = $2
-         AND mp.status = 'active'`,
+           AND mp.status = 'active'`,
       [user.id, email]
     );
     const membershipResult = await client.query(
@@ -1274,13 +1670,14 @@ app.get("/auth/oidc/callback", handler(async (req, res) => {
     sessionToken = randomBytes(32).toString("base64url");
     await client.query(
       `INSERT INTO merchant_portal_sessions
-         (id, token_hash, user_id, selected_merchant_id, expires_at)
-       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '8 hours')`,
+         (id, token_hash, user_id, selected_merchant_id, auth_provider, expires_at)
+       VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '8 hours')`,
       [
         randomUUID(),
         hashApiKey(sessionToken),
         user.id,
         membership.merchant_id,
+        provider,
       ]
     );
     await client.query(
@@ -1288,6 +1685,14 @@ app.get("/auth/oidc/callback", handler(async (req, res) => {
        VALUES ($1, $2, $3, 'login', $4)`,
       [randomUUID(), user.id, membership.merchant_id, getRequestId(req)]
     );
+    await insertPortalAuthEvent(client, portalSettings, {
+      userId: user.id,
+      email,
+      provider,
+      event: "login_succeeded",
+      outcome: "success",
+      requestId: getRequestId(req),
+    });
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -1299,6 +1704,61 @@ app.get("/auth/oidc/callback", handler(async (req, res) => {
   if (!sessionToken) throw new Error("Portal session was not created");
   setAuthCookie(res, PORTAL_SESSION_COOKIE, sessionToken, PORTAL_SESSION_DURATION_SECONDS);
   res.redirect(303, "/");
+}
+
+app.get("/auth/oidc/start", handler(async (req, res) => {
+  await startOidcLogin("custom", req, res);
+}));
+
+app.get("/auth/oidc/:provider/start", handler(async (req, res) => {
+  const provider = parseOidcProvider(req.params.provider);
+  if (!provider) {
+    res.status(404).json({ error: "provider_not_found" });
+    return;
+  }
+  await startOidcLogin(provider, req, res);
+}));
+
+app.get("/auth/oidc/callback", handler(async (req, res) => {
+  await completeOidcLogin("custom", req, res);
+}));
+
+app.get("/auth/oidc/:provider/callback", handler(async (req, res) => {
+  const provider = parseOidcProvider(req.params.provider);
+  if (!provider) {
+    res.status(404).json({ error: "provider_not_found" });
+    return;
+  }
+  await completeOidcLogin(provider, req, res);
+}));
+
+app.post("/auth/oidc/apple/callback", handler(async (req, res) => {
+  await completeOidcLogin("apple", req, res);
+}));
+
+app.get("/auth/activity", requireAuth, handler(async (req, res) => {
+  const context = getAuthContext(req);
+  const settings = getPortalSettings();
+  if (
+    context.authType !== "portal_session" ||
+    !context.userId ||
+    !context.portalUser ||
+    !settings
+  ) {
+    res.status(403).json({ error: "forbidden" });
+    return;
+  }
+  const emailHash = portalAuthEmailHash(context.portalUser.email, settings.sessionSecret);
+  const result = await authPool.query(
+    `SELECT provider, event, outcome, reason_code, request_id, created_at
+     FROM portal_auth_events
+     WHERE user_id = $1 OR email_hash = $2
+     ORDER BY created_at DESC
+     LIMIT 50`,
+    [context.userId, emailHash]
+  );
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ events: result.rows });
 }));
 
 app.get("/auth/session", handler(async (req, res) => {
@@ -1416,6 +1876,16 @@ app.post("/auth/logout", handler(async (req, res) => {
        VALUES ($1, $2, $3, 'logout', $4)`,
       [randomUUID(), context.userId, context.merchantId, getRequestId(req)]
     );
+    if (context.authProvider && context.portalUser) {
+      await insertPortalAuthEvent(client, settings, {
+        userId: context.userId,
+        email: context.portalUser.email,
+        provider: context.authProvider,
+        event: "logout",
+        outcome: "success",
+        requestId: getRequestId(req),
+      });
+    }
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");

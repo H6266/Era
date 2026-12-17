@@ -8,14 +8,14 @@ import {
   Activity,
   Webhook
 } from "lucide-react";
-import { lazy, Suspense, type ReactNode } from "react";
+import { lazy, Suspense, useState, type ReactNode } from "react";
 import {
   Link,
   Navigate,
   Route,
   Routes,
 } from "react-router-dom";
-import { ApiError, portalApi, type ApiScope } from "./api";
+import { ApiError, portalApi, type ApiScope, type PortalAuthProvider } from "./api";
 import { SessionContext, usePortalSession } from "./session-context";
 import { formatMinorUnits } from "./format";
 import AppLayout from "./components/layout/AppLayout";
@@ -27,6 +27,7 @@ const ApiKeysPage = lazy(() => import("./features/api-keys/ApiKeysPage"));
 const RefundsPage = lazy(() => import("./features/refunds/RefundsPage"));
 const SettlementsPage = lazy(() => import("./features/settlements/SettlementsPage"));
 const RefundSettingsPage = lazy(() => import("./features/settings/RefundSettingsPage"));
+const SecurityActivityPage = lazy(() => import("./features/settings/SecurityActivityPage"));
 const TransfersPage = lazy(() => import("./features/transfers/TransfersPage"));
 const DisputesPage = lazy(() => import("./features/disputes/DisputesPage"));
 const ReconciliationPage = lazy(() => import("./features/reconciliation/ReconciliationPage"));
@@ -118,6 +119,7 @@ function App() {
             <Route path="/webhooks" element={<ScopeRequired scope="webhooks:read"><WebhooksPage /></ScopeRequired>} />
             <Route path="/developer" element={<ScopeRequired anyOf={["api_keys:read", "webhooks:read"]}><DeveloperPage /></ScopeRequired>} />
             <Route path="/settings" element={<ScopeRequired anyOf={["policies:read", "policies:write"]}><RefundSettingsPage /></ScopeRequired>} />
+            <Route path="/security" element={<SecurityActivityPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>
@@ -127,18 +129,25 @@ function App() {
 }
 
 function LoginPage() {
+  const [intent, setIntent] = useState<"login" | "signup">("login");
   const authStatus = useQuery({
     queryKey: ["portal-auth-status"],
     queryFn: portalApi.getAuthStatus,
     retry: false
   });
   const signInError = new URLSearchParams(window.location.search).get("error");
+  const signInStatus = new URLSearchParams(window.location.search).get("status");
   const signInMessages: Record<string, string> = {
     sign_in_failed: "Sign-in could not be completed. Please try again.",
     sign_in_expired: "Your sign-in request expired. Please start again.",
     verified_email_required: "Your identity provider must return a verified email address.",
-    access_not_provisioned: "Your verified account does not have an active ERA merchant membership."
+    access_not_provisioned: "Your verified account does not have an active ERA merchant membership.",
+    provider_unavailable: "The identity provider could not be reached. Please try again shortly."
   };
+  const providers: Array<{ provider: PortalAuthProvider; label: string }> = [
+    { provider: "google", label: "Google (Gmail)" },
+    { provider: "apple", label: "Apple" }
+  ];
 
   return (
     <main className="login-page">
@@ -148,11 +157,20 @@ function LoginPage() {
           <span>ERA</span>
         </div>
         <div className="login-eyebrow">MERCHANT PORTAL</div>
-        <h1>Your business,<br />in clear view.</h1>
-        <p>Sign in securely to manage payments, developer tools, and your ERA account.</p>
+        <h1 aria-label={intent === "signup" ? "Request access to ERA" : "Your business, in clear view"}>
+          {intent === "signup" ? <>Request access<br />to ERA.</> : <>Your business,<br />in clear view.</>}
+        </h1>
+        <p>{intent === "signup"
+          ? "Verify your email with a trusted provider. An ERA administrator must approve your merchant access."
+          : "Sign in securely to manage payments, developer tools, and your ERA account."}</p>
         {signInError && (
           <div className="notice notice-error" role="alert">
             {signInMessages[signInError] ?? "Sign-in could not be completed."}
+          </div>
+        )}
+        {signInStatus === "access_request_submitted" && (
+          <div className="notice notice-success" role="status">
+            Your access request was recorded. An ERA administrator must approve your merchant membership before you can sign in.
           </div>
         )}
         {authStatus.isError && (
@@ -165,13 +183,38 @@ function LoginPage() {
             Secure sign-in is not configured. Contact your ERA administrator.
           </div>
         )}
+        <div className="login-provider-list">
+          {providers.map(({ provider, label }) => {
+            const configured = authStatus.data?.providers?.[provider] === true;
+            return (
+              <button
+                key={provider}
+                className="button button-secondary login-provider-button"
+                disabled={authStatus.isPending || authStatus.isError || !configured}
+                onClick={() => portalApi.startLogin(provider, intent)}
+              >
+                {intent === "signup" ? "Request access with" : "Continue with"} {label}
+                {!configured && !authStatus.isPending && <span className="provider-unavailable">Not configured</span>}
+              </button>
+            );
+          })}
+          {authStatus.data?.providers?.custom && (
+            <button
+              className="button button-primary login-button"
+              disabled={authStatus.isPending || authStatus.isError}
+              onClick={() => portalApi.startLogin("custom", intent)}
+            >
+              {intent === "signup" ? "Request access with" : "Continue with"} configured identity provider
+              <ShieldCheck size={17} />
+            </button>
+          )}
+        </div>
         <button
-          className="button button-primary login-button"
-          disabled={authStatus.isPending || authStatus.isError || !authStatus.data?.configured}
-          onClick={() => portalApi.startLogin()}
+          type="button"
+          className="login-mode-toggle"
+          onClick={() => setIntent((current) => current === "login" ? "signup" : "login")}
         >
-          {authStatus.isPending ? "Checking secure sign-in…" : "Continue with secure sign-in"}
-          <ShieldCheck size={17} />
+          {intent === "signup" ? "Already have access? Sign in" : "New to ERA? Request access"}
         </button>
         <div className="login-footnote">
           <ShieldCheck size={15} />

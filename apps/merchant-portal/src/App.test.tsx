@@ -546,4 +546,43 @@ describe("merchant portal overview", () => {
       expectedProviderRef: "provider-1"
     });
   });
+
+  it("offers Google and Apple login plus an approval-gated access-request mode", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({ error: "unauthorized" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      if (path === "/auth/oidc/status") {
+        return new Response(JSON.stringify({
+          configured: true,
+          providers: { google: true, apple: true, custom: false }
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }));
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/login"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    const googleButton = await screen.findByRole("button", { name: /Continue with Google \(Gmail\)/ });
+    await waitFor(() => expect(googleButton).toBeEnabled());
+    expect(screen.getByRole("button", { name: /Continue with Apple/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "New to ERA? Request access" }));
+
+    expect(screen.getByRole("heading", { name: /Request access to ERA/ })).toBeInTheDocument();
+    expect(screen.getByText(/An ERA administrator must approve your merchant access/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Request access with Google \(Gmail\)/ })).toBeEnabled();
+  });
 });

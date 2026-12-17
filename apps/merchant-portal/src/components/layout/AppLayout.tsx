@@ -55,7 +55,8 @@ export default function AppLayout(): ReactNode {
     { label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope },
     { label: "API keys", to: "/api-keys", icon: KeyRound, scope: "api_keys:read" as ApiScope },
     { label: "Developer tools", to: "/developer", icon: Code2, scope: "api_keys:read" as ApiScope },
-    { label: "Settings", to: "/settings", icon: Settings, scope: "policies:read" as ApiScope }
+    { label: "Settings", to: "/settings", icon: Settings, scope: "policies:read" as ApiScope },
+    { label: "Sign-in activity", to: "/security", icon: ShieldCheck, scope: "payments:read" as ApiScope }
   ].find((item) => item.to === location.pathname)?.label ?? "Workspace";
 
   async function handleLogout() {
@@ -154,9 +155,12 @@ export default function AppLayout(): ReactNode {
           )}
         </nav>
         <div className="sidebar-bottom">
+          <div className="nav-section-label">ACCOUNT</div>
+          <NavLink to="/security" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+            <ShieldCheck size={17} strokeWidth={1.8} aria-hidden="true" /><span>Sign-in activity</span>
+          </NavLink>
           {canReadPolicies && (
             <>
-              <div className="nav-section-label">ACCOUNT</div>
               <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
                 <Settings size={17} strokeWidth={1.8} aria-hidden="true" /><span>Settings</span>
               </NavLink>

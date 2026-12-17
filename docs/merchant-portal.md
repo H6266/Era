@@ -61,32 +61,65 @@ known operational prerequisite, not a self-service workflow.
 
 ## Authentication and deployment
 
-The API uses an OIDC Authorization Code flow with PKCE, state, and nonce. It
-requires a verified email claim and an existing active membership; there is no
-self-service account or membership provisioning. The API stores only a hash of
-the opaque session token, sends it in a `Secure` (in production), `HttpOnly`,
-`SameSite=Lax` cookie, and uses an origin-bound CSRF token for session-authenticated
-mutations. Session lifetime is eight hours. API-key authentication remains
-available for machine clients and is not used by browser code.
+The portal supports separate Google (Gmail) and Apple OIDC Authorization Code
+flows with PKCE, provider-bound state, and nonce. Each provider requires a
+verified email claim. An existing active membership is required to sign in.
+People without one can submit a request using the “Request access” flow; a
+request remains pending and never creates a user membership or grants merchant
+access. A trusted administrator must review and provision it.
 
-Configure all settings together:
+The API stores only a hash of the opaque session token, sends it in a `Secure`
+(in production), `HttpOnly`, `SameSite=Lax` cookie, and uses an origin-bound
+CSRF token for session-authenticated mutations. Session lifetime is eight
+hours. API-key authentication remains available for machine clients and is not
+used by browser code.
+
+Register these exact HTTPS callback URLs in the provider consoles, then set the
+provider-specific credentials in the API environment:
 
 ```text
-ERA_OIDC_ISSUER=https://identity.example/tenant
-ERA_OIDC_CLIENT_ID=<registered confidential-client id>
-ERA_OIDC_CLIENT_SECRET=<secret from the deployment secret manager>
-ERA_OIDC_REDIRECT_URI=https://portal.example.com/auth/oidc/callback
 ERA_SESSION_SECRET=<at least 32 cryptographically random bytes>
 ERA_PORTAL_ORIGIN=https://portal.example.com
+ERA_GOOGLE_CLIENT_ID=<Google OAuth client id>
+ERA_GOOGLE_CLIENT_SECRET=<secret from the deployment secret manager>
+ERA_GOOGLE_REDIRECT_URI=https://portal.example.com/auth/oidc/google/callback
+ERA_APPLE_CLIENT_ID=<Sign in with Apple Services ID>
+ERA_APPLE_CLIENT_SECRET=<short-lived ES256 client-secret JWT>
+ERA_APPLE_REDIRECT_URI=https://portal.example.com/auth/oidc/apple/callback
 ERA_ENVIRONMENT=sandbox
 ```
 
-Register the redirect URI exactly with the identity provider. Production
-issuer and callback URLs must use HTTPS. `ERA_PORTAL_ORIGIN` must be the exact
-origin that serves the portal and proxies API requests; the application uses
-same-origin requests and does not support a browser-to-API cross-origin session.
-Use the identity provider's policy to require MFA and appropriate sign-in
-controls. The portal does not implement MFA itself.
+For Apple, generate the client-secret JWT using the Apple Developer team ID,
+key ID, and Sign in with Apple private key. Do not commit the key or paste
+secrets into source control or chat. The API accepts each provider's credentials
+independently. The older `ERA_OIDC_*` variables remain available for one
+additional generic OIDC provider using `/auth/oidc/callback`.
+
+`ERA_PORTAL_ORIGIN` must exactly match the origin that serves the portal and
+proxies API requests; the browser uses same-origin requests. Set these values
+through the deployment secret manager or the local root `.env` file. The API
+development command loads that file, and Docker Compose passes the values
+through to the API container. Use the identity provider's policy to require MFA
+and appropriate sign-in controls; the portal does not implement MFA itself.
+
+Pending access requests are stored in `portal_signup_requests` for trusted
+administrator review. After verifying the request, use the normal merchant
+provisioning process to create the merchant and active membership, then mark
+the request `approved`; set it to `rejected` when declining it. For example,
+administrators can review pending rows with:
+
+```sql
+SELECT id, email, display_name, provider, created_at
+FROM portal_signup_requests
+WHERE status = 'pending'
+ORDER BY created_at;
+```
+
+There is deliberately no unauthenticated approval endpoint or automatic
+membership creation. The portal's **Sign-in activity** page shows the current
+user's recent provider and access-request events. Audit events contain a
+keyed email hash rather than the raw email and never store tokens, codes, or
+client secrets.
 
 Set `ERA_ENVIRONMENT` explicitly to `sandbox` or `live` only when that accurately
 describes the deployment. Otherwise the UI shows that the environment has not
@@ -94,9 +127,9 @@ been configured. The API does not infer a live/sandbox label from a payment
 status.
 
 For local development, the Vite server proxies API paths to `localhost:8080`.
-The OIDC callback registered for the local identity-provider configuration
-should therefore be `http://localhost:5173/auth/oidc/callback`. Plain HTTP is
-accepted only for localhost outside production.
+Use `http://localhost:5173/auth/oidc/google/callback` and
+`http://localhost:5173/auth/oidc/apple/callback` as local callback URLs.
+Plain HTTP is accepted only for localhost outside production.
 
 Apply the database schema before starting the API:
 

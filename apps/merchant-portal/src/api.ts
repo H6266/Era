@@ -18,6 +18,23 @@ export interface PortalSession {
 
 export interface PortalAuthStatus {
   configured: boolean;
+  providers: {
+    google: boolean;
+    apple: boolean;
+    custom: boolean;
+  };
+}
+
+export type PortalAuthProvider = keyof PortalAuthStatus["providers"];
+export type PortalAuthIntent = "login" | "signup";
+
+export interface PortalAuthActivityEvent {
+  provider: PortalAuthProvider;
+  event: "login_started" | "login_succeeded" | "login_denied" | "signup_requested" | "logout";
+  outcome: "started" | "success" | "denied" | "pending";
+  reason_code: string | null;
+  request_id: string;
+  created_at: string;
 }
 
 export type ApiScope =
@@ -298,6 +315,8 @@ async function request<T>(
 
 export const portalApi = {
   getAuthStatus: () => request<PortalAuthStatus>("/auth/oidc/status"),
+  getAuthActivity: async () =>
+    (await request<{ events: PortalAuthActivityEvent[] }>("/auth/activity")).events,
   getSession: () => request<PortalSession>("/auth/session"),
   getMerchantSummary: async () =>
     (await request<{ currencies: MerchantCurrencySummary[] }>("/merchant/summary")).currencies,
@@ -504,7 +523,7 @@ export const portalApi = {
       { method: "POST", body: JSON.stringify({ merchantId }) },
       csrfToken
     ),
-  startLogin: () => {
-    window.location.assign("/auth/oidc/start");
+  startLogin: (provider: PortalAuthProvider, intent: PortalAuthIntent) => {
+    window.location.assign(`/auth/oidc/${provider}/start?intent=${intent}`);
   }
 };

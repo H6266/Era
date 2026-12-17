@@ -12,7 +12,14 @@
 
 import { createServer } from "node:http";
 import assert from "node:assert";
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  generateKeyPairSync,
+  randomBytes,
+  randomUUID,
+  sign as signJwt,
+} from "node:crypto";
 import { Pool } from "pg";
 import { app, close } from "../index.js";
 
@@ -79,8 +86,15 @@ async function main() {
   }
 
   async function get(path: string, headers: Record<string, string> = {}) {
-    const res = await fetch(`${base}${path}`, { headers });
-    return { status: res.status, json: await res.json() };
+    const res = await fetch(`${base}${path}`, { headers, redirect: "manual" });
+    return {
+      status: res.status,
+      json: res.headers.get("content-type")?.includes("application/json")
+        ? await res.json()
+        : null,
+      location: res.headers.get("location"),
+      requestId: res.headers.get("x-request-id"),
+    };
   }
 
   async function del(path: string, headers: Record<string, string> = {}) {
@@ -466,15 +480,218 @@ async function main() {
     ERA_OIDC_CLIENT_ID: process.env.ERA_OIDC_CLIENT_ID,
     ERA_OIDC_CLIENT_SECRET: process.env.ERA_OIDC_CLIENT_SECRET,
     ERA_OIDC_REDIRECT_URI: process.env.ERA_OIDC_REDIRECT_URI,
+    ERA_GOOGLE_CLIENT_ID: process.env.ERA_GOOGLE_CLIENT_ID,
+    ERA_GOOGLE_CLIENT_SECRET: process.env.ERA_GOOGLE_CLIENT_SECRET,
+    ERA_GOOGLE_REDIRECT_URI: process.env.ERA_GOOGLE_REDIRECT_URI,
+    ERA_APPLE_CLIENT_ID: process.env.ERA_APPLE_CLIENT_ID,
+    ERA_APPLE_CLIENT_SECRET: process.env.ERA_APPLE_CLIENT_SECRET,
+    ERA_APPLE_REDIRECT_URI: process.env.ERA_APPLE_REDIRECT_URI,
     ERA_SESSION_SECRET: process.env.ERA_SESSION_SECRET,
     ERA_PORTAL_ORIGIN: process.env.ERA_PORTAL_ORIGIN,
   };
-  process.env.ERA_OIDC_ISSUER = "http://localhost:9000";
+  process.env.ERA_OIDC_ISSUER = "http://127.0.0.1:9000";
   process.env.ERA_OIDC_CLIENT_ID = "portal-integration-test";
   process.env.ERA_OIDC_CLIENT_SECRET = "test-client-secret";
   process.env.ERA_OIDC_REDIRECT_URI = `${portalOrigin}/auth/oidc/callback`;
+  process.env.ERA_GOOGLE_CLIENT_ID = "google-integration-test";
+  process.env.ERA_GOOGLE_CLIENT_SECRET = "google-client-secret";
+  process.env.ERA_GOOGLE_REDIRECT_URI = `${portalOrigin}/auth/oidc/google/callback`;
+  process.env.ERA_APPLE_CLIENT_ID = "apple-integration-test";
+  process.env.ERA_APPLE_CLIENT_SECRET = "apple-client-secret";
+  process.env.ERA_APPLE_REDIRECT_URI = `${portalOrigin}/auth/oidc/apple/callback`;
   process.env.ERA_SESSION_SECRET = sessionSecret;
   process.env.ERA_PORTAL_ORIGIN = portalOrigin;
+  const providerStatus = await get("/auth/oidc/status");
+  assert.equal(providerStatus.status, 200, JSON.stringify(providerStatus.json));
+  assert.deepEqual(providerStatus.json, {
+    configured: true,
+    providers: { google: true, apple: true, custom: true },
+  });
+
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const publicJwk = publicKey.export({ format: "jwk" });
+  const signupEmail = `signup-${testRunId}@example.test`;
+  let oidcNonce = "";
+  const mockIssuer = createServer((req, res) => {
+    const requestPath = new URL(req.url ?? "/", "http://localhost").pathname;
+    res.setHeader("Content-Type", "application/json");
+    if (requestPath === "/.well-known/openid-configuration") {
+      res.end(JSON.stringify({
+        issuer: "http://127.0.0.1:9000/",
+        authorization_endpoint: "http://127.0.0.1:9000/authorize",
+        token_endpoint: "http://127.0.0.1:9000/token",
+        jwks_uri: "http://127.0.0.1:9000/jwks",
+        response_types_supported: ["code"],
+        subject_types_supported: ["public"],
+        id_token_signing_alg_values_supported: ["RS256"],
+        token_endpoint_auth_methods_supported: ["client_secret_post"],
+        code_challenge_methods_supported: ["S256"],
+      }));
+      return;
+    }
+    if (requestPath === "/jwks") {
+      res.end(JSON.stringify({
+        keys: [{ ...publicJwk, kid: "auth-test-key", use: "sig", alg: "RS256" }],
+      }));
+      return;
+    }
+    if (requestPath === "/token") {
+      const base64url = (value: unknown) =>
+        Buffer.from(JSON.stringify(value)).toString("base64url");
+      const unsignedToken = `${base64url({ alg: "RS256", kid: "auth-test-key", typ: "JWT" })}.${base64url({
+        iss: "http://127.0.0.1:9000/",
+        sub: `signup-${testRunId}`,
+        aud: "portal-integration-test",
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        iat: Math.floor(Date.now() / 1000),
+        nonce: oidcNonce,
+        email: signupEmail,
+        email_verified: true,
+        name: "Signup Test User",
+      })}`;
+      const signature = signJwt("RSA-SHA256", Buffer.from(unsignedToken), privateKey).toString("base64url");
+      res.end(JSON.stringify({
+        access_token: "integration-test-access-token",
+        token_type: "Bearer",
+        expires_in: 3600,
+        id_token: `${unsignedToken}.${signature}`,
+      }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "not_found" }));
+  });
+  await new Promise<void>((resolve, reject) => {
+    mockIssuer.once("error", reject);
+    mockIssuer.listen(9000, "0.0.0.0", resolve);
+  });
+  async function submitSignupRequest() {
+    const signupStart = await fetch(`${base}/auth/oidc/custom/start?intent=signup`, {
+      redirect: "manual",
+    });
+    assert.equal(signupStart.status, 302);
+    const signupAuthorizationUrl = new URL(signupStart.headers.get("location") ?? "");
+    const signupState = signupAuthorizationUrl.searchParams.get("state");
+    oidcNonce = signupAuthorizationUrl.searchParams.get("nonce") ?? "";
+    const signupStateCookie = signupStart.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(signupState);
+    assert.ok(oidcNonce);
+    assert.ok(signupStateCookie);
+    const signupCallback = await fetch(
+      `${base}/auth/oidc/callback?state=${encodeURIComponent(signupState)}&code=integration-test-code`,
+      { headers: { Cookie: signupStateCookie }, redirect: "manual" }
+    );
+    assert.equal(signupCallback.status, 303);
+    assert.equal(signupCallback.headers.get("location"), "/login?status=access_request_submitted");
+    return {
+      callbackRequestId: signupCallback.headers.get("x-request-id"),
+      startRequestId: signupStart.headers.get("x-request-id"),
+    };
+  }
+  const signupAttempts = [await submitSignupRequest(), await submitSignupRequest()];
+  const pendingSignup = await testDatabase.query(
+    `SELECT id, display_name, provider, status
+     FROM portal_signup_requests WHERE email = $1`,
+    [signupEmail]
+  );
+  assert.equal(pendingSignup.rowCount, 1);
+  assert.deepEqual(pendingSignup.rows[0], {
+    id: pendingSignup.rows[0].id,
+    display_name: "Signup Test User",
+    provider: "custom",
+    status: "pending",
+  });
+  const signupUserCount = await testDatabase.query(
+    `SELECT COUNT(*)::INTEGER AS count FROM portal_users WHERE email = $1`,
+    [signupEmail]
+  );
+  const signupMembershipCount = await testDatabase.query(
+    `SELECT COUNT(*)::INTEGER AS count FROM merchant_portal_memberships WHERE LOWER(invited_email) = LOWER($1)`,
+    [signupEmail]
+  );
+  assert.equal(signupUserCount.rows[0].count, 0);
+  assert.equal(signupMembershipCount.rows[0].count, 0);
+  const signupAudit = await testDatabase.query(
+    `SELECT provider, event, outcome, email_hash
+     FROM portal_auth_events
+     WHERE request_id = ANY($1::TEXT[])
+     ORDER BY created_at`,
+    [signupAttempts.map((attempt) => attempt.callbackRequestId)]
+  );
+  assert.equal(signupAudit.rowCount, 2);
+  assert.ok(signupAudit.rows.every((event: {
+    provider: string;
+    event: string;
+    outcome: string;
+    email_hash: string;
+  }) => event.provider === "custom" &&
+    event.event === "signup_requested" &&
+    event.outcome === "pending" &&
+    event.email_hash === createHmac("sha256", sessionSecret).update(signupEmail).digest("hex")));
+  await testDatabase.query(`DELETE FROM portal_signup_requests WHERE id = $1`, [pendingSignup.rows[0].id]);
+  const signupAuditRequestIds = signupAttempts.flatMap((attempt) =>
+    [attempt.callbackRequestId, attempt.startRequestId]
+  ).filter((requestId): requestId is string => requestId !== null);
+  await testDatabase.query(
+    `DELETE FROM portal_auth_events WHERE request_id = ANY($1::TEXT[])`,
+    [signupAuditRequestIds]
+  );
+  await new Promise<void>((resolve, reject) => {
+    mockIssuer.close((error) => error ? reject(error) : resolve());
+  });
+
+  const providerState = randomBytes(32).toString("base64url");
+  await testDatabase.query(
+    `INSERT INTO portal_oidc_requests
+       (state_hash, nonce, pkce_verifier, provider, intent, expires_at)
+     VALUES ($1, 'nonce', 'verifier', 'custom', 'login', NOW() + INTERVAL '5 minutes')`,
+    [createHash("sha256").update(providerState).digest("hex")]
+  );
+  const providerMismatch = await get(
+    `/auth/oidc/google/callback?state=${providerState}&code=unused`,
+    { Cookie: `era_oidc_state_google=${providerState}` }
+  );
+  assert.equal(providerMismatch.status, 303);
+  assert.equal(providerMismatch.location, "/login?error=sign_in_expired");
+  const providerMismatchRequestId = providerMismatch.requestId;
+  const customState = await testDatabase.query(
+    `SELECT state_hash FROM portal_oidc_requests WHERE state_hash = $1`,
+    [createHash("sha256").update(providerState).digest("hex")]
+  );
+  assert.equal(customState.rowCount, 1);
+  await testDatabase.query(
+    `DELETE FROM portal_oidc_requests WHERE state_hash = $1`,
+    [createHash("sha256").update(providerState).digest("hex")]
+  );
+  if (providerMismatchRequestId) {
+    await testDatabase.query(`DELETE FROM portal_auth_events WHERE request_id = $1`, [providerMismatchRequestId]);
+  }
+  const appleState = randomBytes(32).toString("base64url");
+  await testDatabase.query(
+    `INSERT INTO portal_oidc_requests
+       (state_hash, nonce, pkce_verifier, provider, intent, expires_at)
+     VALUES ($1, 'nonce', 'verifier', 'apple', 'login', NOW() + INTERVAL '5 minutes')`,
+    [createHash("sha256").update(appleState).digest("hex")]
+  );
+  const appleCallback = await fetch(`${base}/auth/oidc/apple/callback`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Cookie: `era_oidc_state_apple=${appleState}`,
+    },
+    body: new URLSearchParams({ state: appleState, error: "access_denied" }),
+    redirect: "manual",
+  });
+  assert.equal(appleCallback.status, 303);
+  assert.equal(appleCallback.headers.get("location"), "/login?error=sign_in_failed");
+  const appleCallbackRequestId = appleCallback.headers.get("x-request-id");
+  await testDatabase.query(
+    `DELETE FROM portal_oidc_requests WHERE state_hash = $1`,
+    [createHash("sha256").update(appleState).digest("hex")]
+  );
+  if (appleCallbackRequestId) {
+    await testDatabase.query(`DELETE FROM portal_auth_events WHERE request_id = $1`, [appleCallbackRequestId]);
+  }
   await testDatabase.query(
     `INSERT INTO merchants (id, name, status) VALUES ($1, 'Portal test merchant', 'active')`,
     [secondaryMerchantId]
@@ -511,6 +728,23 @@ async function main() {
   assert.ok(portalSession.json.scopes.includes("refunds:write"));
   assert.equal(portalSession.json.environment, "unknown");
   const csrfToken = createHmac("sha256", sessionSecret).update(sessionToken).digest("base64url");
+  const portalEmailHash = createHmac("sha256", sessionSecret)
+    .update(`portal-${testRunId}@example.test`)
+    .digest("hex");
+  await testDatabase.query(
+    `INSERT INTO portal_auth_events
+       (id, user_id, email_hash, provider, event, outcome, request_id)
+     VALUES
+       ($1, $2, $3, 'google', 'login_succeeded', 'success', $4),
+       ($5, NULL, 'unrelated-email-hash', 'apple', 'login_denied', 'denied', $4)`,
+    [randomUUID(), portalUserId, portalEmailHash, `activity-${testRunId}`, randomUUID()]
+  );
+  const portalActivity = await get("/auth/activity", { Cookie: sessionCookie });
+  assert.equal(portalActivity.status, 200);
+  assert.equal(portalActivity.json.events.length, 1);
+  assert.equal(portalActivity.json.events[0].provider, "google");
+  const unauthenticatedActivity = await get("/auth/activity");
+  assert.equal(unauthenticatedActivity.status, 401);
 
   const missingCsrf = await post("/api-keys", {
     name: `Portal test key ${testRunId}`,
@@ -572,6 +806,12 @@ async function main() {
     "X-CSRF-Token": csrfToken,
   });
   assert.equal(loggedOut.status, 204);
+  const logoutEvent = await testDatabase.query(
+    `SELECT 1 FROM portal_auth_events
+     WHERE user_id = $1 AND event = 'logout' AND request_id IS NOT NULL`,
+    [portalUserId]
+  );
+  assert.equal(logoutEvent.rowCount, 1);
   const expiredSession = await get("/auth/session", { Cookie: sessionCookie });
   assert.equal(expiredSession.status, 401);
 
@@ -579,6 +819,7 @@ async function main() {
     `DELETE FROM merchant_portal_audit_events WHERE user_id = $1`,
     [portalUserId]
   );
+  await testDatabase.query(`DELETE FROM portal_auth_events WHERE user_id = $1`, [portalUserId]);
   await testDatabase.query(
     `DELETE FROM api_keys WHERE merchant_id = 'merchant_sandbox_1' AND name = $1`,
     [`Portal test key ${testRunId}`]
