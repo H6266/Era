@@ -15,8 +15,9 @@ planned phases, and delivery exit criteria.
 
 Phases 1–4 are implemented milestones. Phases 5–10 remain in progress; the
 TypeScript SDK is an initial client baseline, not yet published. The separate
-Merchant Portal now connects its overview, transactions, refunds, settlement
-records, API-key, and webhook workflows to merchant-scoped APIs. It is not production-ready; see
+Merchant Portal now connects its overview, transactions, refunds, refund
+settings, settlement records, transfers, disputes, API-key, and webhook workflows
+to merchant-scoped APIs. It is not production-ready; see
 [docs/merchant-portal.md](docs/merchant-portal.md) for its API readiness matrix,
 authentication configuration, and limitations.
 Phase 10 now has CI dependency/OpenAPI checks and a synthetic database restore test, but

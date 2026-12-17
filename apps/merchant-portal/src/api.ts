@@ -175,6 +175,17 @@ export interface RefundSummary {
   source: "refund_record" | "ledger_aggregate";
 }
 
+export interface RefundPolicy {
+  id: string;
+  merchantId: string;
+  maxRefundPercentage: number;
+  maxRefundAmount: number | null;
+  allowPartialRefunds: boolean;
+  refundWindowDays: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SettlementBatch {
   id: string;
   merchantId: string;
@@ -187,6 +198,41 @@ export interface SettlementBatch {
   scheduleAt: string;
   createdAt: string;
   paidAt?: string;
+}
+
+export interface TransferRecord {
+  id: string;
+  merchantId: string;
+  sourceAccount: string;
+  destinationAccount: string;
+  amountMinor: string;
+  currency: string;
+  status: "pending" | "authorized" | "completed" | "failed" | "cancelled";
+  provider: string | null;
+  providerReference: string | null;
+  description: string | null;
+  metadata: unknown;
+  idempotencyKey: string;
+  failureReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChargebackRecord {
+  id: string;
+  transactionId: string;
+  merchantId: string;
+  amountMinor: string;
+  currency: string;
+  reason: string;
+  status: "pending" | "accepted" | "contested" | "won" | "lost" | "cancelled";
+  provider: string | null;
+  providerReference: string | null;
+  evidence: unknown;
+  evidenceSubmittedAt: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export class ApiError extends Error {
@@ -255,10 +301,105 @@ export const portalApi = {
     request<{ refunds: RefundSummary[]; pagination: Pagination }>(
       `/refunds?page=${page}&limit=${limit}`
     ),
+  getRefundPolicy: async () =>
+    (await request<{ policy: RefundPolicy }>("/refund-policies")).policy,
+  createRefundPolicy: async (
+    body: {
+      maxRefundPercentage: number;
+      maxRefundAmount: number | null;
+      allowPartialRefunds: boolean;
+      refundWindowDays: number;
+    },
+    csrfToken: string
+  ) =>
+    (await request<{ policy: RefundPolicy }>(
+      "/refund-policies",
+      { method: "POST", body: JSON.stringify(body) },
+      csrfToken
+    )).policy,
+  updateRefundPolicy: async (
+    body: Partial<{
+      maxRefundPercentage: number;
+      maxRefundAmount: number | null;
+      allowPartialRefunds: boolean;
+      refundWindowDays: number;
+    }>,
+    csrfToken: string
+  ) =>
+    (await request<{ policy: RefundPolicy }>(
+      "/refund-policies",
+      { method: "PATCH", body: JSON.stringify(body) },
+      csrfToken
+    )).policy,
   getSettlements: async (limit = 50) =>
     (await request<{ settlements: SettlementBatch[] }>(`/settlements?limit=${limit}`)).settlements,
   getSettlement: async (id: string) =>
     (await request<{ settlement: SettlementBatch }>(`/settlements/${encodeURIComponent(id)}`)).settlement,
+  getTransfers: async (limit = 50) =>
+    (await request<{ transfers: TransferRecord[] }>(`/transfers?limit=${limit}`)).transfers,
+  getTransfer: async (id: string) =>
+    (await request<{ transfer: TransferRecord }>(`/transfers/${encodeURIComponent(id)}`)).transfer,
+  createTransfer: async (
+    body: {
+      idempotencyKey: string;
+      merchantId: string;
+      sourceAccount: string;
+      destinationAccount: string;
+      amount: number;
+      currency: string;
+      description?: string;
+    },
+    csrfToken: string
+  ) =>
+    request<{ result: unknown; fromCache: boolean }>(
+      "/transfers/create",
+      { method: "POST", body: JSON.stringify(body) },
+      csrfToken
+    ),
+  verifyTransfer: async (id: string, csrfToken: string) =>
+    (await request<{ result: unknown }>(
+      `/transfers/${encodeURIComponent(id)}/verify`,
+      { method: "POST", body: "{}" },
+      csrfToken
+    )).result,
+  getChargebacks: async (limit = 50) =>
+    (await request<{ chargebacks: ChargebackRecord[] }>(`/chargebacks?limit=${limit}`)).chargebacks,
+  getChargeback: async (id: string) =>
+    (await request<{ chargeback: ChargebackRecord }>(`/chargebacks/${encodeURIComponent(id)}`)).chargeback,
+  createChargeback: async (
+    body: {
+      transactionId: string;
+      merchantId: string;
+      amount: number;
+      currency: string;
+      reason: string;
+      evidence?: Record<string, unknown>;
+    },
+    csrfToken: string
+  ) =>
+    request<{ result: { chargebackId: string; status: string } }>(
+      "/chargebacks/create",
+      { method: "POST", body: JSON.stringify(body) },
+      csrfToken
+    ),
+  contestChargeback: async (id: string, evidence: Record<string, unknown>, csrfToken: string) =>
+    request<{ result: unknown }>(
+      `/chargebacks/${encodeURIComponent(id)}/contest`,
+      { method: "POST", body: JSON.stringify({ evidence }) },
+      csrfToken
+    ),
+  acceptChargeback: async (id: string, csrfToken: string) =>
+    request<{ result: unknown }>(
+      `/chargebacks/${encodeURIComponent(id)}/accept`,
+      { method: "POST", body: "{}" },
+      csrfToken
+    ),
+  resolveChargeback: async (id: string, won: boolean, csrfToken: string) =>
+    request<{ result: unknown }>(
+      `/chargebacks/${encodeURIComponent(id)}/resolve`,
+      { method: "POST", body: JSON.stringify({ won }) },
+      csrfToken
+    ),
   initiateRefund: (id: string, amount: number, idempotencyKey: string, csrfToken: string) =>
     request<{ result: { status: TransactionStatus }; refund: { id: string; status: string }; fromCache: boolean }>(
       `/payments/${encodeURIComponent(id)}/refund`,

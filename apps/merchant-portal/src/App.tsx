@@ -33,6 +33,9 @@ import { ApiError, portalApi, type ApiScope } from "./api";
 import ApiKeysPage from "./features/api-keys/ApiKeysPage";
 import RefundsPage from "./features/refunds/RefundsPage";
 import SettlementsPage from "./features/settlements/SettlementsPage";
+import RefundSettingsPage from "./features/settings/RefundSettingsPage";
+import TransfersPage from "./features/transfers/TransfersPage";
+import DisputesPage from "./features/disputes/DisputesPage";
 import TransactionDetailsPage from "./features/transactions/TransactionDetailsPage";
 import TransactionsPage from "./features/transactions/TransactionsPage";
 import WebhooksPage from "./features/webhooks/WebhooksPage";
@@ -106,15 +109,15 @@ function App() {
           <Route path="/transactions" element={<ScopeRequired scope="payments:read"><TransactionsPage /></ScopeRequired>} />
           <Route path="/transactions/:id" element={<ScopeRequired scope="payments:read"><TransactionDetailsPage /></ScopeRequired>} />
           <Route path="/refunds" element={<ScopeRequired scope="refunds:read"><RefundsPage /></ScopeRequired>} />
-          <Route path="/transfers" element={<UnavailablePage title="Transfers" />} />
+          <Route path="/transfers" element={<ScopeRequired scope="transfers:read"><TransfersPage /></ScopeRequired>} />
           <Route path="/settlements" element={<ScopeRequired scope="settlements:read"><SettlementsPage /></ScopeRequired>} />
           <Route path="/settlements/:id" element={<ScopeRequired scope="settlements:read"><SettlementsPage /></ScopeRequired>} />
           <Route path="/reconciliation" element={<UnavailablePage title="Reconciliation" />} />
-          <Route path="/disputes" element={<UnavailablePage title="Disputes" />} />
+          <Route path="/disputes" element={<ScopeRequired scope="chargebacks:write"><DisputesPage /></ScopeRequired>} />
           <Route path="/api-keys" element={<ScopeRequired scope="api_keys:read"><ApiKeysPage /></ScopeRequired>} />
           <Route path="/webhooks" element={<ScopeRequired scope="webhooks:read"><WebhooksPage /></ScopeRequired>} />
           <Route path="/developer" element={<ScopeRequired anyOf={["api_keys:read", "webhooks:read"]}><DeveloperPage /></ScopeRequired>} />
-          <Route path="/settings" element={<UnavailablePage title="Settings" />} />
+          <Route path="/settings" element={<ScopeRequired anyOf={["policies:read", "policies:write"]}><RefundSettingsPage /></ScopeRequired>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
@@ -211,6 +214,7 @@ function PortalLayout() {
   const merchant = session.memberships.find((item) => item.merchantId === session.selectedMerchantId);
   const canReadApiKeys = session.scopes.includes("api_keys:read");
   const canReadWebhooks = session.scopes.includes("webhooks:read");
+  const canReadPolicies = session.scopes.includes("policies:read") || session.scopes.includes("policies:write");
   const currentPage = [
     ...primaryNavigation,
     { label: "Webhooks", to: "/webhooks" },
@@ -287,9 +291,9 @@ function PortalLayout() {
           </NavLink>}
         </nav>
         <div className="sidebar-bottom">
-          <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+          {canReadPolicies && <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
             <Settings size={17} strokeWidth={1.8} /><span>Settings</span>
-          </NavLink>
+          </NavLink>}
           <div className="sidebar-divider" />
           <div className="profile-row">
             <div className="profile-avatar">{session.user.displayName.slice(0, 1).toUpperCase()}</div>

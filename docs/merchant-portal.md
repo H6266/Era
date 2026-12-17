@@ -18,8 +18,10 @@ merchant application.
 | API keys | List, audit, create, rotate, and revoke endpoints | Connected; secrets are displayed once and cleared when the view closes |
 | Webhooks | Endpoint management, delivery history, and failed-delivery replay | Connected; replay is an explicit user action |
 | Settlements | Merchant-scoped batch list and detail | Connected; records do not prove an external payout and do not include settlement line items |
-| Transfers and disputes | Create/verify and chargeback action endpoints; no merchant list/detail APIs | Not connected |
-| Reconciliation | Merchant reconciliation endpoint exists; mismatch resolution uses operational scopes | Not connected; operational actions are not exposed |
+| Refund settings | Create/read/update merchant refund policy endpoints | Connected for roles with `policies:read` or `policies:write` |
+| Transfers | Create, verify, list, and detail merchant-scoped transfer endpoints | Connected; external payout confirmation is not claimed |
+| Disputes | Create, list, detail, accept, contest, and resolve chargeback endpoints | Connected for roles with `chargebacks:write`; evidence and provider deadlines remain externally governed |
+| Reconciliation | Merchant reconciliation creation exists; mismatch resolution uses operational scopes | Not connected for merchant resolution; operational actions are not exposed |
 | Team management and Operations Centre | No complete user invitation or staff identity workflow | Not implemented |
 
 The portal is a product foundation, not a production-ready dashboard. Features

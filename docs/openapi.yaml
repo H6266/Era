@@ -615,6 +615,68 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /transfers:
+    get:
+      tags: [transfers]
+      summary: List merchant-owned transfer records
+      operationId: listTransfers
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Merchant-owned transfer records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transfers:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TransferRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /transfers/{id}:
+    get:
+      tags: [transfers]
+      summary: Get a merchant-owned transfer record
+      operationId: getTransfer
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Merchant-owned transfer record
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  transfer:
+                    $ref: '#/components/schemas/TransferRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /transfers/create:
     post:
       tags: [transfers]
@@ -622,6 +684,7 @@ paths:
       operationId: createTransfer
       security:
         - apiKey: []
+        - portalSession: []
       requestBody:
         required: true
         content:
@@ -654,6 +717,7 @@ paths:
       operationId: verifyTransfer
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -676,6 +740,68 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /chargebacks:
+    get:
+      tags: [chargebacks]
+      summary: List merchant-owned chargeback records
+      operationId: listChargebacks
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Merchant-owned chargeback records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  chargebacks:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ChargebackRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /chargebacks/{id}:
+    get:
+      tags: [chargebacks]
+      summary: Get a merchant-owned chargeback record
+      operationId: getChargeback
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Merchant-owned chargeback record
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  chargeback:
+                    $ref: '#/components/schemas/ChargebackRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /chargebacks/create:
     post:
       tags: [chargebacks]
@@ -683,6 +809,7 @@ paths:
       operationId: createChargeback
       security:
         - apiKey: []
+        - portalSession: []
       requestBody:
         required: true
         content:
@@ -713,6 +840,7 @@ paths:
       operationId: contestChargeback
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -751,6 +879,7 @@ paths:
       operationId: acceptChargeback
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -780,6 +909,7 @@ paths:
       operationId: resolveChargeback
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
@@ -1014,6 +1144,7 @@ paths:
       operationId: createRefundPolicy
       security:
         - apiKey: []
+        - portalSession: []
       requestBody:
         required: true
         content:
@@ -1043,6 +1174,7 @@ paths:
       operationId: getRefundPolicy
       security:
         - apiKey: []
+        - portalSession: []
       responses:
         '200':
           description: Refund policy
@@ -1064,6 +1196,7 @@ paths:
       operationId: updateRefundPolicy
       security:
         - apiKey: []
+        - portalSession: []
       requestBody:
         required: true
         content:
@@ -1532,6 +1665,94 @@ components:
         source:
           type: string
           enum: [refund_record, ledger_aggregate]
+
+    TransferRecord:
+      type: object
+      required: [id, merchantId, sourceAccount, destinationAccount, amountMinor, currency, status, idempotencyKey, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        sourceAccount:
+          type: string
+        destinationAccount:
+          type: string
+        amountMinor:
+          type: string
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        status:
+          type: string
+          enum: [pending, authorized, completed, failed, cancelled]
+        provider:
+          type: string
+          nullable: true
+        providerReference:
+          type: string
+          nullable: true
+        description:
+          type: string
+          nullable: true
+        metadata:
+          type: object
+          nullable: true
+        idempotencyKey:
+          type: string
+        failureReason:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    ChargebackRecord:
+      type: object
+      required: [id, transactionId, merchantId, amountMinor, currency, reason, status, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        transactionId:
+          type: string
+        merchantId:
+          type: string
+        amountMinor:
+          type: string
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        reason:
+          type: string
+        status:
+          type: string
+          enum: [pending, accepted, contested, won, lost, cancelled]
+        provider:
+          type: string
+          nullable: true
+        providerReference:
+          type: string
+          nullable: true
+        evidence:
+          type: object
+          nullable: true
+        evidenceSubmittedAt:
+          type: string
+          format: date-time
+          nullable: true
+        resolvedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
 
     PaymentRequest:
       type: object

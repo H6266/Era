@@ -319,6 +319,11 @@ a { color: inherit; text-decoration: none; }
 .refund-capacity-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; padding: 15px 17px; }
 .refund-capacity-grid > div { display: grid; gap: 6px; }
 .refund-capacity-grid strong { color: #41584a; font-size: 10px; }
+.refund-policy-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.refund-policy-grid .filter-control { min-width: 0; }
+.refund-policy-grid .text-input { width: 100%; min-width: 0; height: 36px; }
+.policy-toggle { margin-top: 15px; max-width: 420px; }
+.notice-success { margin-top: 20px; border: 1px solid #cfe6d8; background: #eff8f3; color: #315d42; }
 .refund-action-form { padding: 0 17px 15px; border-top: 1px solid #edf0ee; }
 .refund-input-row { display: flex; gap: 8px; }
 .refund-input-row .button { white-space: nowrap; font-size: 9px; }
@@ -375,6 +380,7 @@ a { color: inherit; text-decoration: none; }
   .filter-submit { align-self: flex-end; }
   .transaction-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .refund-capacity-grid { grid-template-columns: 1fr; gap: 12px; }
+  .refund-policy-grid { grid-template-columns: 1fr; }
   .page-heading-row { align-items: flex-start; gap: 13px; }
   .page-heading-row h1, .page-wrap > h1 { font-size: 21px; }
   .date-filter { white-space: nowrap; margin-top: 18px; font-size: 9px; }

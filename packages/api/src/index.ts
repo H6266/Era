@@ -2342,6 +2342,74 @@ app.post("/transfers/create", requireAuth, requireScope("transfers:write"), hand
   res.status(status).json({ result, fromCache });
 }));
 
+app.get("/transfers", requireAuth, requireScope("transfers:read"), handler(async (req: Request, res: Response) => {
+  const { limit } = SettlementListQuerySchema.parse(req.query);
+  const result = await authPool.query(
+    `SELECT id, merchant_id, source_account, destination_account, amount::TEXT AS amount_minor,
+            currency, status, provider, provider_reference, description, metadata,
+            idempotency_key, failure_reason, created_at, updated_at
+     FROM transfers
+     WHERE merchant_id = $1
+     ORDER BY created_at DESC
+     LIMIT $2`,
+    [getAuthContext(req).merchantId, limit]
+  );
+  res.json({
+    transfers: result.rows.map((row) => ({
+      id: row.id,
+      merchantId: row.merchant_id,
+      sourceAccount: row.source_account,
+      destinationAccount: row.destination_account,
+      amountMinor: row.amount_minor,
+      currency: row.currency,
+      status: row.status,
+      provider: row.provider,
+      providerReference: row.provider_reference,
+      description: row.description,
+      metadata: row.metadata,
+      idempotencyKey: row.idempotency_key,
+      failureReason: row.failure_reason,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })),
+  });
+}));
+
+app.get("/transfers/:id", requireAuth, requireScope("transfers:read"), handler(async (req: Request, res: Response) => {
+  const result = await authPool.query(
+    `SELECT id, merchant_id, source_account, destination_account, amount::TEXT AS amount_minor,
+            currency, status, provider, provider_reference, description, metadata,
+            idempotency_key, failure_reason, created_at, updated_at
+     FROM transfers
+     WHERE id = $1 AND merchant_id = $2`,
+    [req.params.id, getAuthContext(req).merchantId]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  res.json({
+    transfer: {
+      id: row.id,
+      merchantId: row.merchant_id,
+      sourceAccount: row.source_account,
+      destinationAccount: row.destination_account,
+      amountMinor: row.amount_minor,
+      currency: row.currency,
+      status: row.status,
+      provider: row.provider,
+      providerReference: row.provider_reference,
+      description: row.description,
+      metadata: row.metadata,
+      idempotencyKey: row.idempotency_key,
+      failureReason: row.failure_reason,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    },
+  });
+}));
+
 app.post("/transfers/:id/verify", requireAuth, requireScope("transfers:read"), handler(async (req: Request, res: Response) => {
   const { id } = req.params;
   const transfer = await orchestrator.getTransfer(id);
@@ -2366,6 +2434,72 @@ app.post("/chargebacks/create", requireAuth, requireScope("chargebacks:write"), 
   }
   const result = await orchestrator.createChargeback(parsed);
   res.status(201).json({ result });
+}));
+
+app.get("/chargebacks", requireAuth, requireScope("chargebacks:write"), handler(async (req: Request, res: Response) => {
+  const { limit } = SettlementListQuerySchema.parse(req.query);
+  const result = await authPool.query(
+    `SELECT id, transaction_id, merchant_id, amount::TEXT AS amount_minor, currency,
+            reason, status, provider, provider_reference, evidence,
+            evidence_submitted_at, resolved_at, created_at, updated_at
+     FROM chargebacks
+     WHERE merchant_id = $1
+     ORDER BY created_at DESC
+     LIMIT $2`,
+    [getAuthContext(req).merchantId, limit]
+  );
+  res.json({
+    chargebacks: result.rows.map((row) => ({
+      id: row.id,
+      transactionId: row.transaction_id,
+      merchantId: row.merchant_id,
+      amountMinor: row.amount_minor,
+      currency: row.currency,
+      reason: row.reason,
+      status: row.status,
+      provider: row.provider,
+      providerReference: row.provider_reference,
+      evidence: row.evidence,
+      evidenceSubmittedAt: row.evidence_submitted_at,
+      resolvedAt: row.resolved_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    })),
+  });
+}));
+
+app.get("/chargebacks/:id", requireAuth, requireScope("chargebacks:write"), handler(async (req: Request, res: Response) => {
+  const result = await authPool.query(
+    `SELECT id, transaction_id, merchant_id, amount::TEXT AS amount_minor, currency,
+            reason, status, provider, provider_reference, evidence,
+            evidence_submitted_at, resolved_at, created_at, updated_at
+     FROM chargebacks
+     WHERE id = $1 AND merchant_id = $2`,
+    [req.params.id, getAuthContext(req).merchantId]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+  res.json({
+    chargeback: {
+      id: row.id,
+      transactionId: row.transaction_id,
+      merchantId: row.merchant_id,
+      amountMinor: row.amount_minor,
+      currency: row.currency,
+      reason: row.reason,
+      status: row.status,
+      provider: row.provider,
+      providerReference: row.provider_reference,
+      evidence: row.evidence,
+      evidenceSubmittedAt: row.evidence_submitted_at,
+      resolvedAt: row.resolved_at,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    },
+  });
 }));
 
 app.post("/chargebacks/:id/contest", requireAuth, requireScope("chargebacks:write"), handler(async (req: Request, res: Response) => {

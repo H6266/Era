@@ -56,4 +56,39 @@ describe("portalApi", () => {
       message: "Your session has expired. Sign in again."
     } satisfies Partial<ApiError>);
   });
+
+  it("creates refund policy values through the same-origin CSRF-protected mutation", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        policy: {
+          id: "policy-1",
+          merchantId: "merchant-1",
+          maxRefundPercentage: 75,
+          maxRefundAmount: 5000,
+          allowPartialRefunds: true,
+          refundWindowDays: 45,
+          createdAt: "2025-01-01T00:00:00.000Z",
+          updatedAt: "2025-01-01T00:00:00.000Z"
+        }
+      }), { status: 201, headers: { "Content-Type": "application/json" } })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await portalApi.createRefundPolicy({
+      maxRefundPercentage: 75,
+      maxRefundAmount: 5000,
+      allowPartialRefunds: true,
+      refundWindowDays: 45
+    }, "csrf-policy-token");
+
+    const [, options] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(options.method).toBe("POST");
+    expect(new Headers(options.headers).get("X-CSRF-Token")).toBe("csrf-policy-token");
+    expect(JSON.parse(String(options.body))).toEqual({
+      maxRefundPercentage: 75,
+      maxRefundAmount: 5000,
+      allowPartialRefunds: true,
+      refundWindowDays: 45
+    });
+  });
 });

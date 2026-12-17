@@ -218,6 +218,74 @@ describe("merchant portal overview", () => {
     expect(String(fetchMock.mock.calls[0][0])).toBe("/auth/session");
   });
 
+  it("creates a refund policy from settings instead of inventing defaults", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+          memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "owner" }],
+          selectedMerchantId: "merchant-1",
+          scopes: ["policies:read", "policies:write"],
+          csrfToken: "csrf-policy-token",
+          environment: "sandbox"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/refund-policies" && init?.method === "POST") {
+        return new Response(JSON.stringify({
+          policy: {
+            id: "policy-1",
+            merchantId: "merchant-1",
+            maxRefundPercentage: 80,
+            maxRefundAmount: 5000,
+            allowPartialRefunds: true,
+            refundWindowDays: 45,
+            createdAt: "2025-01-01T00:00:00.000Z",
+            updatedAt: "2025-01-01T00:00:00.000Z"
+          }
+        }), { status: 201, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/refund-policies") {
+        return new Response(JSON.stringify({ error: "not_found", message: "No refund policy configured" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/settings"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByText("No refund policy is configured")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Maximum refund percentage"), { target: { value: "80" } });
+    fireEvent.change(screen.getByLabelText("Absolute maximum · minor units"), { target: { value: "5000" } });
+    fireEvent.change(screen.getByLabelText("Refund window · days"), { target: { value: "45" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create policy" }));
+
+    expect(await screen.findByText("Refund policy saved.")).toBeInTheDocument();
+    const createCall = fetchMock.mock.calls.find(([input, init]) =>
+      String(input) === "/refund-policies" && init?.method === "POST"
+    );
+    expect(createCall).toBeDefined();
+    expect(new Headers(createCall?.[1]?.headers).get("X-CSRF-Token")).toBe("csrf-policy-token");
+    expect(JSON.parse(String(createCall?.[1]?.body))).toMatchObject({
+      maxRefundPercentage: 80,
+      maxRefundAmount: 5000,
+      allowPartialRefunds: true,
+      refundWindowDays: 45
+    });
+  });
+
   it("loads settlement batches and explicitly distinguishes batch status from payout confirmation", async () => {
     const settlement = {
       id: "settlement-1",

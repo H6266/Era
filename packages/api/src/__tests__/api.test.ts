@@ -211,6 +211,67 @@ async function main() {
   assert.equal(capture.json.result.status, "captured");
   console.log("PASS: capture");
 
+  const transferRunId = randomUUID();
+  const transferCreate = await post(
+    "/transfers/create",
+    {
+      idempotencyKey: `transfer-${transferRunId}`,
+      merchantId: "merchant_sandbox_1",
+      sourceAccount: "merchant_sandbox_1",
+      destinationAccount: "payout-test-account",
+      amount: 1500,
+      currency: "NGN",
+      description: "Portal integration transfer",
+    },
+    authHeaders
+  );
+  assert.ok([201, 200].includes(transferCreate.status));
+  const transferId = transferCreate.json.result.transferId;
+  assert.ok(transferId);
+  const transferList = await get("/transfers?limit=25", authHeaders);
+  assert.equal(transferList.status, 200);
+  assert.ok(transferList.json.transfers.some((transfer: { id: string }) => transfer.id === transferId));
+  const transferDetail = await get(`/transfers/${transferId}`, authHeaders);
+  assert.equal(transferDetail.status, 200);
+  assert.equal(transferDetail.json.transfer.merchantId, "merchant_sandbox_1");
+  assert.equal(transferDetail.json.transfer.amountMinor, "1500");
+  const crossMerchantTransfer = await get(
+    "/transfers",
+    { "x-api-key": testApiKey, "x-merchant-id": "merchant_other" }
+  );
+  assert.equal(crossMerchantTransfer.status, 200);
+  assert.ok(crossMerchantTransfer.json.transfers.every(
+    (transfer: { merchantId: string }) => transfer.merchantId === "merchant_sandbox_1"
+  ));
+  console.log("PASS: transfer create, merchant list, detail, and isolation");
+
+  const chargebackCreate = await post(
+    "/chargebacks/create",
+    {
+      transactionId: txnId,
+      merchantId: "merchant_sandbox_1",
+      amount: 500,
+      currency: "NGN",
+      reason: "duplicate",
+      evidence: { caseReference: transferRunId },
+    },
+    authHeaders
+  );
+  assert.equal(chargebackCreate.status, 201);
+  const chargebackId = chargebackCreate.json.result.chargebackId;
+  assert.ok(chargebackId);
+  const chargebackList = await get("/chargebacks?limit=25", authHeaders);
+  assert.equal(chargebackList.status, 200);
+  assert.ok(chargebackList.json.chargebacks.some((chargeback: { id: string }) => chargeback.id === chargebackId));
+  const chargebackDetail = await get(`/chargebacks/${chargebackId}`, authHeaders);
+  assert.equal(chargebackDetail.status, 200);
+  assert.equal(chargebackDetail.json.chargeback.merchantId, "merchant_sandbox_1");
+  assert.equal(chargebackDetail.json.chargeback.amountMinor, "500");
+  const chargebackAccept = await post(`/chargebacks/${chargebackId}/accept`, {}, authHeaders);
+  assert.equal(chargebackAccept.status, 200);
+  assert.equal(chargebackAccept.json.result.status, "accepted");
+  console.log("PASS: chargeback create, merchant list/detail, and acceptance");
+
   /* Refund (partial) */
   const refund = await post(
     `/payments/${txnId}/refund`,
