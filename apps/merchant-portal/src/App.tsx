@@ -6,7 +6,14 @@ import {
   KeyRound,
   ShieldCheck,
   Activity,
-  Webhook
+  Webhook,
+  ReceiptText,
+  Users,
+  Globe2,
+  BarChart3,
+  BriefcaseBusiness,
+  PlugZap,
+  Headphones
 } from "lucide-react";
 import { lazy, Suspense, useState, type ReactNode } from "react";
 import {
@@ -23,6 +30,10 @@ import AppLayout from "./components/layout/AppLayout";
 import DemoPortal from "./DemoPortal";
 import AdminDemoPortal from "./AdminDemoPortal";
 import PlatformAdminConsole from "./PlatformAdminConsole";
+import DeveloperPortal from "./DeveloperPortal";
+import CheckoutExperience from "./CheckoutExperience";
+import BusinessCapabilityPage from "./features/capabilities/BusinessCapabilityPage";
+import AccountsPage from "./features/accounts/AccountsPage";
 import { Card, CardHeader } from "./components/ui/Card";
 import { PageHeader } from "./components/ui/PageHeader";
 import { StatusBadge } from "./components/ui/StatusBadge";
@@ -53,13 +64,16 @@ function App() {
   const isAdminPath = location.pathname === "/admin" || location.pathname.startsWith("/admin/");
   const isDemoPath = location.pathname === "/demo" || location.pathname.startsWith("/demo/");
   const isAdminDemoPath = location.pathname === "/admin-demo" || location.pathname.startsWith("/admin-demo/");
+  const isDeveloperPath = location.pathname === "/developers" || location.pathname.startsWith("/developers/");
+  const isCheckoutPath = location.pathname === "/checkout" || location.pathname.startsWith("/checkout/");
   const sessionQuery = useQuery({
     queryKey: ["portal-session"],
     queryFn: portalApi.getSession,
     retry: false,
-    enabled: !isDemoPath && !isAdminPath && !isAdminDemoPath,
+    enabled: !isDemoPath && !isAdminPath && !isAdminDemoPath && !isCheckoutPath,
   });
 
+  if (isCheckoutPath) return <CheckoutExperience />;
   if (isAdminPath) return <PlatformAdminConsole />;
   if (isAdminDemoPath) {
     return import.meta.env.DEV ? <AdminDemoPortal /> : <Navigate to="/login" replace />;
@@ -118,12 +132,30 @@ function App() {
     return <ErrorScreen message={sessionQuery.error.message} />;
   }
 
+  if (isDeveloperPath) {
+    return (
+      <SessionContext.Provider value={sessionQuery.data}>
+        <DeveloperPortal />
+      </SessionContext.Provider>
+    );
+  }
+
   return (
     <SessionContext.Provider value={sessionQuery.data}>
       <Suspense fallback={<FeatureLoading />}>
         <Routes>
           <Route element={<AppLayout />}>
             <Route index element={<OverviewPage />} />
+            <Route path="/accounts" element={<ScopeRequired scope="payments:read"><AccountsPage /></ScopeRequired>} />
+            <Route path="/accept-payments" element={<BusinessCapabilityPage eyebrow="COLLECTIONS" title="Accept payments" description="Prepare collection links and payment-method operations without presenting unsupported methods as live." icon={CreditCard} items={[{ title: "Payment links", description: "Create shareable merchant payment requests after checkout APIs are available." }, { title: "Hosted checkout", description: "Launch a merchant-branded hosted checkout with backend session verification." }, { title: "Mobile money and bank collection", description: "Display country-specific collection methods only when providers are configured." }]} related={[{ label: "Transactions", to: "/transactions" }, { label: "Developer tools", to: "/developer" }]} />} />
+            <Route path="/send-money" element={<ScopeRequired scope="transfers:write"><TransfersPage /></ScopeRequired>} />
+            <Route path="/invoices" element={<BusinessCapabilityPage eyebrow="BILLING" title="Invoices and billing" description="A complete invoicing workspace for recurring and customer billing." icon={ReceiptText} items={[{ title: "Invoice creation", description: "Create, review, and issue invoices after invoice models and document storage exist." }, { title: "Recurring billing", description: "Manage subscriptions and scheduled billing with explicit authorization." }, { title: "Payment reminders", description: "Send reminders only through an approved customer communication service." }]} related={[{ label: "Customers", to: "/customers" }, { label: "Transactions", to: "/transactions" }]} />} />
+            <Route path="/customers" element={<BusinessCapabilityPage eyebrow="CUSTOMERS" title="Customers" description="A merchant-scoped customer and billing relationship workspace." icon={Users} items={[{ title: "Customer profiles", description: "Maintain verified customer records and merchant-scoped contact details." }, { title: "Payment history", description: "Link transactions and refunds to a customer identity." }, { title: "Outstanding balances", description: "Display balances only when authoritative invoice or ledger services exist." }]} related={[{ label: "Transactions", to: "/transactions" }, { label: "Invoices", to: "/invoices" }]} />} />
+            <Route path="/international" element={<BusinessCapabilityPage eyebrow="GLOBAL COMMERCE" title="International payments" description="Multi-currency and cross-border capabilities with provider-authorized configuration only." icon={Globe2} items={[{ title: "International beneficiaries", description: "Store cross-border payout destinations after jurisdictional validation exists." }, { title: "Exchange quotations", description: "Display executable FX only through an authorized provider and quote endpoint." }, { title: "Country requirements", description: "Show verification and compliance requirements for the selected country." }]} related={[{ label: "Transfers", to: "/transfers" }, { label: "Settlements", to: "/settlements" }]} />} />
+            <Route path="/financial-intelligence" element={<BusinessCapabilityPage eyebrow="INSIGHTS" title="Financial intelligence" description="Authorized reporting for revenue, cash flow, fees, and customer behavior." icon={BarChart3} items={[{ title: "Revenue reporting", description: "Build reports from verified ledger and settlement records." }, { title: "Cash-flow forecasts", description: "Forecast only with versioned, auditable financial data sources." }, { title: "Fee analysis", description: "Show fees only when provider and settlement fee breakdowns exist." }]} related={[{ label: "Accounts", to: "/accounts" }, { label: "Transactions", to: "/transactions" }]} />} />
+            <Route path="/team" element={<BusinessCapabilityPage eyebrow="BUSINESS MANAGEMENT" title="Team and business" description="Manage businesses, branches, roles, invitations, and approvals." icon={BriefcaseBusiness} items={[{ title: "Business profiles", description: "Maintain verified organization and branch details." }, { title: "Team permissions", description: "Provision role-based access for owner, admin, finance, operator, developer, and auditor roles." }, { title: "Approval policies", description: "Require multi-level approval for sensitive financial operations." }]} related={[{ label: "Sign-in activity", to: "/security" }]} />} />
+            <Route path="/integrations" element={<BusinessCapabilityPage eyebrow="INTEGRATIONS" title="Integrations" description="Connect accounting, commerce, and banking providers through authorized configuration." icon={PlugZap} items={[{ title: "Accounting software", description: "Export or synchronize verified records after connector authorization exists." }, { title: "Commerce platforms", description: "Use signed integrations to manage checkout and events." }, { title: "Third-party applications", description: "List providers only when their status and permissions are server-side configured." }]} related={[{ label: "Developer tools", to: "/developer" }, { label: "Webhooks", to: "/webhooks" }]} />} />
+            <Route path="/support" element={<BusinessCapabilityPage eyebrow="SUPPORT" title="Help and support" description="Track transaction complaints and support conversations." icon={Headphones} items={[{ title: "Support requests", description: "Create and track merchant support tickets after ticket storage exists." }, { title: "Transaction complaints", description: "Link complaints to authorized payment records and audit events." }, { title: "Dispute management", description: "Use the connected chargeback workflow for supported dispute operations." }]} related={[{ label: "Disputes", to: "/disputes" }, { label: "Transactions", to: "/transactions" }]} />} />
             <Route path="/transactions" element={<ScopeRequired scope="payments:read"><TransactionsPage /></ScopeRequired>} />
             <Route path="/transactions/:id" element={<ScopeRequired scope="payments:read"><TransactionDetailsPage /></ScopeRequired>} />
             <Route path="/refunds" element={<ScopeRequired scope="refunds:read"><RefundsPage /></ScopeRequired>} />
@@ -377,17 +409,17 @@ function OverviewPage() {
   return (
     <div className="page-wrap">
       <PageHeader
-        eyebrow="OVERVIEW"
+        eyebrow="BUSINESS HOME"
         title={`Good to see you, ${session.user.displayName.split(" ")[0]}.`}
-        description={`A clear view of activity for ${merchant?.merchantName ?? "your business"}.`}
-        actions={<span className="era-meta-control">Live data from ERA</span>}
+        description={`${merchant?.merchantName ?? "Your business"} · Authorized financial activity`}
+        actions={<span className="era-meta-control">LIVE WORKSPACE</span>}
       />
       <section className="welcome-panel">
         <div className="welcome-copy">
-          <div className="welcome-overline"><span /> ERA MERCHANT WORKSPACE</div>
-          <h2>Your payment operations,<br /><span>in one place.</span></h2>
-          <p>Connect your business to ERA’s payment infrastructure and manage your integration from here.</p>
-          <Link className="button button-dark" to="/developer">Explore developer tools <Code2 size={16} /></Link>
+          <div className="welcome-overline"><span /> TODAY’S OPERATIONS</div>
+          <h2>Run your financial activity<br /><span>with a clear view.</span></h2>
+          <p>Review payments, refunds, transfers and settlement records without leaving the controls permitted for your role.</p>
+          <Link className="button button-dark" to="/transactions">Review transactions <CreditCard size={16} /></Link>
         </div>
         <div className="welcome-visual" aria-hidden="true">
           <div className="visual-ring visual-ring-outer" />
@@ -451,12 +483,12 @@ function OverviewPage() {
           )}
         </div>
         <div className="quick-card">
-          <h3>Get started</h3><p>Move your integration forward.</p>
+          <h3>Financial actions</h3><p>Choose an operational workflow.</p>
           <Link to="/developer" className="quick-link"><span className="quick-link-icon"><Code2 size={17} /></span><span><strong>Set up your integration</strong><small>API keys and webhooks</small></span><span className="quick-arrow">↗</span></Link>
           <Link to="/webhooks" className="quick-link"><span className="quick-link-icon"><Webhook size={17} /></span><span><strong>Configure webhooks</strong><small>Receive event notifications</small></span><span className="quick-arrow">↗</span></Link>
         </div>
       </section>
-      <footer className="page-footer"><span>ERA MERCHANT PORTAL</span><span>Financial data is shown only when returned by verified ERA services.</span></footer>
+      <footer className="page-footer"><span>ERA BUSINESS</span><span>Financial data is shown only when returned by authorized ERA services.</span></footer>
     </div>
   );
 }

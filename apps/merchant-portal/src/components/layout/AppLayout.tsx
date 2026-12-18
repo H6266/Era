@@ -8,11 +8,20 @@ import {
   CreditCard,
   KeyRound,
   LayoutDashboard,
+  Landmark,
   LogOut,
   Menu,
   Settings,
   ShieldCheck,
   Webhook,
+  ReceiptText,
+  Users,
+  Globe2,
+  BarChart3,
+  BriefcaseBusiness,
+  PlugZap,
+  Headphones,
+  Banknote,
   X,
   type LucideIcon
 } from "lucide-react";
@@ -29,13 +38,29 @@ export type NavigationItem = {
 };
 
 export const primaryNavigation: NavigationItem[] = [
-  { label: "Overview", to: "/", icon: LayoutDashboard, scope: "payments:read" },
+  { label: "Home", to: "/", icon: LayoutDashboard, scope: "payments:read" },
+  { label: "Accounts", to: "/accounts", icon: Landmark, scope: "payments:read" },
   { label: "Transactions", to: "/transactions", icon: CreditCard, scope: "payments:read" },
+  { label: "Accept payments", to: "/accept-payments", icon: CreditCard, scope: "payments:read" },
   { label: "Refunds", to: "/refunds", icon: ArrowDownLeft, scope: "refunds:read" },
+];
+
+export const moneyMovementNavigation: NavigationItem[] = [
+  { label: "Send money", to: "/send-money", icon: Banknote, scope: "transfers:write" },
   { label: "Transfers", to: "/transfers", icon: ArrowLeftRight, scope: "transfers:read" },
+  { label: "Invoices", to: "/invoices", icon: ReceiptText, scope: "payments:read" },
+  { label: "International", to: "/international", icon: Globe2, scope: "payments:read" },
   { label: "Settlements", to: "/settlements", icon: Activity, scope: "settlements:read" },
+];
+
+export const operationsNavigation: NavigationItem[] = [
+  { label: "Customers", to: "/customers", icon: Users, scope: "payments:read" },
   { label: "Reconciliation", to: "/reconciliation", icon: ShieldCheck, scope: "reconciliation:read" },
-  { label: "Disputes", to: "/disputes", icon: CircleHelp, scope: "chargebacks:write" }
+  { label: "Disputes", to: "/disputes", icon: CircleHelp, scope: "chargebacks:write" },
+  { label: "Financial intelligence", to: "/financial-intelligence", icon: BarChart3, scope: "payments:read" },
+  { label: "Team & business", to: "/team", icon: BriefcaseBusiness, scope: "payments:read" },
+  { label: "Integrations", to: "/integrations", icon: PlugZap, scope: "payments:read" },
+  { label: "Help & support", to: "/support", icon: Headphones, scope: "payments:read" },
 ];
 
 export default function AppLayout(): ReactNode {
@@ -52,6 +77,8 @@ export default function AppLayout(): ReactNode {
   const canReadPolicies = session.scopes.includes("policies:read") || session.scopes.includes("policies:write");
   const currentPage = [
     ...primaryNavigation,
+    ...moneyMovementNavigation,
+    ...operationsNavigation,
     { label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope },
     { label: "API keys", to: "/api-keys", icon: KeyRound, scope: "api_keys:read" as ApiScope },
     { label: "Developer tools", to: "/developer", icon: Code2, scope: "api_keys:read" as ApiScope },
@@ -82,7 +109,7 @@ export default function AppLayout(): ReactNode {
         <div className="sidebar-brand">
           <div className="brand-mark" aria-hidden="true">E</div>
           <span>ERA</span>
-          <span className="brand-label">MERCHANT</span>
+          <span className="brand-label">BUSINESS</span>
           <button className="mobile-close" aria-label="Close navigation" onClick={() => setMobileOpen(false)}>
             <X size={18} />
           </button>
@@ -124,7 +151,7 @@ export default function AppLayout(): ReactNode {
           )}
         </div>
         <nav className="main-nav" aria-label="Main navigation">
-          <div className="nav-section-label">WORKSPACE</div>
+          <div className="nav-section-label">BUSINESS</div>
           {primaryNavigation.filter((item) => session.scopes.includes(item.scope)).map(({ label, to, icon: Icon }) => (
             <NavLink
               key={to}
@@ -137,16 +164,33 @@ export default function AppLayout(): ReactNode {
               <span>{label}</span>
             </NavLink>
           ))}
-          {(canReadApiKeys || canReadWebhooks) && <div className="nav-section-label nav-section-spaced">DEVELOPER</div>}
+          {moneyMovementNavigation.some((item) => session.scopes.includes(item.scope)) && <div className="nav-section-label nav-section-spaced">MONEY MOVEMENT</div>}
+          {moneyMovementNavigation.filter((item) => session.scopes.includes(item.scope)).map(({ label, to, icon: Icon }) => (
+            <NavLink key={to} to={to} className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+              <Icon size={17} strokeWidth={1.8} aria-hidden="true" /><span>{label}</span>
+            </NavLink>
+          ))}
+          {operationsNavigation.some((item) => session.scopes.includes(item.scope)) && <div className="nav-section-label nav-section-spaced">OPERATIONS</div>}
+          {operationsNavigation.filter((item) => session.scopes.includes(item.scope)).map(({ label, to, icon: Icon }) => (
+            <NavLink key={to} to={to} className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+              <Icon size={17} strokeWidth={1.8} aria-hidden="true" /><span>{label}</span>
+            </NavLink>
+          ))}
+          {(canReadApiKeys || canReadWebhooks) && <div className="nav-section-label nav-section-spaced">DEVELOPERS</div>}
           {canReadWebhooks && (
             <NavLink to="/webhooks" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
               <Webhook size={17} strokeWidth={1.8} aria-hidden="true" /><span>Webhooks</span>
             </NavLink>
           )}
           {(canReadApiKeys || canReadWebhooks) && (
-            <NavLink to="/developer" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-              <Code2 size={17} strokeWidth={1.8} aria-hidden="true" /><span>Developer tools</span>
-            </NavLink>
+            <>
+              <NavLink to="/developers" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+                <Code2 size={17} strokeWidth={1.8} aria-hidden="true" /><span>ERA Developers</span>
+              </NavLink>
+              <NavLink to="/developer" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
+                <KeyRound size={17} strokeWidth={1.8} aria-hidden="true" /><span>Developer tools</span>
+              </NavLink>
+            </>
           )}
           {canReadApiKeys && (
             <NavLink to="/api-keys" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
@@ -182,7 +226,7 @@ export default function AppLayout(): ReactNode {
             <Menu size={20} />
           </button>
           <nav className="breadcrumb" aria-label="Breadcrumb">
-            <span>Merchant Portal</span>
+            <span>ERA Business</span>
             <span className="breadcrumb-separator" aria-hidden="true">/</span>
             <strong>{currentPage}</strong>
           </nav>

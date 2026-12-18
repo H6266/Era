@@ -57,6 +57,8 @@ export type ApiScope =
   | "chargebacks:write"
   | "reconciliation:write"
   | "reconciliation:read"
+  | "operations:read"
+  | "operations:write"
   | "settlements:read"
   | "api_keys:read"
   | "api_keys:write";

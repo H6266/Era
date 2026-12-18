@@ -689,6 +689,81 @@ describe("merchant portal overview", () => {
     expect(fetchMock.mock.calls.map(([input]) => String(input))).not.toContain("/payments");
   });
 
+  it("shows the accounts page without inventing balances", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "merchant@example.test", displayName: "Morgan Merchant" },
+          memberships: [{ merchantId: "merchant-1", merchantName: "Example Merchant", role: "owner" }],
+          selectedMerchantId: "merchant-1",
+          scopes: ["payments:read"],
+          csrfToken: "csrf-token",
+          environment: "sandbox"
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/merchant/summary") {
+        return new Response(JSON.stringify({ currencies: [{
+          currency: "GHS", transactionCount: 3, pendingCount: 1, pendingAmountMinor: "2500",
+          failedCount: 0, capturedCount: 2, settledCount: 1, refundedCount: 0,
+          capturedGrossMinor: "12500", refundedMinor: "0", netCapturedMinor: "12500"
+        }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    }));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/accounts"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByRole("heading", { name: "Business accounts" })).toBeInTheDocument();
+    expect(screen.getByText("Account balances are unavailable")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "GHS" })).toBeInTheDocument();
+    expect(screen.queryByText("Available balance")).not.toBeInTheDocument();
+  });
+
+  it("renders the independent checkout demo without a merchant session", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/checkout/demo"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByRole("heading", { name: "Merchant checkout preview" })).toBeInTheDocument();
+    expect(screen.getByText("DEMO")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Continue to payment" })).toBeDisabled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects an unidentified live checkout without exposing payment data", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/checkout/session-missing"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByRole("heading", { name: "Checkout unavailable" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Checkout session not available" })).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("serves the user demo without making an API request", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);

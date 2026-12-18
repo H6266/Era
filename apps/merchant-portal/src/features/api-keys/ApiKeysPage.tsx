@@ -50,7 +50,9 @@ const scopeLabels: Record<ApiScope, string> = {
   "reconciliation:write": "Submit reconciliation",
   "settlements:read": "Read settlements",
   "api_keys:read": "Read API keys",
-  "api_keys:write": "Manage API keys"
+  "api_keys:write": "Manage API keys",
+  "operations:read": "Read business operations",
+  "operations:write": "Manage business operations"
 };
 
 function formatDate(value: string | null): string {
