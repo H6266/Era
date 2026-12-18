@@ -15,6 +15,8 @@
  */
 
 import Redis from "ioredis";
+import pg from "pg";
+import crypto from "node:crypto";
 import type { PaymentResult, TransactionStatus } from "./types.js";
 
 const DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
@@ -23,6 +25,8 @@ export interface IdempotencyStore {
   get<T>(key: string): Promise<IdempotencyRecord<T> | null>;
   set<T>(key: string, record: IdempotencyRecord<T>, ttlSeconds?: number): Promise<void>;
   delete(key: string): Promise<void>;
+  claim?: (key: string, ttlSeconds?: number, payloadHash?: string) => Promise<boolean>;
+  release?: (key: string) => void;
 }
 
 /* ------------------------------------------------------------------ */
@@ -40,6 +44,20 @@ export interface IdempotencyRecord<T = PaymentResult> {
 /* ------------------------------------------------------------------ */
 /* In-memory fallback store                                           */
 /* ------------------------------------------------------------------ */
+
+export class IdempotencyInProgressError extends Error {
+  constructor(key: string) {
+    super(`An operation for idempotency key '${key}' is already in progress`);
+    this.name = "IdempotencyInProgressError";
+  }
+}
+
+export class IdempotencyPayloadMismatchError extends Error {
+  constructor(key: string) {
+    super(`Idempotency key '${key}' was reused with a different request payload`);
+    this.name = "IdempotencyPayloadMismatchError";
+  }
+}
 
 export class InMemoryIdempotencyStore implements IdempotencyStore {
   private readonly map = new Map<string, string>();
@@ -85,8 +103,8 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
     this.locks.delete(key);
   }
 
-  /** Atomic claim: returns true if the lock was acquired, false if held. */
-  claim(key: string, ttlSeconds = this.ttlSeconds): boolean {
+  /** Atomic claim inside this process. */
+  async claim(key: string, ttlSeconds = this.ttlSeconds, _payloadHash?: string): Promise<boolean> {
     const lockKey = `lock:${key}`;
     if (this.locks.has(lockKey)) return false;
     this.locks.add(lockKey);
@@ -182,7 +200,21 @@ export class RedisIdempotencyStore implements IdempotencyStore {
     this.fallback.delete(this.keyFor(key));
   }
 
-  claim(key: string, ttlSeconds = DEFAULT_TTL_SECONDS): boolean {
+  async claim(key: string, ttlSeconds = DEFAULT_TTL_SECONDS, _payloadHash?: string): Promise<boolean> {
+    if (this.connected) {
+      try {
+        const result = await this.redis.set(
+          `lock:${this.keyFor(key)}`,
+          "1",
+          "PX",
+          ttlSeconds * 1000,
+          "NX"
+        );
+        return result === "OK";
+      } catch {
+        this.connected = false;
+      }
+    }
     return this.fallback.claim(this.keyFor(key), ttlSeconds);
   }
 
@@ -195,23 +227,103 @@ export class RedisIdempotencyStore implements IdempotencyStore {
 /* Idempotency manager                                                */
 /* ------------------------------------------------------------------ */
 
+export class PostgresIdempotencyStore implements IdempotencyStore {
+  private readonly pool: pg.Pool;
+
+  constructor(connectionString: string) {
+    this.pool = new pg.Pool({ connectionString, max: 20, connectionTimeoutMillis: 3000, idleTimeoutMillis: 30000 });
+  }
+
+  async end(): Promise<void> {
+    await this.pool.end();
+  }
+
+  async get<T>(key: string): Promise<IdempotencyRecord<T> | null> {
+    const result = await this.pool.query<{
+      key: string;
+      status: TransactionStatus;
+      result: T | null;
+      created_at: Date;
+      expires_at: Date;
+      payload_hash: string | null;
+    }>(
+      `SELECT key, status, result, created_at, expires_at, payload_hash
+       FROM idempotency_records WHERE key = $1 AND expires_at > NOW()`,
+      [key]
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      key: row.key,
+      status: row.status,
+      result: row.result as T,
+      createdAt: row.created_at.toISOString(),
+      expiresAt: row.expires_at.toISOString(),
+    };
+  }
+
+  async set<T>(key: string, record: IdempotencyRecord<T>, ttlSeconds?: number): Promise<void> {
+    const ttl = ttlSeconds ?? DEFAULT_TTL_SECONDS;
+    await this.pool.query(
+      `UPDATE idempotency_records
+       SET status = $2, result = $3::jsonb, expires_at = NOW() + ($4 * INTERVAL '1 second')
+       WHERE key = $1`,
+      [key, record.status, JSON.stringify(record.result), ttl]
+    );
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.pool.query(`DELETE FROM idempotency_records WHERE key = $1`, [key]);
+  }
+
+  async claim(key: string, ttlSeconds = DEFAULT_TTL_SECONDS, payloadHash?: string): Promise<boolean> {
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
+    const inserted = await this.pool.query(
+      `INSERT INTO idempotency_records
+         (key, payload_hash, status, result, expires_at)
+       VALUES ($1, $2, 'pending', NULL, $3)
+       ON CONFLICT (key) DO NOTHING
+       RETURNING key`,
+      [key, payloadHash ?? null, expiresAt]
+    );
+    if (inserted.rowCount === 1) return true;
+
+    const existing = await this.pool.query<{ payload_hash: string | null; status: string }>(
+      `SELECT payload_hash, status FROM idempotency_records WHERE key = $1`,
+      [key]
+    );
+    const row = existing.rows[0];
+    if (!row) return true;
+    if (payloadHash && row.payload_hash && row.payload_hash !== payloadHash) {
+      throw new IdempotencyPayloadMismatchError(key);
+    }
+    return false;
+  }
+}
+
 export class IdempotencyManager {
-  constructor(private readonly store: IdempotencyStore & { claim?: (k: string) => boolean; release?: (k: string) => void }) {}
+  constructor(private readonly store: IdempotencyStore) {}
 
   async execute<T>(
     key: string,
     action: () => Promise<T>,
-    status: TransactionStatus
+    status: TransactionStatus,
+    payload?: unknown
   ): Promise<{ result: T; fromCache: boolean }> {
-    // Atomic claim — concurrent requests for the same key are serialized
-    if (this.store.claim && !this.store.claim(key)) {
-      // Another request is in progress; wait briefly and check for a cached result
-      await new Promise((r) => setTimeout(r, 50));
-      const existing = await this.store.get<T>(key);
-      if (existing?.result) {
-        return { result: existing.result, fromCache: true };
+    const payloadHash = payload === undefined
+      ? undefined
+      : crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+
+    // Atomic claim — concurrent requests for the same key are serialized.
+    if (this.store.claim && !(await this.store.claim(key, undefined, payloadHash))) {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const existing = await this.store.get<T>(key);
+        if (existing?.result !== undefined && existing?.result !== null) {
+          return { result: existing.result, fromCache: true };
+        }
       }
-      // Fall through — retry the action once the lock expires
+      throw new IdempotencyInProgressError(key);
     }
 
     const existing = await this.store.get<T>(key);

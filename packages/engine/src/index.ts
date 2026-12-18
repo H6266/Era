@@ -49,7 +49,7 @@ export {
   type TransactionSnapshot,
 } from "./state-machine.js";
 
-export { IdempotencyManager, RedisIdempotencyStore, DEFAULT_TTL_SECONDS } from "./idempotency.js";
+export { IdempotencyManager, RedisIdempotencyStore, PostgresIdempotencyStore, IdempotencyInProgressError, IdempotencyPayloadMismatchError, DEFAULT_TTL_SECONDS } from "./idempotency.js";
 
 export type {
   TransactionRepository,

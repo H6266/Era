@@ -47,7 +47,7 @@ import {
   PostgresReconciliationRepository,
   PostgresTransferRepository,
   PostgresChargebackRepository,
-  RedisIdempotencyStore,
+  PostgresIdempotencyStore,
   IdempotencyManager,
   SandboxCardAdapter,
   StripeAdapter,
@@ -1053,7 +1053,6 @@ function buildOrchestrator(): {
   close: () => Promise<void>;
 } {
   const databaseUrl = process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era";
-  const redisUrl = process.env.REDIS_URL ?? "redis://localhost:6379";
   const kafkaBrokers = (process.env.KAFKA_BROKERS ?? "localhost:9092").split(",");
 
   const txRepo = new PostgresTransactionRepository(databaseUrl);
@@ -1069,7 +1068,7 @@ function buildOrchestrator(): {
   const transferRepo = new PostgresTransferRepository(databaseUrl);
   const chargebackRepo = new PostgresChargebackRepository(databaseUrl);
 
-  const idempotencyStore = new RedisIdempotencyStore(redisUrl, { prefix: "era:idem:" });
+  const idempotencyStore = new PostgresIdempotencyStore(databaseUrl);
   const idempotency = new IdempotencyManager(idempotencyStore as any);
 
   const outbox = new OutboxEventPublisher(outboxRepo, kafkaBrokers);
@@ -1189,7 +1188,7 @@ function buildOrchestrator(): {
     await transferRepo.end().catch(() => {});
     await chargebackRepo.end().catch(() => {});
     await outbox.disconnect().catch(() => {});
-    await idempotencyStore.disconnect().catch(() => {});
+    await idempotencyStore.end().catch(() => {});
     await authPool.end().catch(() => {});
     rateLimitRedis.disconnect();
   };

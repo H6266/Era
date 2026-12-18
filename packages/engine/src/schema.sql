@@ -393,15 +393,43 @@ CREATE TABLE IF NOT EXISTS settlement_batch_items (
 CREATE INDEX IF NOT EXISTS idx_settlement_items_batch ON settlement_batch_items(batch_id);
 CREATE INDEX IF NOT EXISTS idx_settlement_items_transaction ON settlement_batch_items(transaction_id);
 
--- Idempotency records live in Redis (see idempotency.ts). This table is a
--- durable fallback if you prefer PostgreSQL-backed idempotency.
+-- Durable, database-authoritative idempotency records. Redis may cache locks,
+-- but financial operations must never rely on an in-memory or Redis fallback.
 CREATE TABLE IF NOT EXISTS idempotency_records (
   key TEXT PRIMARY KEY,
+  payload_hash TEXT,
   status TEXT NOT NULL,
   result JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   expires_at TIMESTAMPTZ NOT NULL
 );
+
+ALTER TABLE idempotency_records ADD COLUMN IF NOT EXISTS payload_hash TEXT;
+ALTER TABLE idempotency_records ADD COLUMN IF NOT EXISTS status TEXT;
+ALTER TABLE idempotency_records ADD COLUMN IF NOT EXISTS result JSONB;
+ALTER TABLE idempotency_records ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+ALTER TABLE idempotency_records ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+
+UPDATE idempotency_records
+SET status = 'pending'
+WHERE status IS NULL;
+
+UPDATE idempotency_records
+SET created_at = NOW()
+WHERE created_at IS NULL;
+
+UPDATE idempotency_records
+SET expires_at = NOW() + INTERVAL '7 days'
+WHERE expires_at IS NULL;
+
+ALTER TABLE idempotency_records ALTER COLUMN status SET NOT NULL;
+ALTER TABLE idempotency_records ALTER COLUMN status SET DEFAULT 'pending';
+ALTER TABLE idempotency_records ALTER COLUMN created_at SET NOT NULL;
+ALTER TABLE idempotency_records ALTER COLUMN created_at SET DEFAULT NOW();
+ALTER TABLE idempotency_records ALTER COLUMN expires_at SET NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_idempotency_records_expires
+  ON idempotency_records(expires_at);
 
 -- Transactional outbox for durable event publication. Events are written to
 -- this table in the same transaction as the state change they describe, then

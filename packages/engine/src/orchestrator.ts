@@ -262,7 +262,7 @@ export class PaymentOrchestrator {
         });
         throw err;
       }
-    }, "pending");
+    }, "pending", request);
   }
 
   /* -------------------------------------------------------------- */
@@ -777,7 +777,7 @@ export class PaymentOrchestrator {
       await this.events.publish("transfer.completed", { transferId: transfer.id, amount: request.amount });
 
       return this.transferToResult(completed!);
-    }, "pending");
+    }, "pending", request);
   }
 
   async verifyTransfer(transferId: string): Promise<TransferResult> {

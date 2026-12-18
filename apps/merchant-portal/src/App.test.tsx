@@ -6,6 +6,7 @@ import App from "./App";
 
 afterEach(() => {
   cleanup();
+  window.localStorage.removeItem("era.signup-demo.requests.v1");
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -804,6 +805,44 @@ describe("merchant portal overview", () => {
     expect(await screen.findByRole("heading", { name: "Access requests" })).toBeInTheDocument();
     fireEvent.click(screen.getAllByRole("button", { name: "Approve" })[0]);
     expect(screen.getByText("approved")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("shares demo signup progress between the user and admin demos without calling the API", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/demo/signup"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    fireEvent.change(await screen.findByLabelText("Your name"), { target: { value: "Casey Example" } });
+    fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "casey@example.test" } });
+    fireEvent.change(screen.getByLabelText("Merchant workspace"), { target: { value: "Northstar Goods" } });
+    fireEvent.click(screen.getByRole("button", { name: "Submit demo access request" }));
+    expect(await screen.findByText("pending", { selector: "strong" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Open the admin demo to review requests" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Access requests" }));
+    const requestRow = await screen.findByRole("row", { name: /casey@example\.test/ });
+    fireEvent.click(within(requestRow).getByRole("button", { name: "Approve" }));
+    expect(within(requestRow).getByText("approved")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Memberships" }));
+    const membershipRow = await screen.findByRole("row", { name: /casey@example\.test/ });
+    expect(within(membershipRow).getByText("viewer")).toBeInTheDocument();
+    expect(within(membershipRow).getByText("Created by signup demo")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Open user signup progress" }));
+    expect(await screen.findByRole("heading", { name: "Request access" })).toBeInTheDocument();
+    expect(await screen.findByText(/admin demo approved this request/i)).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

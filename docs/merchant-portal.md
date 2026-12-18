@@ -252,13 +252,14 @@ and callback consistency, API health/status, required auth tables, active
 merchants, and active memberships. It prints no secret values and exits
 non-zero when a required check fails.
 
-During local Vite development, the login page offers **Open interactive demo**.
-It uses fictional examples and simulates actions such as adding sample records,
-capturing a demo transaction, and retrying a demo webhook. Changes live only in
-the current page session and reset on reload. The demo makes no API requests and
-cannot access financial data, create real credentials, or change ERA settings.
-The `/demo` route is disabled in production builds; it is not a login method
-and does not grant merchant permissions.
+During local Vite development, the login page links to separate **user demo**
+(`/demo`) and **admin demo** (`/admin-demo`) workspaces. The user demo simulates
+merchant actions and includes a signup-progress view at `/demo/signup`. Submit a
+fictional access request there, review it in the admin demo, and return to see
+the decision reflected in the user's progress. Signup demo state is stored only
+in browser local storage so both screens can share it; other sample actions stay
+in memory. Reset the admin demo to clear shared requests. Neither demo makes API
+requests or grants real access. Both routes are disabled in production builds.
 
 ### Signup, approval, and first-user provisioning
 

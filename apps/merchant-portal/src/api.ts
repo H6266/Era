@@ -163,6 +163,22 @@ export interface TransactionListItem {
   failureReason: string | null;
 }
 
+export type SupportedCurrency = "USD" | "NGN" | "GHS" | "KES" | "UGX" | "ZAR";
+export type SupportedPaymentMethod = "card" | "bank_transfer" | "mobile_money" | "ussd" | "qr" | "tap";
+
+export interface PaymentInitiationResult {
+  transactionId: string;
+  status: TransactionStatus;
+  amount: number;
+  currency: SupportedCurrency;
+  channel: string;
+  provider: string;
+  providerReference?: string;
+  requiresRedirect: boolean;
+  redirectUrl?: string;
+  failureReason?: string;
+}
+
 export interface TransactionDetails extends TransactionListItem {
   merchantId: string;
   refundedAmountMinor: string;
@@ -326,6 +342,21 @@ export const portalApi = {
   getAuthActivity: async () =>
     (await request<{ events: PortalAuthActivityEvent[] }>("/auth/activity")).events,
   getSession: () => request<PortalSession>("/auth/session"),
+  initiatePayment: (
+    body: {
+      idempotencyKey: string;
+      merchantId: string;
+      amount: number;
+      currency: SupportedCurrency;
+      paymentMethod: SupportedPaymentMethod;
+      description?: string;
+    },
+    csrfToken: string
+  ) => request<{ result: PaymentInitiationResult; fromCache: boolean }>(
+    "/payments/initiate",
+    { method: "POST", body: JSON.stringify(body) },
+    csrfToken
+  ),
   getMerchantSummary: async () =>
     (await request<{ currencies: MerchantCurrencySummary[] }>("/merchant/summary")).currencies,
   getTransactions: async (filters: TransactionListFilters = {}) => {

@@ -1,27 +1,30 @@
 import {
-  Activity,
-  ArrowDownLeft,
   ArrowLeftRight,
+  ChartNoAxesCombined,
   ChevronDown,
-  CircleHelp,
   Code2,
+  Coins,
   CreditCard,
+  Fingerprint,
+  GitCompareArrows,
   KeyRound,
   LayoutDashboard,
   Landmark,
   LogOut,
   Menu,
   Settings,
-  ShieldCheck,
+  ShieldAlert,
   Webhook,
   ReceiptText,
+  Receipt,
   Users,
+  Undo2,
   Globe2,
-  BarChart3,
   BriefcaseBusiness,
   PlugZap,
   Headphones,
   Banknote,
+  TerminalSquare,
   X,
   type LucideIcon
 } from "lucide-react";
@@ -40,9 +43,9 @@ export type NavigationItem = {
 export const primaryNavigation: NavigationItem[] = [
   { label: "Home", to: "/", icon: LayoutDashboard, scope: "payments:read" },
   { label: "Accounts", to: "/accounts", icon: Landmark, scope: "payments:read" },
-  { label: "Transactions", to: "/transactions", icon: CreditCard, scope: "payments:read" },
+  { label: "Transactions", to: "/transactions", icon: Receipt, scope: "payments:read" },
   { label: "Accept payments", to: "/accept-payments", icon: CreditCard, scope: "payments:read" },
-  { label: "Refunds", to: "/refunds", icon: ArrowDownLeft, scope: "refunds:read" },
+  { label: "Refunds", to: "/refunds", icon: Undo2, scope: "refunds:read" },
 ];
 
 export const moneyMovementNavigation: NavigationItem[] = [
@@ -50,14 +53,14 @@ export const moneyMovementNavigation: NavigationItem[] = [
   { label: "Transfers", to: "/transfers", icon: ArrowLeftRight, scope: "transfers:read" },
   { label: "Invoices", to: "/invoices", icon: ReceiptText, scope: "payments:read" },
   { label: "International", to: "/international", icon: Globe2, scope: "payments:read" },
-  { label: "Settlements", to: "/settlements", icon: Activity, scope: "settlements:read" },
+  { label: "Settlements", to: "/settlements", icon: Coins, scope: "settlements:read" },
 ];
 
 export const operationsNavigation: NavigationItem[] = [
   { label: "Customers", to: "/customers", icon: Users, scope: "payments:read" },
-  { label: "Reconciliation", to: "/reconciliation", icon: ShieldCheck, scope: "reconciliation:read" },
-  { label: "Disputes", to: "/disputes", icon: CircleHelp, scope: "chargebacks:write" },
-  { label: "Financial intelligence", to: "/financial-intelligence", icon: BarChart3, scope: "payments:read" },
+  { label: "Reconciliation", to: "/reconciliation", icon: GitCompareArrows, scope: "reconciliation:read" },
+  { label: "Disputes", to: "/disputes", icon: ShieldAlert, scope: "chargebacks:write" },
+  { label: "Financial intelligence", to: "/financial-intelligence", icon: ChartNoAxesCombined, scope: "payments:read" },
   { label: "Team & business", to: "/team", icon: BriefcaseBusiness, scope: "payments:read" },
   { label: "Integrations", to: "/integrations", icon: PlugZap, scope: "payments:read" },
   { label: "Help & support", to: "/support", icon: Headphones, scope: "payments:read" },
@@ -81,9 +84,9 @@ export default function AppLayout(): ReactNode {
     ...operationsNavigation,
     { label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope },
     { label: "API keys", to: "/api-keys", icon: KeyRound, scope: "api_keys:read" as ApiScope },
-    { label: "Developer tools", to: "/developer", icon: Code2, scope: "api_keys:read" as ApiScope },
+    { label: "Developer tools", to: "/developer", icon: TerminalSquare, scope: "api_keys:read" as ApiScope },
     { label: "Settings", to: "/settings", icon: Settings, scope: "policies:read" as ApiScope },
-    { label: "Sign-in activity", to: "/security", icon: ShieldCheck, scope: "payments:read" as ApiScope }
+    { label: "Sign-in activity", to: "/security", icon: Fingerprint, scope: "payments:read" as ApiScope }
   ].find((item) => item.to === location.pathname)?.label ?? "Workspace";
 
   async function handleLogout() {
@@ -201,7 +204,7 @@ export default function AppLayout(): ReactNode {
         <div className="sidebar-bottom">
           <div className="nav-section-label">ACCOUNT</div>
           <NavLink to="/security" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-            <ShieldCheck size={17} strokeWidth={1.8} aria-hidden="true" /><span>Sign-in activity</span>
+            <Fingerprint size={17} strokeWidth={1.8} aria-hidden="true" /><span>Sign-in activity</span>
           </NavLink>
           {canReadPolicies && (
             <>

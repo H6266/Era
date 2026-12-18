@@ -1,11 +1,13 @@
-import { useMemo, useState } from "react";
-import { ArrowLeft, Code2, LayoutDashboard, RotateCcw, ShieldCheck } from "lucide-react";
+import { useMemo, useState, type FormEvent } from "react";
+import { ArrowLeft, CheckCircle2, Code2, LayoutDashboard, RotateCcw, ShieldCheck } from "lucide-react";
 import { Link, useLocation } from "react-router-dom";
+import { submitSignupDemoRequest, useSignupDemoRequests } from "./signup-demo-state";
 
 type DemoTableData = { columns: string[]; rows: string[][] };
 
 const demoPages = [
   { path: "", label: "Overview" },
+  { path: "signup", label: "Request access" },
   { path: "transactions", label: "Transactions" },
   { path: "refunds", label: "Refunds" },
   { path: "transfers", label: "Transfers" },
@@ -210,6 +212,88 @@ function DemoTable({
   );
 }
 
+function SignupProgressDemo() {
+  const requests = useSignupDemoRequests();
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [merchant, setMerchant] = useState("Northstar Goods");
+  const [selectedRequestId, setSelectedRequestId] = useState(
+    () => requests[requests.length - 1]?.id ?? "",
+  );
+  const [error, setError] = useState("");
+  const selectedRequest = requests.find((request) => request.id === selectedRequestId);
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setError("");
+    try {
+      const request = submitSignupDemoRequest({ name: name.trim(), email: email.trim(), merchant });
+      setSelectedRequestId(request.id);
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : "Could not save this demo request.");
+    }
+  }
+
+  return (
+    <div className="signup-demo-grid">
+      <section className="demo-data-card signup-demo-form-card">
+        <div className="demo-data-heading">
+          <div><h2>Request merchant access</h2><p>Enter fictional details to preview the user journey.</p></div>
+        </div>
+        <form className="signup-demo-form" onSubmit={submit}>
+          <label>Your name<input required maxLength={100} value={name} onChange={(event) => setName(event.target.value)} /></label>
+          <label>Email address<input required type="email" aria-describedby="signup-demo-email-help" placeholder="you@example.test" maxLength={254} value={email} onChange={(event) => setEmail(event.target.value)} /></label>
+          <small id="signup-demo-email-help" className="signup-demo-help">Use a fictional @example.test address; this form is never sent anywhere.</small>
+          <label>Merchant workspace<select value={merchant} onChange={(event) => setMerchant(event.target.value)}>
+            <option>Northstar Goods</option>
+            <option>Fieldnote Studio</option>
+          </select></label>
+          <button type="submit" className="button button-primary">Submit demo access request</button>
+        </form>
+        {error && <p className="demo-action-notice" role="alert">{error}</p>}
+      </section>
+
+      <section className="demo-data-card signup-progress-card" aria-label="Access request progress">
+        <div className="demo-data-heading">
+          <div><h2>Your request progress</h2><p>Requests remain pending until the admin demo records a decision.</p></div>
+        </div>
+        {requests.length > 1 && (
+          <label className="signup-request-picker">Choose a request
+            <select value={selectedRequestId} onChange={(event) => setSelectedRequestId(event.target.value)}>
+              {requests.map((request) => <option key={request.id} value={request.id}>{request.email} · {request.status}</option>)}
+            </select>
+          </label>
+        )}
+        {selectedRequest ? (
+          <>
+            <div className="signup-request-summary">
+              <span>Request reference</span><strong>{selectedRequest.id}</strong>
+              <span>Workspace</span><strong>{selectedRequest.merchant}</strong>
+              <span>Submitted</span><strong>{new Date(selectedRequest.createdAt).toLocaleString()}</strong>
+              <span>Current status</span><strong className={`signup-status signup-status-${selectedRequest.status}`}>{selectedRequest.status}</strong>
+            </div>
+            <ol className="signup-progress-steps" aria-label="Request milestones">
+              <li className="signup-step-complete"><CheckCircle2 size={17} /> Request submitted</li>
+              <li className={selectedRequest.status === "pending" ? "signup-step-current" : "signup-step-complete"}>
+                <CheckCircle2 size={17} /> Administrator review
+              </li>
+              <li className={selectedRequest.status !== "pending" ? "signup-step-complete" : ""}>
+                <CheckCircle2 size={17} /> Decision recorded
+              </li>
+            </ol>
+            {selectedRequest.status === "pending" && <p className="signup-progress-message" role="status">Your fictional request is waiting for review. Switch to the admin demo to record its progress.</p>}
+            {selectedRequest.status === "approved" && <p className="signup-progress-message" role="status">The admin demo approved this request and simulated a membership. This is not a real ERA account or access grant.</p>}
+            {selectedRequest.status === "rejected" && <p className="signup-progress-message signup-progress-rejected" role="status">The admin demo rejected this request. No account or membership was created.</p>}
+          </>
+        ) : (
+          <p className="signup-progress-empty">Submit a demo request to see its current status and review milestones here.</p>
+        )}
+        <Link className="button button-secondary signup-admin-link" to="/admin-demo">Open the admin demo to review requests</Link>
+      </section>
+    </div>
+  );
+}
+
 export default function DemoPortal() {
   const location = useLocation();
   const activePath = location.pathname.replace(/^\/demo\/?/, "");
@@ -317,27 +401,30 @@ export default function DemoPortal() {
             <RotateCcw size={15} aria-hidden="true" /> Reset demo
           </button>
         </header>
-        {isOverview && (
+        {page.path === "signup" ? <SignupProgressDemo /> : isOverview && (
           <section className="demo-metrics" aria-label="Synthetic sample metrics">
             <article><span>Sample transactions</span><strong>128</strong><small>Fictional data</small></article>
             <article><span>Sample captured volume</span><strong>USD 12,450</strong><small>Fictional data</small></article>
             <article><span>Sample pending items</span><strong>3</strong><small>Fictional data</small></article>
           </section>
         )}
-        {notice && <p className="demo-action-notice" role="status">{notice}</p>}
-        <section className="demo-data-card">
-          <div className="demo-data-heading">
-            <div><h2>{isOverview ? "Explore portal features" : `${page.label} demo`}</h2><p>Actions update only this in-memory demo. Reloading resets changes.</p></div>
-          </div>
-          {data
-            ? <DemoTable key={page.path} page={page.path} data={data} onAddSample={addSampleRow} onAction={applyAction} />
-            : <div className="demo-feature-links">
-              <Link to="/demo/api-keys">API key demo</Link>
-              <Link to="/demo/webhooks">Webhook demo</Link>
-              <Link to="/demo/transactions">Transaction demo</Link>
-            </div>}
-        </section>
-        <p className="demo-readonly-note">This sandbox cannot access financial information, authenticate you, or change live ERA settings. Use an approved sign-in for real merchant access.</p>
+        {page.path !== "signup" && <>
+          {notice && <p className="demo-action-notice" role="status">{notice}</p>}
+          <section className="demo-data-card">
+            <div className="demo-data-heading">
+              <div><h2>{isOverview ? "Explore portal features" : `${page.label} demo`}</h2><p>Actions update only this in-memory demo. Reloading resets changes.</p></div>
+            </div>
+            {data
+              ? <DemoTable key={page.path} page={page.path} data={data} onAddSample={addSampleRow} onAction={applyAction} />
+              : <div className="demo-feature-links">
+                <Link to="/demo/api-keys">API key demo</Link>
+                <Link to="/demo/webhooks">Webhook demo</Link>
+                <Link to="/demo/transactions">Transaction demo</Link>
+                <Link to="/demo/signup">Signup progress demo</Link>
+              </div>}
+          </section>
+        </>}
+        <p className="demo-readonly-note">This sandbox cannot access financial information, authenticate you, or change live ERA settings. Signup and approval steps are simulated only.</p>
       </main>
     </div>
   );
