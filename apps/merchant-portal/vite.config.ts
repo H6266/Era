@@ -3,10 +3,14 @@ import react from "@vitejs/plugin-react";
 import type { IncomingMessage } from "node:http";
 import { defineConfig } from "vitest/config";
 
-const apiProxy = () => ({
+const apiProxy = (preserveSpaRoutes = true) => ({
   target: "http://localhost:8080",
-  bypass: (request: IncomingMessage) =>
-    request.headers.accept?.includes("text/html") ? request.url : undefined
+  ...(preserveSpaRoutes
+    ? {
+        bypass: (request: IncomingMessage) =>
+          request.headers.accept?.includes("text/html") ? request.url : undefined
+      }
+    : {})
 });
 
 export default defineConfig({
@@ -14,7 +18,9 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/auth": apiProxy(),
+      "/auth": apiProxy(false),
+      "/admin/auth": apiProxy(false),
+      "/admin/api": apiProxy(false),
       "/merchant": apiProxy(),
       "/payments": apiProxy(),
       "/refunds": apiProxy(),

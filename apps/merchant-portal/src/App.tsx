@@ -22,6 +22,7 @@ import { formatMinorUnits } from "./format";
 import AppLayout from "./components/layout/AppLayout";
 import DemoPortal from "./DemoPortal";
 import AdminDemoPortal from "./AdminDemoPortal";
+import PlatformAdminConsole from "./PlatformAdminConsole";
 import { Card, CardHeader } from "./components/ui/Card";
 import { PageHeader } from "./components/ui/PageHeader";
 import { StatusBadge } from "./components/ui/StatusBadge";
@@ -49,15 +50,17 @@ function FeatureLoading() {
 
 function App() {
   const location = useLocation();
+  const isAdminPath = location.pathname === "/admin" || location.pathname.startsWith("/admin/");
   const isDemoPath = location.pathname === "/demo" || location.pathname.startsWith("/demo/");
   const isAdminDemoPath = location.pathname === "/admin-demo" || location.pathname.startsWith("/admin-demo/");
   const sessionQuery = useQuery({
     queryKey: ["portal-session"],
     queryFn: portalApi.getSession,
     retry: false,
-    enabled: !isDemoPath && !isAdminDemoPath,
+    enabled: !isDemoPath && !isAdminPath && !isAdminDemoPath,
   });
 
+  if (isAdminPath) return <PlatformAdminConsole />;
   if (isAdminDemoPath) {
     return import.meta.env.DEV ? <AdminDemoPortal /> : <Navigate to="/login" replace />;
   }
@@ -261,6 +264,15 @@ function LoginPage() {
             </p>
           )}
         </div>
+        {import.meta.env.DEV && (
+          <div className="demo-preview-offer">
+            <p>Preview either workspace with fictional data. Nothing is sent to ERA.</p>
+            <div className="demo-preview-links">
+              <Link className="button button-secondary" to="/demo">Open user demo</Link>
+              <Link className="button button-secondary" to="/admin-demo">Open admin demo</Link>
+            </div>
+          </div>
+        )}
         {authStatus.data?.configured === false && !authStatus.isPending && !authStatus.isError && (
           <div className="notice notice-info login-unavailable" role="status">
             <ShieldCheck size={17} aria-hidden="true" />
@@ -304,15 +316,7 @@ function LoginPage() {
           <ShieldCheck size={15} />
           ERA verifies merchant membership after identity verification
         </div>
-        {import.meta.env.DEV && (
-          <div className="demo-preview-offer">
-            <p>Preview either workspace with fictional data. Nothing is sent to ERA.</p>
-            <div className="demo-preview-links">
-              <Link className="button button-secondary" to="/demo">Open user demo</Link>
-              <Link className="button button-secondary" to="/admin-demo">Open admin demo</Link>
-            </div>
-          </div>
-        )}
+        <Link className="staff-console-link" to="/admin">ERA staff? Open the platform admin console</Link>
       </div>
       <div className="login-aside">
         <div className="aside-glow" />

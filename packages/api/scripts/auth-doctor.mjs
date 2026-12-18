@@ -18,6 +18,15 @@ const providerVariables = {
     "ERA_APPLE_REDIRECT_URI",
   ],
 };
+const adminVariables = [
+  "ERA_ADMIN_OIDC_ISSUER",
+  "ERA_ADMIN_OIDC_CLIENT_ID",
+  "ERA_ADMIN_OIDC_CLIENT_SECRET",
+  "ERA_ADMIN_OIDC_REDIRECT_URI",
+  "ERA_ADMIN_ORIGIN",
+  "ERA_ADMIN_SESSION_SECRET",
+  "ERA_ADMIN_EMAIL_ALLOWLIST",
+];
 
 let hasFailure = false;
 
@@ -105,8 +114,56 @@ function checkProvider(name, variables, portal) {
   }
 }
 
-async function checkApi(expectedProviders, sessionValid) {
-  for (const [label, path] of [["API health", "/health"], ["API auth status", "/auth/oidc/status"]]) {
+function checkAdminConfiguration() {
+  const missing = adminVariables.filter((name) => !process.env[name]?.trim());
+  if (process.env.ERA_ADMIN_MFA_REQUIRED !== "true") {
+    missing.push("ERA_ADMIN_MFA_REQUIRED (must be true)");
+  }
+  if (missing.length) {
+    report("Platform admin configuration", false, `missing ${missing.join(", ")}`);
+    return false;
+  }
+  try {
+    const origin = new URL(process.env.ERA_ADMIN_ORIGIN);
+    const issuer = new URL(process.env.ERA_ADMIN_OIDC_ISSUER);
+    const callback = new URL(process.env.ERA_ADMIN_OIDC_REDIRECT_URI);
+    const localHttpAllowed =
+      process.env.NODE_ENV !== "production" &&
+      ["localhost", "127.0.0.1", "::1"].includes(origin.hostname);
+    const allowlist = process.env.ERA_ADMIN_EMAIL_ALLOWLIST
+      .split(",")
+      .map((email) => email.trim());
+    const valid =
+      (origin.protocol === "https:" || localHttpAllowed) &&
+      origin.pathname === "/" &&
+      (issuer.protocol === "https:" ||
+        (localHttpAllowed && ["localhost", "127.0.0.1", "::1"].includes(issuer.hostname))) &&
+      callback.origin === origin.origin &&
+      callback.pathname === "/admin/auth/oidc/callback" &&
+      (callback.protocol === "https:" || localHttpAllowed) &&
+      Buffer.byteLength(process.env.ERA_ADMIN_SESSION_SECRET) >= 32 &&
+      allowlist.length > 0 &&
+      allowlist.every((email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+    report(
+      "Platform admin configuration",
+      valid,
+      valid
+        ? "staff OIDC, callback, session, MFA requirement, and allowlist are structurally valid"
+        : "check the admin origin, callback, session secret length, issuer, or email allowlist"
+    );
+    return valid;
+  } catch {
+    report("Platform admin configuration", false, "admin issuer, origin, or callback URL is invalid");
+    return false;
+  }
+}
+
+async function checkApi(expectedProviders, sessionValid, adminConfigured) {
+  for (const [label, path] of [
+    ["API health", "/health"],
+    ["API auth status", "/auth/oidc/status"],
+    ["Platform admin API status", "/admin/auth/status"],
+  ]) {
     try {
       const response = await fetch(`http://localhost:8080${path}`, {
         signal: AbortSignal.timeout(5000),
@@ -118,7 +175,7 @@ async function checkApi(expectedProviders, sessionValid) {
       const body = await response.json();
       if (path === "/health") {
         report(label, body.status === "ok", body.status === "ok" ? "API is responding" : "unexpected health response");
-      } else {
+      } else if (path === "/auth/oidc/status") {
         const providerSettingsMatch = Object.entries(expectedProviders).every(
           ([name, expected]) => body.providers?.[name] === expected
         );
@@ -132,6 +189,17 @@ async function checkApi(expectedProviders, sessionValid) {
           statusMatchesLocal
             ? `configured=${body.configured}; sessionConfigured=${body.sessionConfigured}`
             : "API runtime auth settings differ from this command's environment"
+        );
+      } else {
+        const statusMatchesLocal =
+          body.configured === adminConfigured &&
+          body.mfaRequired === true;
+        report(
+          label,
+          statusMatchesLocal,
+          statusMatchesLocal
+            ? `configured=${body.configured}; MFA is required`
+            : "API runtime admin settings differ from this command's environment"
         );
       }
     } catch {
@@ -162,6 +230,9 @@ async function checkDatabase() {
         "portal_signup_requests",
         "portal_auth_events",
         "portal_membership_provisioning_audit",
+        "platform_admin_oidc_requests",
+        "platform_admin_sessions",
+        "platform_admin_audit_events",
       ]]
     );
     const missingTables = tableResult.rows
@@ -226,7 +297,11 @@ async function main() {
     report("Configured OIDC provider", false, "configure one complete OIDC provider; Auth0 uses the ERA_OIDC_* variables");
   }
 
-  await Promise.all([checkApi(expectedProviders, portal.sessionValid), checkDatabase()]);
+  const adminConfigured = checkAdminConfiguration();
+  await Promise.all([
+    checkApi(expectedProviders, portal.sessionValid, adminConfigured),
+    checkDatabase(),
+  ]);
   if (hasFailure) process.exitCode = 1;
 }
 

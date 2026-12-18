@@ -22,7 +22,7 @@ merchant application.
 | Transfers | Create, verify, list, and detail merchant-scoped transfer endpoints | Connected; external payout confirmation is not claimed |
 | Disputes | Create, list, detail, accept, contest, and resolve chargeback endpoints | Connected for roles with `chargebacks:write`; evidence and provider deadlines remain externally governed |
 | Reconciliation | `POST /reconciliation/:transactionId` compares expected merchant transaction state with ERA's current record; mismatch listing and resolution require operational scopes | Connected for merchant-scoped checks; no merchant mismatch history or resolution workflow |
-| Team management and Operations Centre | No complete user invitation or staff identity workflow | Not implemented |
+| Team management and Operations Centre | Merchant-scoped and staff-only APIs | Separate staff console foundation implemented; requires dedicated OIDC configuration and allowlisting |
 
 The portal is a product foundation, not a production-ready dashboard. Features
 remain unavailable until their APIs return authoritative, merchant-scoped data.
@@ -175,9 +175,61 @@ provider callback and authorized dashboard access have been tested.
 The example `.env` is for local development (`NODE_ENV=development`). This
 allows the localhost HTTP callback and non-Secure development cookie; the API
 container defaults to production mode unless `NODE_ENV` is explicitly set.
-Production must remain `NODE_ENV=production`. The Vite server proxies `/auth`
-and merchant API routes to `http://localhost:8080`, so browser requests and
-cookies remain same-origin at `http://localhost:5173`.
+Production must remain `NODE_ENV=production`. The Vite server proxies
+authentication and API routes, including `/admin/auth` and `/admin/api`, to
+`http://localhost:8080`, so browser requests and cookies remain same-origin at
+`http://localhost:5173`. OIDC start and callback paths are always proxied;
+they must not be handled by the SPA fallback.
+
+### Separate ERA platform admin console
+
+The Merchant Portal at `/` and the platform admin console at `/admin` use
+different sessions and different authorization rules. A merchant membership
+with role `admin` never grants platform access. Staff sign-in uses a separate
+Auth0 Regular Web Application, an explicit server-side
+`ERA_ADMIN_EMAIL_ALLOWLIST`, a separate hashed session cookie, CSRF validation,
+and an `amr` claim containing `mfa`. Configure Auth0 to require MFA for every
+staff sign-in; the callback rejects tokens without that MFA claim.
+
+Create a separate **Regular Web Application** in Auth0 for staff. For local
+development, configure:
+
+```text
+Allowed Callback URLs: http://localhost:5173/admin/auth/oidc/callback
+Allowed Logout URLs:   http://localhost:5173
+Allowed Web Origins:   http://localhost:5173
+```
+
+Enable MFA for the staff application with tenant policy **Always**. Confirm the
+verified ID token contains `amr: ["mfa", ...]`; the API rejects staff logins
+without that claim. Use this application’s own client ID and secret, separate
+from the merchant portal’s OIDC client.
+
+Set `ERA_ADMIN_OIDC_ISSUER`, `ERA_ADMIN_OIDC_CLIENT_ID`,
+`ERA_ADMIN_OIDC_CLIENT_SECRET`, `ERA_ADMIN_OIDC_REDIRECT_URI`,
+`ERA_ADMIN_ORIGIN`, `ERA_ADMIN_SESSION_SECRET`,
+`ERA_ADMIN_EMAIL_ALLOWLIST`, and `ERA_ADMIN_MFA_REQUIRED=true` in the root
+`.env`. The allowlist is a comma-separated list of verified staff emails. Use a
+separate random session secret of at least 32 bytes. Keep all client secrets
+and allowlist changes in the deployment secret manager for production.
+
+Merchant members with the `api_keys:write` permission can create, rotate, and
+revoke merchant-scoped API keys from **Developer → API keys**. They see only
+their merchant’s keys; secret values are shown once at creation or rotation.
+The separate staff dashboard shows platform-wide active, revoked, and expired
+key counts, plus active-key counts grouped by merchant and verified creator.
+It never returns key secrets or hashes, and older or automated credentials
+without user attribution are labelled accordingly.
+
+The first release also supports reviewing access requests, provisioning or
+changing merchant memberships, suspending/reactivating merchant organizations,
+and viewing aggregated cross-merchant summaries, provider health, and admin
+audit events. Every mutation is server-authorized, CSRF-protected, and audited.
+Provider/routing state is read-only: runtime route configuration currently
+loads at API startup, so the console does not offer a live routing editor.
+Access the staff console at `/admin`; the merchant login page links to it
+separately. Run `npm run auth:doctor` to validate the staff configuration and
+required migration.
 
 Start the local dependencies, apply the schema, and run API and portal in
 separate terminals:
@@ -199,6 +251,14 @@ It checks database connectivity, session configuration, OIDC provider fields
 and callback consistency, API health/status, required auth tables, active
 merchants, and active memberships. It prints no secret values and exits
 non-zero when a required check fails.
+
+During local Vite development, the login page offers **Open interactive demo**.
+It uses fictional examples and simulates actions such as adding sample records,
+capturing a demo transaction, and retrying a demo webhook. Changes live only in
+the current page session and reset on reload. The demo makes no API requests and
+cannot access financial data, create real credentials, or change ERA settings.
+The `/demo` route is disabled in production builds; it is not a login method
+and does not grant merchant permissions.
 
 ### Signup, approval, and first-user provisioning
 

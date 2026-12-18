@@ -76,6 +76,7 @@ import {
 import Redis from "ioredis";
 import { Pool, type PoolClient } from "pg";
 import { Kafka, logLevel, Producer } from "kafkajs";
+import { createPlatformAdminRouter } from "./platform-admin.js";
 
 /* ------------------------------------------------------------------ */
 /* Validation schemas                                                 */
@@ -1208,7 +1209,10 @@ app.use(pinoHttp({
     req: (req: Request) => {
       const serialized = stdSerializers.req(req);
       const requestPath = new URL(req.url ?? "/", "http://localhost").pathname;
-      if (requestPath.startsWith("/auth/oidc/") && requestPath.endsWith("/callback")) {
+      if (
+        (requestPath.startsWith("/auth/oidc/") || requestPath.startsWith("/admin/auth/oidc/")) &&
+        requestPath.endsWith("/callback")
+      ) {
         return { ...serialized, url: requestPath, query: {} };
       }
       return serialized;
@@ -1234,7 +1238,9 @@ app.use(pinoHttp({
   },
 }));
 app.use((req, _res, next) => {
-  const callbackPath = req.path.startsWith("/auth/oidc/") && req.path.endsWith("/callback");
+  const callbackPath =
+    (req.path.startsWith("/auth/oidc/") || req.path.startsWith("/admin/auth/oidc/")) &&
+    req.path.endsWith("/callback");
   if (callbackPath) {
     // OIDC GET callbacks carry authorization codes and state in the query string.
     (req as Request & { oidcCallbackQuery?: URLSearchParams }).oidcCallbackQuery =
@@ -1251,7 +1257,18 @@ app.use(express.json({
 }));
 app.use(express.urlencoded({ extended: false, limit: "8kb" }));
 
-const { orchestrator, outbox, stripeAdapter, routing, close } = buildOrchestrator();
+const {
+  orchestrator,
+  outbox,
+  stripeAdapter,
+  routing,
+  close: closeEngine,
+} = buildOrchestrator();
+const platformAdmin = createPlatformAdminRouter({ getProviderHealth: () => routing.getProviderHealth() });
+app.use("/admin", platformAdmin.router);
+const close = async () => {
+  await Promise.all([closeEngine(), platformAdmin.close()]);
+};
 
 // Background outbox publisher — publishes pending events every 2 seconds
 setInterval(() => {
@@ -1283,12 +1300,19 @@ async function rateLimitMiddleware(
   const apiKey = req.headers["x-api-key"];
   const buckets = [`era:rate:ip:${req.ip}`];
   const limits = [RATE_LIMIT_IP_MAX_REQUESTS];
-  const isOidcStart = /^\/auth\/oidc(?:\/[^/]+)?\/start$/.test(req.path);
-  const isOidcCallback = /^\/auth\/oidc(?:\/[^/]+)?\/callback$/.test(req.path);
+  const isOidcStart =
+    /^\/auth\/oidc(?:\/[^/]+)?\/start$/.test(req.path) ||
+    /^\/admin\/auth\/oidc\/start$/.test(req.path);
+  const isOidcCallback =
+    /^\/auth\/oidc(?:\/[^/]+)?\/callback$/.test(req.path) ||
+    /^\/admin\/auth\/oidc\/callback$/.test(req.path);
   if (isOidcStart || isOidcCallback) {
-    const isAccessRequest = isOidcStart && req.query.intent === "signup";
-    buckets.push(`era:rate:auth:${isAccessRequest ? "access-request" : "login"}:${req.ip}`);
-    limits.push(isAccessRequest ? AUTH_ACCESS_REQUEST_RATE_LIMIT : AUTH_LOGIN_RATE_LIMIT);
+    buckets.push(`era:rate:auth:${isOidcStart && req.query.intent === "signup" ? "access-request" : "login"}:${req.ip}`);
+    limits.push(
+      isOidcStart && req.query.intent === "signup"
+        ? AUTH_ACCESS_REQUEST_RATE_LIMIT
+        : AUTH_LOGIN_RATE_LIMIT
+    );
   }
   if (typeof apiKey === "string") {
     buckets.push(`era:rate:key:${hashApiKey(apiKey)}`);

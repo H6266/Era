@@ -176,7 +176,9 @@ export default function ApiKeysPage() {
       )}
 
       <section className="data-card">
-        <div className="data-card-heading"><div><h2>Credentials</h2><p>Secrets are never included in this list.</p></div><span className="count-badge">{keysQuery.data?.length ?? 0} keys</span></div>
+        <div className="data-card-heading"><div><h2>Credentials</h2><p>Manage your merchant’s server-side credentials. Secrets are never included in this list.</p></div><span className="count-badge">{keysQuery.data
+          ? `${keysQuery.data.filter((key) => key.status === "active").length} active · ${keysQuery.data.length} total`
+          : "Loading keys"}</span></div>
         {keysQuery.isPending && <div className="table-state">Loading API keys…</div>}
         {keysQuery.isError && <div className="table-state table-error" role="alert">{keysQuery.error.message}</div>}
         {keysQuery.data && keysQuery.data.length === 0 && <div className="table-state">No API keys have been created for this merchant.</div>}

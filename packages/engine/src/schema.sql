@@ -139,6 +139,44 @@ CREATE INDEX IF NOT EXISTS idx_portal_auth_events_user_created
 CREATE INDEX IF NOT EXISTS idx_portal_auth_events_email_created
   ON portal_auth_events (email_hash, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS platform_admin_oidc_requests (
+  state_hash TEXT PRIMARY KEY,
+  nonce TEXT NOT NULL,
+  pkce_verifier TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_admin_oidc_requests_expiry
+  ON platform_admin_oidc_requests (expires_at);
+
+CREATE TABLE IF NOT EXISTS platform_admin_sessions (
+  id UUID PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_admin_sessions_expiry
+  ON platform_admin_sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS platform_admin_audit_events (
+  id UUID PRIMARY KEY,
+  actor_email TEXT,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  details JSONB NOT NULL DEFAULT '{}'::JSONB,
+  request_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_admin_audit_created
+  ON platform_admin_audit_events (created_at DESC);
+
 CREATE TABLE IF NOT EXISTS portal_membership_provisioning_audit (
   id UUID PRIMARY KEY,
   actor_email TEXT NOT NULL,

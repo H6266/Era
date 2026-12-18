@@ -9,7 +9,7 @@
     "build": "tsc",
     "dev": "npm run build --workspace @era/engine && npm run build && node --env-file-if-exists=../../.env --watch dist/index.js",
     "start": "node --env-file-if-exists=../../.env dist/index.js",
-    "test": "node dist/__tests__/api.test.js && node dist/__tests__/phase3.test.js && npm run test:production-safety",
+    "test": "node dist/__tests__/api.test.js && NODE_ENV=development node dist/__tests__/platform-admin.test.js && node dist/__tests__/phase3.test.js && npm run test:production-safety",
     "test:rate-limit": "NODE_ENV=development ERA_RATE_LIMIT_ENABLED=true API_RATE_LIMIT_PER_MINUTE=1 API_RATE_LIMIT_PER_IP_PER_MINUTE=1000 ERA_AUTH_LOGIN_RATE_LIMIT_PER_MINUTE=1 ERA_AUTH_ACCESS_REQUEST_RATE_LIMIT_PER_MINUTE=1 node dist/__tests__/rate-limit.test.js",
     "test:production-safety": "NODE_ENV=production ERA_ALLOW_SANDBOX_AUTH=true ERA_ALLOW_SANDBOX_PROVIDERS=true ERA_BOOTSTRAP_API_KEY=sk_test_fallback_only STRIPE_API_KEY=sk_test_contract_only node dist/__tests__/production-safety.test.js",
     "test:watch": "node --test --watch dist/__tests__",

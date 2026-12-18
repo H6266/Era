@@ -645,6 +645,50 @@ describe("merchant portal overview", () => {
     expect(await screen.findByRole("button", { name: /Continue to request access/ })).toBeEnabled();
   });
 
+  it("offers the interactive local demo without calling protected APIs", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (path === "/auth/oidc/status") {
+        return new Response(JSON.stringify({
+          configured: false,
+          sessionConfigured: false,
+          providers: { google: false, apple: false, custom: false },
+          missingConfiguration: {
+            session: ["ERA_SESSION_SECRET", "ERA_PORTAL_ORIGIN"],
+            providers: { google: [], apple: [], custom: [] }
+          },
+          invalidConfiguration: []
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected API request: ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/login"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    fireEvent.click(await screen.findByRole("link", { name: "Open user demo" }));
+
+    expect(await screen.findByRole("heading", { name: "Demo portal" })).toBeInTheDocument();
+    expect(screen.getByText(/INTERACTIVE DEMO · NOT SIGNED IN/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Transactions" }));
+    expect(await screen.findByRole("heading", { name: "Transactions" })).toBeInTheDocument();
+    expect(screen.getByText("txn_demo_001")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).not.toContain("/merchant/summary");
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).not.toContain("/payments");
+  });
+
   it("serves the user demo without making an API request", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -686,5 +730,130 @@ describe("merchant portal overview", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Approve" })[0]);
     expect(screen.getByText("approved")).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("supports local demo actions and resets without calling the API", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/demo/transactions"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByRole("heading", { name: "Transactions" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Mark txn_demo_003 as captured" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Add sample transaction" }));
+    expect(screen.getByText("txn_demo_004")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark txn_demo_004 as captured" }));
+    const newTransaction = screen.getByRole("row", { name: /txn_demo_004/ });
+    expect(within(newTransaction).getByText("Captured")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Reset demo/ }));
+    expect(screen.queryByText("txn_demo_004")).not.toBeInTheDocument();
+    expect(screen.getByText("txn_demo_001")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Toggle demo policy Partial refunds" }));
+    expect(screen.getByText("Blocked")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the platform admin entry point separate from merchant sessions", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) !== "/admin/auth/status") {
+        throw new Error(`Unexpected request: ${String(input)}`);
+      }
+      return new Response(JSON.stringify({
+        configured: false,
+        missingConfiguration: ["ERA_ADMIN_OIDC_CLIENT_ID"],
+        invalidConfiguration: [],
+        mfaRequired: true
+      }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/admin"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByRole("heading", { name: "Administrator sign in" })).toBeInTheDocument();
+    expect(screen.getByText("Merchant roles do not grant platform administrator access.")).toBeInTheDocument();
+    expect(screen.getByText("ERA_ADMIN_OIDC_CLIENT_ID")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).toEqual(["/admin/auth/status"]);
+  });
+
+  it("shows platform-wide API key counts and creator attribution only in the staff dashboard", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === "/admin/auth/status") {
+        return new Response(JSON.stringify({
+          configured: true,
+          missingConfiguration: [],
+          invalidConfiguration: [],
+          mfaRequired: true
+        }), { status: 200 });
+      }
+      if (path === "/admin/auth/session") {
+        return new Response(JSON.stringify({
+          user: { email: "staff@example.test", displayName: "Staff Admin" },
+          csrfToken: "csrf-test"
+        }), { status: 200 });
+      }
+      if (path === "/admin/api/dashboard") {
+        return new Response(JSON.stringify({
+          merchants: [{ status: "active", count: 2 }],
+          memberships: { active: 3, suspended: 0 },
+          accessRequests: [{ status: "pending", count: 0 }],
+          transactionSummary: [],
+          apiKeys: {
+            counts: { active: 7, revoked: 2, expired: 1 },
+            byCreator: [{
+              merchant_id: "merchant-1",
+              merchant_name: "Example Merchant",
+              creator_email: "developer@example.test",
+              active_count: 2
+            }]
+          },
+          providers: []
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected API request: ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/admin"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByRole("heading", { name: "System summary" })).toBeInTheDocument();
+    const activeKeysMetric = screen.getByText("Active API keys").closest("article");
+    expect(activeKeysMetric).not.toBeNull();
+    expect(within(activeKeysMetric!).getByText("7")).toBeInTheDocument();
+    expect(screen.getByText("developer@example.test")).toBeInTheDocument();
+    expect(screen.getByText("Example Merchant")).toBeInTheDocument();
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).not.toContain("/auth/session");
+    expect(fetchMock.mock.calls.map(([input]) => String(input))).not.toContain("/api-keys");
   });
 });
