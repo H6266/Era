@@ -68,6 +68,9 @@ npm run build
 npm run dev
 ```
 
+Host-run API processes connect to the Compose Kafka broker at
+`localhost:29092`; containers use the internal `kafka:9092` listener.
+
 For the local container stack:
 
 ```bash

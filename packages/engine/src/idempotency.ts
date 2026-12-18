@@ -1,17 +1,15 @@
 /**
  * ERA Idempotency Layer
  *
- * Guarantees exactly-once semantics for payment initiation, transfers, refunds,
- * and webhook processing. Redis is used as a fast, distributed lock + cache.
- * An in-memory fallback is used when Redis is unavailable (development /
- * local testing).
+ * Provides durable idempotency for payment and transfer requests. The API uses
+ * PostgreSQL as the authoritative store; Redis and in-memory stores remain
+ * available for other callers and tests.
  *
  * Design:
- *   - A key is claimed with an atomic SET NX before the action runs, so
- *     concurrent requests for the same key are serialized.
- *   - The "in-progress" record is stored immediately, then replaced with the
- *     final result once the action completes.
- *   - Results are TTL'd so stale keys don't accumulate forever.
+ *   - A key is claimed atomically before the action runs, so concurrent
+ *     requests with the same key are serialized.
+ *   - Pending claims use a short lease so abandoned requests can be recovered;
+ *     completed results are retained for the idempotency window.
  */
 
 import Redis from "ioredis";
@@ -20,6 +18,7 @@ import crypto from "node:crypto";
 import type { PaymentResult, TransactionStatus } from "./types.js";
 
 const DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
+const DEFAULT_CLAIM_TTL_SECONDS = 5 * 60; // Longer than the configured provider request timeouts.
 
 export interface IdempotencyStore {
   get<T>(key: string): Promise<IdempotencyRecord<T> | null>;
@@ -36,7 +35,7 @@ export interface IdempotencyStore {
 export interface IdempotencyRecord<T = PaymentResult> {
   key: string;
   status: TransactionStatus;
-  result: T;
+  result: T | null;
   createdAt: string;
   expiresAt: string;
 }
@@ -46,15 +45,15 @@ export interface IdempotencyRecord<T = PaymentResult> {
 /* ------------------------------------------------------------------ */
 
 export class IdempotencyInProgressError extends Error {
-  constructor(key: string) {
-    super(`An operation for idempotency key '${key}' is already in progress`);
+  constructor(_key: string) {
+    super("An operation using this idempotency key is already in progress");
     this.name = "IdempotencyInProgressError";
   }
 }
 
 export class IdempotencyPayloadMismatchError extends Error {
-  constructor(key: string) {
-    super(`Idempotency key '${key}' was reused with a different request payload`);
+  constructor(_key: string) {
+    super("The idempotency key was already used with a different request payload");
     this.name = "IdempotencyPayloadMismatchError";
   }
 }
@@ -104,7 +103,7 @@ export class InMemoryIdempotencyStore implements IdempotencyStore {
   }
 
   /** Atomic claim inside this process. */
-  async claim(key: string, ttlSeconds = this.ttlSeconds, _payloadHash?: string): Promise<boolean> {
+  async claim(key: string, ttlSeconds = DEFAULT_CLAIM_TTL_SECONDS, _payloadHash?: string): Promise<boolean> {
     const lockKey = `lock:${key}`;
     if (this.locks.has(lockKey)) return false;
     this.locks.add(lockKey);
@@ -200,7 +199,7 @@ export class RedisIdempotencyStore implements IdempotencyStore {
     this.fallback.delete(this.keyFor(key));
   }
 
-  async claim(key: string, ttlSeconds = DEFAULT_TTL_SECONDS, _payloadHash?: string): Promise<boolean> {
+  async claim(key: string, ttlSeconds = DEFAULT_CLAIM_TTL_SECONDS, _payloadHash?: string): Promise<boolean> {
     if (this.connected) {
       try {
         const result = await this.redis.set(
@@ -276,28 +275,37 @@ export class PostgresIdempotencyStore implements IdempotencyStore {
     await this.pool.query(`DELETE FROM idempotency_records WHERE key = $1`, [key]);
   }
 
-  async claim(key: string, ttlSeconds = DEFAULT_TTL_SECONDS, payloadHash?: string): Promise<boolean> {
+  async claim(key: string, ttlSeconds = DEFAULT_CLAIM_TTL_SECONDS, payloadHash?: string): Promise<boolean> {
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
-    const inserted = await this.pool.query(
-      `INSERT INTO idempotency_records
-         (key, payload_hash, status, result, expires_at)
-       VALUES ($1, $2, 'pending', NULL, $3)
-       ON CONFLICT (key) DO NOTHING
-       RETURNING key`,
-      [key, payloadHash ?? null, expiresAt]
-    );
-    if (inserted.rowCount === 1) return true;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const inserted = await this.pool.query(
+        `INSERT INTO idempotency_records
+           (key, payload_hash, status, result, expires_at)
+         VALUES ($1, $2, 'pending', NULL, $3)
+         ON CONFLICT (key) DO UPDATE
+         SET payload_hash = EXCLUDED.payload_hash,
+             status = 'pending',
+             result = NULL,
+             created_at = NOW(),
+             expires_at = EXCLUDED.expires_at
+         WHERE idempotency_records.expires_at <= NOW()
+         RETURNING key`,
+        [key, payloadHash ?? null, expiresAt]
+      );
+      if (inserted.rowCount === 1) return true;
 
-    const existing = await this.pool.query<{ payload_hash: string | null; status: string }>(
-      `SELECT payload_hash, status FROM idempotency_records WHERE key = $1`,
-      [key]
-    );
-    const row = existing.rows[0];
-    if (!row) return true;
-    if (payloadHash && row.payload_hash && row.payload_hash !== payloadHash) {
-      throw new IdempotencyPayloadMismatchError(key);
+      const existing = await this.pool.query<{ payload_hash: string | null }>(
+        `SELECT payload_hash FROM idempotency_records WHERE key = $1`,
+        [key]
+      );
+      const row = existing.rows[0];
+      if (!row) continue;
+      if (payloadHash && row.payload_hash !== payloadHash) {
+        throw new IdempotencyPayloadMismatchError(key);
+      }
+      return false;
     }
-    return false;
+    throw new IdempotencyInProgressError(key);
   }
 }
 

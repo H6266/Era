@@ -23,6 +23,7 @@ import {
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { Pool } from "pg";
+import { IdempotencyManager, PostgresIdempotencyStore } from "@era/engine";
 import { app, close } from "../index.js";
 
 async function main() {
@@ -31,6 +32,34 @@ async function main() {
   });
   const testApiKey = "sk_test_era_sandbox_key";
   const testRunId = randomUUID();
+  const expiredIdempotencyKey = `${testRunId}-expired-idempotency`;
+  const expiredPayload = { amount: 125, merchantId: "merchant_sandbox_1" };
+  const expiredPayloadHash = createHash("sha256").update(JSON.stringify(expiredPayload)).digest("hex");
+  await testDatabase.query(
+    `INSERT INTO idempotency_records (key, payload_hash, status, result, expires_at)
+     VALUES ($1, $2, 'pending', NULL, NOW() - INTERVAL '1 minute')`,
+    [expiredIdempotencyKey, expiredPayloadHash]
+  );
+  const idempotencyStore = new PostgresIdempotencyStore(
+    process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era"
+  );
+  try {
+    const idempotency = new IdempotencyManager(idempotencyStore);
+    const recovered = await idempotency.execute(
+      expiredIdempotencyKey,
+      async () => ({ recovered: true }),
+      "pending",
+      expiredPayload
+    );
+    assert.equal(recovered.result.recovered, true);
+    assert.equal(recovered.fromCache, false);
+    assert.equal((await idempotencyStore.get<{ recovered: boolean }>(expiredIdempotencyKey))?.result?.recovered, true);
+  } finally {
+    await idempotencyStore.end();
+    await testDatabase.query(`DELETE FROM idempotency_records WHERE key = $1`, [expiredIdempotencyKey]);
+  }
+  console.log("PASS: expired PostgreSQL idempotency claims can be safely reclaimed");
+
   const allScopes = [
     "payments:write", "payments:read", "refunds:read", "refunds:write",
     "webhooks:write", "webhooks:read", "policies:write", "policies:read",
@@ -205,6 +234,57 @@ async function main() {
   assert.equal(initiate2.status, 200);
   assert.equal(initiate2.json.fromCache, true);
   assert.equal(initiate2.json.result.transactionId, txnId);
+  const mismatchedReplay = await post(
+    "/payments/initiate",
+    {
+      idempotencyKey: `${testRunId}-idem-life`,
+      merchantId: "merchant_sandbox_1",
+      amount: 5001,
+      currency: "NGN",
+      paymentMethod: "card",
+      description: "Phase 2 sandbox payment",
+    },
+    authHeaders
+  );
+  assert.equal(mismatchedReplay.status, 409);
+  assert.equal(mismatchedReplay.json.error, "idempotency_key_conflict");
+  const legacyIdempotencyKey = `${testRunId}-idem-legacy`;
+  await testDatabase.query(
+    `INSERT INTO idempotency_records (key, status, result, expires_at)
+     VALUES ($1, 'authorized', $2::JSONB, NOW() + INTERVAL '5 minutes')`,
+    [legacyIdempotencyKey, JSON.stringify({ transactionId: "legacy-result" })]
+  );
+  const legacyReplay = await post(
+    "/payments/initiate",
+    {
+      idempotencyKey: legacyIdempotencyKey,
+      merchantId: "merchant_sandbox_1",
+      amount: 700,
+      currency: "NGN",
+      paymentMethod: "card",
+    },
+    authHeaders
+  );
+  assert.equal(legacyReplay.status, 409);
+  assert.equal(legacyReplay.json.error, "idempotency_key_conflict");
+  await testDatabase.query(`DELETE FROM idempotency_records WHERE key = $1`, [legacyIdempotencyKey]);
+  const inProgressKey = `${testRunId}-idem-pending`;
+  const inProgressPayload = {
+    idempotencyKey: inProgressKey,
+    merchantId: "merchant_sandbox_1",
+    amount: 800,
+    currency: "NGN",
+    paymentMethod: "card",
+  };
+  await testDatabase.query(
+    `INSERT INTO idempotency_records (key, payload_hash, status, result, expires_at)
+     VALUES ($1, $2, 'pending', NULL, NOW() + INTERVAL '5 minutes')`,
+    [inProgressKey, createHash("sha256").update(JSON.stringify(inProgressPayload)).digest("hex")]
+  );
+  const inProgressReplay = await post("/payments/initiate", inProgressPayload, authHeaders);
+  assert.equal(inProgressReplay.status, 409);
+  assert.equal(inProgressReplay.json.error, "request_in_progress");
+  await testDatabase.query(`DELETE FROM idempotency_records WHERE key = $1`, [inProgressKey]);
   console.log("PASS: idempotency");
 
   /* Verify */

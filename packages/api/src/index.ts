@@ -49,6 +49,8 @@ import {
   PostgresChargebackRepository,
   PostgresIdempotencyStore,
   IdempotencyManager,
+  IdempotencyInProgressError,
+  IdempotencyPayloadMismatchError,
   SandboxCardAdapter,
   StripeAdapter,
   NoProviderAvailableError,
@@ -1069,7 +1071,7 @@ function buildOrchestrator(): {
   const chargebackRepo = new PostgresChargebackRepository(databaseUrl);
 
   const idempotencyStore = new PostgresIdempotencyStore(databaseUrl);
-  const idempotency = new IdempotencyManager(idempotencyStore as any);
+  const idempotency = new IdempotencyManager(idempotencyStore);
 
   const outbox = new OutboxEventPublisher(outboxRepo, kafkaBrokers);
 
@@ -3134,6 +3136,20 @@ app.get(
 
 /* Error handler (must be after all routes) */
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof IdempotencyPayloadMismatchError) {
+    res.status(409).json({
+      error: "idempotency_key_conflict",
+      message: "This idempotency key was already used with a different request",
+    });
+    return;
+  }
+  if (err instanceof IdempotencyInProgressError) {
+    res.status(409).json({
+      error: "request_in_progress",
+      message: "A request with this idempotency key is still being processed",
+    });
+    return;
+  }
   if (err instanceof NoProviderAvailableError) {
     res.status(503).json({
       error: err.reason === "unsupported" ? "payment_method_unavailable" : "provider_unavailable",

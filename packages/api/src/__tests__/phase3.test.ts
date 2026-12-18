@@ -12,10 +12,12 @@
 
 import { createServer } from "node:http";
 import assert from "node:assert";
+import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { app, close } from "../index.js";
 
 async function main() {
+  const testRunId = randomUUID();
   const testDatabase = new Pool({
     connectionString: process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era",
   });
@@ -69,7 +71,7 @@ async function main() {
   const initiate = await post(
     "/payments/initiate",
     {
-      idempotencyKey: "phase3-life-1",
+      idempotencyKey: `${testRunId}-phase3-life`,
       merchantId: "merchant_sandbox_1",
       amount: 10000,
       currency: "NGN",
@@ -257,7 +259,7 @@ async function main() {
   const reconInit = await post(
     "/payments/initiate",
     {
-      idempotencyKey: "phase3-recon-1",
+      idempotencyKey: `${testRunId}-phase3-recon`,
       merchantId: "merchant_sandbox_1",
       amount: 5000,
       currency: "NGN",
@@ -354,7 +356,7 @@ async function main() {
   const idemInit = await post(
     "/payments/initiate",
     {
-      idempotencyKey: "phase3-idem-1",
+      idempotencyKey: `${testRunId}-phase3-idem`,
       merchantId: "merchant_sandbox_1",
       amount: 1000,
       currency: "NGN",
@@ -367,7 +369,7 @@ async function main() {
   const idemInit2 = await post(
     "/payments/initiate",
     {
-      idempotencyKey: "phase3-idem-1",
+      idempotencyKey: `${testRunId}-phase3-idem`,
       merchantId: "merchant_sandbox_1",
       amount: 1000,
       currency: "NGN",
