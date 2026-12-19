@@ -578,14 +578,17 @@ describe("merchant portal overview", () => {
       </QueryClientProvider>
     );
 
-    const googleButton = await screen.findByRole("button", { name: /Continue with Google \(Gmail\)/ });
+    const googleButton = await screen.findByRole("button", { name: /Sign in with Google/ });
     await waitFor(() => expect(googleButton).toBeEnabled());
-    expect(screen.getByRole("button", { name: /Continue with Apple/ })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "Request access" }));
-
-    expect(screen.getByRole("heading", { name: /Request access to ERA/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Sign in with Apple/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: /Choose how to sign up/ })).toBeInTheDocument()
+    );
     expect(screen.getByText(/An administrator must approve your merchant access/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Request access with Google \(Gmail\)/ })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: /Create account with Google/ })
+    ).toBeEnabled();
   });
 
   it("hides unconfigured providers and explains why login and access requests are unavailable", async () => {
@@ -634,16 +637,14 @@ describe("merchant portal overview", () => {
     );
 
     expect(await screen.findByText("Secure sign-in is not available yet.")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Continue with Google/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Continue with Apple/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Continue with secure sign-in/ })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Request access" }));
-    expect(screen.getByRole("heading", { name: /Request access to ERA/ })).toBeInTheDocument();
-    expect(screen.getByText(/Access requests remain unavailable until then/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Sign in with Google/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Sign in with Apple/ })).not.toBeInTheDocument();
 
-    configured = true;
-    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
-    expect(await screen.findByRole("button", { name: /Continue to request access/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: /Choose how to sign up/ })).toBeInTheDocument()
+    );
+    expect(screen.getByText("Secure sign-in is not available yet.")).toBeInTheDocument();
   });
 
   it("offers the interactive local demo without calling protected APIs", async () => {

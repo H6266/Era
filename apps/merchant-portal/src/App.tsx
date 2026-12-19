@@ -15,18 +15,22 @@ import {
   PlugZap,
   Headphones
 } from "lucide-react";
-import { lazy, Suspense, useState, type ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import {
   Link,
   Navigate,
   Route,
   Routes,
   useLocation,
+  useNavigate,
 } from "react-router-dom";
-import { ApiError, portalApi, type ApiScope, type PortalAuthProvider } from "./api";
+import { ApiError, portalApi, type ApiScope } from "./api";
 import { SessionContext, usePortalSession } from "./session-context";
 import { formatMinorUnits } from "./format";
 import AppLayout from "./components/layout/AppLayout";
+import LoginPage from "./features/auth/LoginPage";
+import SignupPage from "./features/auth/SignupPage";
+import "./features/auth/auth.css";
 import DemoPortal from "./DemoPortal";
 import AdminDemoPortal from "./AdminDemoPortal";
 import PlatformAdminConsole from "./PlatformAdminConsole";
@@ -72,6 +76,8 @@ function App() {
     retry: false,
     enabled: !isDemoPath && !isAdminPath && !isAdminDemoPath && !isCheckoutPath,
   });
+
+  const navigate = useNavigate();
 
   if (isCheckoutPath) return <CheckoutExperience />;
   if (isAdminPath) return <PlatformAdminConsole />;
@@ -124,7 +130,8 @@ function App() {
     if (sessionQuery.error instanceof ApiError && sessionQuery.error.status === 401) {
       return (
         <Routes>
-          <Route path="/login" element={<LoginPage />} />
+          <Route path="/login" element={<LoginPage onSignup={() => navigate("/signup")} />} />
+          <Route path="/signup" element={<SignupPage onLogin={() => navigate("/login")} />} />
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>
       );
@@ -176,196 +183,6 @@ function App() {
     </SessionContext.Provider>
   );
 }
-
-function LoginPage() {
-  const [intent, setIntent] = useState<"login" | "signup">("login");
-  const authStatus = useQuery({
-    queryKey: ["portal-auth-status"],
-    queryFn: portalApi.getAuthStatus,
-    retry: false
-  });
-  const signInError = new URLSearchParams(window.location.search).get("error");
-  const signInStatus = new URLSearchParams(window.location.search).get("status");
-  const signInMessages: Record<string, string> = {
-    sign_in_failed: "Sign-in could not be completed. Please try again.",
-    sign_in_expired: "Your sign-in request expired. Please start again.",
-    verified_email_required: "Your identity provider must return a verified email address.",
-    access_not_provisioned: "This verified email does not have approved merchant access yet. If you have requested access, wait for an ERA administrator to review it.",
-    provider_unavailable: "ERA could not reach the configured sign-in provider. Check your connection or try again shortly.",
-    authentication_not_configured: "Secure sign-in is not configured for this ERA environment. Contact an ERA administrator."
-  };
-  const providers: Array<{ provider: PortalAuthProvider; label: string }> = [
-    { provider: "google", label: "Google (Gmail)" },
-    { provider: "apple", label: "Apple" }
-  ];
-  const configuredProviders = providers.filter(({ provider }) =>
-    authStatus.data?.providers[provider] === true
-  );
-  const customProviderConfigured = authStatus.data?.providers.custom === true;
-  const missingSessionConfiguration = authStatus.data?.missingConfiguration?.session ?? [];
-  const missingCustomProviderConfiguration =
-    authStatus.data?.missingConfiguration?.providers?.custom ?? [];
-  const authConfigurationMissing = [
-    ...missingSessionConfiguration,
-    ...missingCustomProviderConfiguration,
-  ];
-
-  return (
-    <main className="login-page">
-      <div className="login-card">
-        <div className="brand-lockup">
-          <div className="brand-mark">E</div>
-          <span>ERA</span>
-        </div>
-        <div className="login-eyebrow">MERCHANT PORTAL</div>
-        <div className="login-journey" role="group" aria-label="Choose an account action">
-          <button
-            type="button"
-            className={intent === "login" ? "login-journey-active" : ""}
-            aria-pressed={intent === "login"}
-            onClick={() => setIntent("login")}
-          >
-            Sign in
-          </button>
-          <button
-            type="button"
-            className={intent === "signup" ? "login-journey-active" : ""}
-            aria-pressed={intent === "signup"}
-            onClick={() => setIntent("signup")}
-          >
-            Request access
-          </button>
-        </div>
-        <h1 aria-label={intent === "signup" ? "Request access to ERA" : "Welcome back to ERA"}>
-          {intent === "signup" ? <>Request access<br />to ERA.</> : <>Welcome back<br />to ERA.</>}
-        </h1>
-        <p>{intent === "signup"
-          ? "Verify your email with an approved sign-in method. An administrator must approve your merchant access before you can enter the portal."
-          : "Continue securely with your organisation’s identity provider to open your merchant workspace."}</p>
-        {signInError && (
-          <div className="notice notice-error" role="alert">
-            {signInMessages[signInError] ?? "Sign-in could not be completed."}
-          </div>
-        )}
-        {signInStatus === "access_request_submitted" && (
-          <div className="notice notice-success" role="status">
-            Your access request was recorded. An ERA administrator must approve your merchant membership before you can sign in.
-          </div>
-        )}
-        {authStatus.isPending && (
-          <div className="login-status" role="status">
-            <span className="loading-indicator" aria-hidden="true" />
-            Checking secure sign-in options…
-          </div>
-        )}
-        {authStatus.isError && (
-          <div className="notice notice-error login-status-error" role="alert">
-            <div>
-              <strong>Sign-in options could not be checked.</strong>
-              <p>ERA could not confirm whether authentication is available. Try checking again.</p>
-              <button className="login-retry" type="button" onClick={() => void authStatus.refetch()}>
-                Check again
-              </button>
-            </div>
-          </div>
-        )}
-        <div className="login-provider-list">
-          {configuredProviders.map(({ provider, label }) => {
-            return (
-              <button
-                key={provider}
-                className="button button-secondary login-provider-button"
-                onClick={() => portalApi.startLogin(provider, intent)}
-              >
-                {intent === "signup" ? "Request access with" : "Continue with"} {label}
-              </button>
-            );
-          })}
-          {customProviderConfigured && (
-            <button
-              className="button button-primary login-button"
-              onClick={() => portalApi.startLogin("custom", intent)}
-            >
-              {intent === "signup" ? "Continue to request access" : "Continue with secure sign-in"}
-              <ShieldCheck size={17} />
-            </button>
-          )}
-          {authStatus.data?.configured && customProviderConfigured && (
-            <p className="login-provider-help">
-              Google, Apple, and other sign-in options configured by your organisation appear on the secure sign-in page.
-            </p>
-          )}
-        </div>
-        {import.meta.env.DEV && (
-          <div className="demo-preview-offer">
-            <p>Preview either workspace with fictional data. Nothing is sent to ERA.</p>
-            <div className="demo-preview-links">
-              <Link className="button button-secondary" to="/demo">Open user demo</Link>
-              <Link className="button button-secondary" to="/admin-demo">Open admin demo</Link>
-            </div>
-          </div>
-        )}
-        {authStatus.data?.configured === false && !authStatus.isPending && !authStatus.isError && (
-          <div className="notice notice-info login-unavailable" role="status">
-            <ShieldCheck size={17} aria-hidden="true" />
-            <div>
-              <strong>Secure sign-in is not available yet.</strong>
-              <p>An ERA administrator must configure a verified identity provider and session settings. Access requests remain unavailable until then.</p>
-              <details>
-                <summary>Configuration details for an administrator</summary>
-                <ul>
-                  {missingSessionConfiguration.map((name) => <li key={name}>{name} is missing.</li>)}
-                  {authConfigurationMissing.length > missingSessionConfiguration.length && (
-                    <li>For Auth0 OIDC, configure: {missingCustomProviderConfiguration.join(", ")}.</li>
-                  )}
-                  {authStatus.data.invalidConfiguration.map((name) => <li key={name}>Check the {name} configuration.</li>)}
-                </ul>
-              </details>
-              <button className="login-retry" type="button" onClick={() => void authStatus.refetch()}>
-                Check again
-              </button>
-            </div>
-          </div>
-        )}
-        {authStatus.data?.configured && configuredProviders.length === 0 && !customProviderConfigured && (
-          <div className="notice notice-info login-unavailable" role="status">
-            <ShieldCheck size={17} aria-hidden="true" />
-            <div>
-              <strong>No sign-in method is available.</strong>
-              <p>Contact an ERA administrator to configure an identity provider.</p>
-              <button className="login-retry" type="button" onClick={() => void authStatus.refetch()}>
-                Check again
-              </button>
-            </div>
-          </div>
-        )}
-        {intent === "signup" && authStatus.data?.configured && (
-          <p className="login-approval-note">
-            Requesting access does not create an account or grant access to merchant information. Approval is required.
-          </p>
-        )}
-        <div className="login-footnote">
-          <ShieldCheck size={15} />
-          ERA verifies merchant membership after identity verification
-        </div>
-        <Link className="staff-console-link" to="/admin">ERA staff? Open the platform admin console</Link>
-      </div>
-      <div className="login-aside">
-        <div className="aside-glow" />
-        <div className="aside-content">
-          <div className="aside-kicker"><span /> PAYMENT INFRASTRUCTURE</div>
-          <h2>Built for the<br />business you’re<br /><em>building.</em></h2>
-          <p>One reliable place to see what’s moving, what’s settled, and what needs your attention.</p>
-          <div className="aside-rail">
-            <span>Payments</span><i /><span>Visibility</span><i /><span>Control</span>
-          </div>
-        </div>
-        <div className="aside-footer">© ERA · FINANCIAL INFRASTRUCTURE</div>
-      </div>
-    </main>
-  );
-}
-
 function ScopeRequired({
   scope,
   anyOf,

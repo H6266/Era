@@ -180,12 +180,12 @@ function DemoTable({
             </tr>
           </thead>
           <tbody>
-            {filteredRows.map((row) => {
+            {filteredRows.map((row, rowIndex) => {
               const isComplete = action ? row[action.column] === action.target : false;
               const canApply = action ? action.from.includes(row[action.column]) : true;
               return (
-                <tr key={row[0]}>
-                  {row.map((cell, index) => <td key={`${row[0]}-${index}`}>{cell}</td>)}
+                <tr key={`${rowIndex}-${row[0]}`}>
+                  {row.map((cell, index) => <td key={`${rowIndex}-${index}-${cell}`}>{cell}</td>)}
                   {hasAction && (
                     <td>
                       <button

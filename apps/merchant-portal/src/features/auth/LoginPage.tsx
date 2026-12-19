@@ -1,0 +1,222 @@
+import { useState } from "react";
+import { Mail, Lock, ShieldCheck, ArrowRight } from "lucide-react";
+import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { portalApi, type PortalAuthProvider, type PortalAuthStatus } from "../../api";
+import "../../features/auth/auth.css";
+
+interface LoginPageProps {
+  onSignup: () => void;
+}
+
+const PROVIDER_LABELS: Record<PortalAuthProvider, string> = {
+  google: "Google",
+  apple: "Apple",
+  custom: "Continue with secure sign-in",
+};
+
+const PROVIDER_ICONS: Record<PortalAuthProvider, React.ElementType> = {
+  google: Mail,
+  apple: Lock,
+  custom: ShieldCheck,
+};
+
+const SIGN_IN_MESSAGES: Record<string, string> = {
+  sign_in_failed: "Sign-in could not be completed. Please try again.",
+  sign_in_expired: "Your sign-in request expired. Please start again.",
+  verified_email_required: "Your identity provider must return a verified email address.",
+  access_not_provisioned:
+    "This verified email does not have approved merchant access yet. If you have requested access, wait for an ERA administrator to review it.",
+  provider_unavailable:
+    "ERA could not reach the configured sign-in provider. Check your connection or try again shortly.",
+  authentication_not_configured:
+    "Secure sign-in is not configured for this ERA environment. Contact an ERA administrator.",
+  membership_required: "No merchant membership found for this email.",
+};
+
+export default function LoginPage({ onSignup }: LoginPageProps) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const authStatus = useQuery<PortalAuthStatus>({
+    queryKey: ["portal-auth-status"],
+    queryFn: portalApi.getAuthStatus,
+    retry: false,
+  });
+
+  const configuredProviders = Object.entries(authStatus.data?.providers ?? {}).filter(
+    ([, configured]) => configured === true
+  ) as [PortalAuthProvider, boolean][];
+
+  const signInError = new URLSearchParams(
+    typeof window !== "undefined" ? window.location.search : ""
+  ).get("error");
+  const signInStatus = new URLSearchParams(
+    typeof window !== "undefined" ? window.location.search : ""
+  ).get("status");
+
+  const handleProviderSelect = (provider: PortalAuthProvider) => {
+    portalApi.startLogin(provider, "login");
+  };
+
+  const handleSignIn = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (!email || !password) {
+      setError("Email and password are required.");
+      return;
+    }
+    setIsSubmitting(true);
+    // ERA authenticates through your configured identity provider.
+    // Choose a provider below to continue securely.
+  };
+
+  return (
+    <main className="auth-page" aria-label="Sign in to ERA">
+      <div className="auth-card">
+        <div className="auth-brand">
+          <div className="auth-brand-mark">E</div>
+          <span>ERA</span>
+        </div>
+        <div className="auth-eyebrow">MERCHANT PORTAL</div>
+        <h1>Sign in to ERA</h1>
+        <p className="subtitle">
+          Continue securely with your organisation's identity provider to open your merchant
+          workspace.
+        </p>
+
+        {signInError && (
+          <div className="auth-notice auth-notice-error" role="alert">
+            {SIGN_IN_MESSAGES[signInError] ?? "Sign-in could not be completed."}
+          </div>
+        )}
+        {signInStatus === "access_request_submitted" && (
+          <div className="auth-notice auth-notice-success" role="status">
+            Your access request was recorded. An ERA administrator must approve your merchant
+            membership before you can sign in.
+          </div>
+        )}
+
+        <form onSubmit={handleSignIn} noValidate>
+          {error && (
+            <div className="auth-notice auth-notice-error" role="alert">{error}</div>
+          )}
+          <div className="auth-field">
+            <label htmlFor="login-email">Email address</label>
+            <Mail className="auth-field-icon" aria-hidden="true" />
+            <input
+              id="login-email"
+              type="email"
+              autoComplete="email"
+              autoCapitalize="none"
+              spellCheck={false}
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="you@company.com"
+            />
+          </div>
+          <div className="auth-field">
+            <label htmlFor="login-password">Password</label>
+            <Lock className="auth-field-icon" aria-hidden="true" />
+            <input
+              id="login-password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+            />
+          </div>
+          <button
+            type="submit"
+            className="auth-button"
+            disabled={isSubmitting || !email || !password}
+          >
+            {isSubmitting ? (
+              <>
+                <span className="auth-spinner" aria-hidden="true"></span>
+                Signing in…
+              </>
+            ) : (
+              <>
+                Sign in <ArrowRight size={16} />
+              </>
+            )}
+          </button>
+          <p className="auth-footer">
+            <a href="#" className="auth-link" onClick={(e) => e.preventDefault()}>
+              Forgot password?
+            </a>
+          </p>
+        </form>
+
+        <div className="auth-divider">
+          <span>Or continue with</span>
+        </div>
+
+        <div className="auth-provider-list">
+          {configuredProviders.map(([provider]) => {
+            const Icon = PROVIDER_ICONS[provider];
+            return (
+              <button
+                key={provider}
+                type="button"
+                className="auth-provider"
+                onClick={() => handleProviderSelect(provider)}
+              >
+                <Icon className="auth-provider-icon" aria-hidden="true" />
+                {`Sign in with ${PROVIDER_LABELS[provider]}`}
+              </button>
+            );
+          })}
+          {authStatus.data?.providers.custom === true && (
+            <button
+              type="button"
+              className="auth-provider auth-provider-primary"
+              onClick={() => handleProviderSelect("custom")}
+            >
+              <ShieldCheck className="auth-provider-icon" aria-hidden="true" />
+              {PROVIDER_LABELS.custom}
+            </button>
+          )}
+        </div>
+
+        {authStatus.data?.configured === false && !authStatus.isPending && !authStatus.isError && (
+          <div className="auth-notice auth-notice-info" role="status">
+            <ShieldCheck size={16} aria-hidden="true" />
+            <span style={{ marginLeft: 8 }}>
+              <strong>Secure sign-in is not available yet.</strong>
+              <span style={{ display: "block", marginTop: 4 }}>
+                Contact an ERA administrator to configure an identity provider.
+              </span>
+            </span>
+          </div>
+        )}
+
+        <p className="auth-footer">
+          Don't have an account?{" "}
+          <button className="auth-link" type="button" onClick={onSignup}>
+            Create an account
+          </button>
+        </p>
+        {import.meta.env.DEV && (
+          <div className="auth-demo-preview">
+            <p className="auth-demo-preview-text">
+              Preview either workspace with fictional data. Nothing is sent to ERA.
+            </p>
+            <div className="auth-demo-preview-links">
+              <Link className="auth-link" to="/demo">
+                Open user demo
+              </Link>{" "}
+              <Link className="auth-link" to="/admin-demo">
+                Open admin demo
+              </Link>
+            </div>
+          </div>
+        )}
+      </div>
+    </main>
+  );
+}
