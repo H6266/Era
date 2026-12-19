@@ -83,6 +83,7 @@ export {
 
 export { SandboxCardAdapter } from "./sandbox-adapter.js";
 export { StripeAdapter, StripeRequestError } from "./stripe-adapter.js";
+export { MtnMomoAdapter, MomoRequestError } from "./mtn-momo-adapter.js";
 
 export {
   PaymentOrchestrator,

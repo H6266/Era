@@ -12,16 +12,20 @@ test("sends authenticated payment requests to the configured API URL", async () 
       requestUrl = String(input);
       requestInit = init;
       return Response.json({
-        result: {
-          transactionId: "txn-1",
-          status: "pending",
-          amount: 1250,
-          currency: "USD",
-          channel: "cards",
-          provider: "test",
-          requiresRedirect: false,
+        data: {
+          result: {
+            transactionId: "txn-1",
+            status: "pending",
+            amount: 1250,
+            currency: "USD",
+            channel: "cards",
+            provider: "test",
+            requiresRedirect: false,
+          },
+          fromCache: false,
         },
-        fromCache: false,
+        meta: { requestId: "req-1" },
+        error: null,
       }, { status: 201 });
     },
   });
@@ -34,7 +38,7 @@ test("sends authenticated payment requests to the configured API URL", async () 
     paymentMethod: "card",
   });
 
-  assert.equal(requestUrl, "https://payments.example.test/payments/initiate");
+  assert.equal(requestUrl, "https://payments.example.test/v1/payments/initiate");
   assert.equal(requestInit?.method, "POST");
   assert.equal(new Headers(requestInit?.headers).get("x-api-key"), "test-key");
   assert.deepEqual(JSON.parse(String(requestInit?.body)), {
@@ -55,18 +59,22 @@ test("encodes payment identifiers and returns the API snapshot", async () => {
     fetch: async (input) => {
       requestUrl = String(input);
       return Response.json({
-        id: "txn/one",
-        merchantId: "merchant-1",
-        status: "captured",
-        amount: 1250,
-        currency: "USD",
-        updatedAt: "2026-01-01T00:00:00.000Z",
+        data: {
+          id: "txn/one",
+          merchantId: "merchant-1",
+          status: "captured",
+          amount: 1250,
+          currency: "USD",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        meta: { requestId: "req-1" },
+        error: null,
       });
     },
   });
 
   const snapshot = await client.getPayment("txn/one");
-  assert.equal(requestUrl, "http://localhost:8080/payments/txn%2Fone");
+  assert.equal(requestUrl, "http://localhost:8080/v1/payments/txn%2Fone");
   assert.equal(snapshot.status, "captured");
 });
 
@@ -74,8 +82,9 @@ test("surfaces API errors with status and error code", async () => {
   const client = new EraClient({
     apiKey: "test-key",
     fetch: async () => Response.json({
-      error: "forbidden",
-      message: "payment does not belong to merchant",
+      data: null,
+      error: { code: "forbidden", message: "payment does not belong to merchant" },
+      meta: { requestId: "req-1" },
     }, { status: 403 }),
   });
 

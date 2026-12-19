@@ -4,6 +4,7 @@ info:
   description: |
     Unified payment API for cards, bank transfers, mobile money, USSD, QR,
     tap-to-pay, POS, settlements, refunds, chargebacks, and multi-country routing.
+    All versioned API routes are mounted under `/v1`.
   version: 1.0.0
   license:
     name: MIT
@@ -34,142 +35,28 @@ tags:
     description: Merchant-scoped API key lifecycle and audit
   - name: health
     description: Service health
+  - name: developer-platform
+    description: Developer accounts, projects, environments, and API keys
+  - name: customers
+    description: Customer profiles and saved payment methods
+  - name: checkout
+    description: Checkout sessions
+  - name: payment-links
+    description: Payment links
+  - name: payouts
+    description: Merchant payouts
+  - name: balances
+    description: Merchant balances by currency
+  - name: invoices
+    description: Invoices and invoice items
+  - name: reports
+    description: Settlement, transaction, refund, payout, and balance reports
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: https://api.era.io
+    description: Production
 paths:
-  /ready:
-    get:
-      tags: [health]
-      summary: Readiness check for PostgreSQL and Redis
-      operationId: getReadiness
-      security: []
-      responses:
-        '200':
-          description: Dependencies are ready
-        '503':
-          description: One or more dependencies are unavailable
-
-  /api-keys:
-    get:
-      tags: [api-keys]
-      summary: List merchant API keys without exposing key material
-      operationId: listApiKeys
-      security:
-        - apiKey: []
-        - portalSession: []
-      responses:
-        '200':
-          description: API key metadata
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-    post:
-      tags: [api-keys]
-      summary: Issue a scoped API key (secret is returned once)
-      operationId: createApiKey
-      security:
-        - apiKey: []
-        - portalSession: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [name, scopes]
-              properties:
-                name:
-                  type: string
-                  maxLength: 100
-                scopes:
-                  type: array
-                  minItems: 1
-                  items:
-                    type: string
-                    enum: [payments:write, payments:read, refunds:read, refunds:write, webhooks:write, webhooks:read, policies:write, policies:read, transfers:write, transfers:read, chargebacks:write, reconciliation:write, reconciliation:read, settlements:read, operations:read, operations:write, api_keys:read, api_keys:write]
-                expiresAt:
-                  type: string
-                  format: date-time
-      responses:
-        '201':
-          description: Issued key; retain its secret because it cannot be retrieved again
-        '400':
-          $ref: '#/components/responses/ValidationError'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-
-  /api-keys/audit:
-    get:
-      tags: [api-keys]
-      summary: List recent API-key lifecycle audit events
-      operationId: listApiKeyAuditEvents
-      security:
-        - apiKey: []
-        - portalSession: []
-      responses:
-        '200':
-          description: >-
-            Up to 100 recent events for the authenticated merchant. New events
-            include the originating x-request-id as correlation_id; historical
-            events may have a null correlation_id.
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-
-  /api-keys/{id}/rotate:
-    post:
-      tags: [api-keys]
-      summary: Atomically rotate another active API key
-      operationId: rotateApiKey
-      security:
-        - apiKey: []
-        - portalSession: []
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      responses:
-        '201':
-          description: Replacement key; secret is returned once
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          description: Caller attempted to rotate its own key
-
-  /api-keys/{id}:
-    delete:
-      tags: [api-keys]
-      summary: Revoke another active API key
-      operationId: revokeApiKey
-      security:
-        - apiKey: []
-        - portalSession: []
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      responses:
-        '204':
-          description: Key revoked
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          description: Caller attempted to revoke its own key
-
   /health:
     get:
       tags: [health]
@@ -194,6 +81,18 @@ paths:
                     type: string
                     format: date-time
 
+  /ready:
+    get:
+      tags: [health]
+      summary: Readiness check for PostgreSQL and Redis
+      operationId: getReadiness
+      security: []
+      responses:
+        '200':
+          description: Dependencies are ready
+        '503':
+          description: One or more dependencies are unavailable
+
   /providers/health:
     get:
       tags: [health]
@@ -213,28 +112,7 @@ paths:
                   providers:
                     type: array
                     items:
-                      type: object
-                      required: [provider, channel, healthy, circuitState, successRate, avgLatencyMs, lastCheckedAt, consecutiveFailures]
-                      properties:
-                        provider:
-                          type: string
-                        channel:
-                          type: string
-                          enum: [cards, bank_transfer, mobile_money, ussd, qr, tap]
-                        healthy:
-                          type: boolean
-                        circuitState:
-                          type: string
-                          enum: [closed, open, half_open]
-                        successRate:
-                          type: number
-                        avgLatencyMs:
-                          type: number
-                        lastCheckedAt:
-                          type: string
-                          format: date-time
-                        consecutiveFailures:
-                          type: integer
+                      $ref: '#/components/schemas/ProviderHealth'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -244,7 +122,6 @@ paths:
     get:
       tags: [payments]
       summary: Retrieve merchant transaction and ledger summary by currency
-      description: Captured and refunded totals are ledger-derived and are not an available balance or payout confirmation.
       operationId: getMerchantSummary
       security:
         - apiKey: []
@@ -267,7 +144,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
-  /payments:
+  /v1/payments:
     get:
       tags: [payments]
       summary: List merchant-owned transactions
@@ -352,52 +229,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
-  /refunds:
-    get:
-      tags: [payments]
-      summary: List merchant refund requests
-      operationId: listRefunds
-      security:
-        - apiKey: []
-        - portalSession: []
-      parameters:
-        - in: query
-          name: page
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 10000
-            default: 1
-        - in: query
-          name: limit
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 100
-            default: 25
-      responses:
-        '200':
-          description: Paginated refund requests and legacy ledger aggregates
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [refunds, pagination]
-                properties:
-                  refunds:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/RefundListItem'
-                  pagination:
-                    $ref: '#/components/schemas/Pagination'
-        '400':
-          $ref: '#/components/responses/ValidationError'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-
-  /payments/initiate:
+  /v1/payments/initiate:
     post:
       tags: [payments]
       summary: Start a payment (idempotent)
@@ -417,6 +249,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [result, fromCache]
                 properties:
                   result:
                     $ref: '#/components/schemas/PaymentResult'
@@ -437,7 +270,7 @@ paths:
         '503':
           description: The requested payment method has no production provider configured
 
-  /payments/verify:
+  /v1/payments/verify:
     post:
       tags: [payments]
       summary: Verify a payment against provider state
@@ -450,6 +283,7 @@ paths:
           application/json:
             schema:
               type: object
+              required: [transactionId]
               properties:
                 transactionId:
                   type: string
@@ -463,6 +297,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [result]
                 properties:
                   result:
                     $ref: '#/components/schemas/PaymentResult'
@@ -471,7 +306,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /payments/{id}/capture:
+  /v1/payments/{id}/capture:
     post:
       tags: [payments]
       summary: Capture an authorized payment
@@ -484,13 +319,13 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              required: [amount]
               properties:
                 amount:
                   type: number
@@ -502,15 +337,18 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [result]
                 properties:
                   result:
                     $ref: '#/components/schemas/PaymentResult'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /payments/{id}/refund:
+  /v1/payments/{id}/refund:
     post:
       tags: [payments]
       summary: Submit an idempotent refund request
@@ -544,10 +382,11 @@ paths:
           application/json:
             schema:
               type: object
+              required: [amount]
               properties:
                 amount:
                   type: number
-                  description: Refund amount in currency minor units. Runtime validation requires a positive integer.
+                  description: Refund amount in currency minor units
       responses:
         '200':
           description: Refund completed, including an idempotently replayed completed request
@@ -592,7 +431,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
 
-  /payments/{id}:
+  /v1/payments/{id}:
     get:
       tags: [payments]
       summary: Retrieve normalized transaction state
@@ -606,7 +445,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       responses:
         '200':
           description: Merchant-scoped transaction record and ledger-derived refund capacity
@@ -621,7 +459,52 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /transfers:
+  /v1/refunds:
+    get:
+      tags: [payments]
+      summary: List merchant refund requests
+      operationId: listRefunds
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Paginated refund requests and legacy ledger aggregates
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [refunds, pagination]
+                properties:
+                  refunds:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RefundListItem'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/transfers:
     get:
       tags: [transfers]
       summary: List merchant-owned transfer records
@@ -652,7 +535,47 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
-  /transfers/{id}:
+  /v1/transfers/create:
+    post:
+      tags: [transfers]
+      summary: Create a transfer (idempotent)
+      operationId: createTransfer
+      security:
+        - apiKey: []
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+      responses:
+        '201':
+          description: Transfer created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result, fromCache]
+                properties:
+                  result:
+                    $ref: '#/components/schemas/TransferResult'
+                  fromCache:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The idempotency key conflicts with an earlier request or is still being processed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
+  /v1/transfers/{id}:
     get:
       tags: [transfers]
       summary: Get a merchant-owned transfer record
@@ -683,46 +606,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /transfers/create:
-    post:
-      tags: [transfers]
-      summary: Create a transfer (idempotent)
-      operationId: createTransfer
-      security:
-        - apiKey: []
-        - portalSession: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/TransferRequest'
-      responses:
-        '201':
-          description: Transfer created
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  result:
-                    $ref: '#/components/schemas/TransferResult'
-                  fromCache:
-                    type: boolean
-        '400':
-          $ref: '#/components/responses/ValidationError'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '409':
-          description: The idempotency key conflicts with an earlier request or is still being processed
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-
-  /transfers/{id}/verify:
+  /v1/transfers/{id}/verify:
     post:
       tags: [transfers]
       summary: Verify a transfer
@@ -736,7 +620,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       responses:
         '200':
           description: Transfer verification result
@@ -752,7 +635,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /chargebacks:
+  /v1/chargebacks:
     get:
       tags: [chargebacks]
       summary: List merchant-owned chargeback records
@@ -783,7 +666,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
-  /chargebacks/{id}:
+  /v1/chargebacks/{id}:
     get:
       tags: [chargebacks]
       summary: Get a merchant-owned chargeback record
@@ -814,7 +697,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /chargebacks/create:
+  /v1/chargebacks/create:
     post:
       tags: [chargebacks]
       summary: Record or initiate a chargeback
@@ -845,7 +728,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
 
-  /chargebacks/{id}/contest:
+  /v1/chargebacks/{id}/contest:
     post:
       tags: [chargebacks]
       summary: Contest a chargeback with evidence
@@ -859,7 +742,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       requestBody:
         required: true
         content:
@@ -881,10 +763,12 @@ paths:
                     $ref: '#/components/schemas/ChargebackResult'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /chargebacks/{id}/accept:
+  /v1/chargebacks/{id}/accept:
     post:
       tags: [chargebacks]
       summary: Accept a chargeback
@@ -898,7 +782,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       responses:
         '200':
           description: Chargeback accepted
@@ -911,10 +794,12 @@ paths:
                     $ref: '#/components/schemas/ChargebackResult'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /chargebacks/{id}/resolve:
+  /v1/chargebacks/{id}/resolve:
     post:
       tags: [chargebacks]
       summary: Resolve a chargeback (won/lost)
@@ -928,7 +813,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       requestBody:
         required: true
         content:
@@ -950,10 +834,12 @@ paths:
                     $ref: '#/components/schemas/ChargebackResult'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /webhooks:
+  /v1/webhooks:
     post:
       tags: [webhooks]
       summary: Create a webhook endpoint
@@ -974,6 +860,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [endpoint]
                 properties:
                   endpoint:
                     $ref: '#/components/schemas/WebhookEndpoint'
@@ -1006,7 +893,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
-  /webhooks/{id}/deliveries:
+  /v1/webhooks/{id}/deliveries:
     get:
       tags: [webhooks]
       summary: List recent delivery attempts for a merchant endpoint
@@ -1044,7 +931,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /webhooks/deliveries/{id}/replay:
+  /v1/webhooks/deliveries/{id}/replay:
     post:
       tags: [webhooks]
       summary: Queue a replay of a failed or dead delivery
@@ -1077,7 +964,7 @@ paths:
         '409':
           description: Delivery is not failed/dead or endpoint is inactive
 
-  /webhooks/{id}:
+  /v1/webhooks/{id}:
     patch:
       tags: [webhooks]
       summary: Update a webhook endpoint
@@ -1091,7 +978,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       requestBody:
         required: true
         content:
@@ -1132,13 +1018,13 @@ paths:
       operationId: deleteWebhookEndpoint
       security:
         - apiKey: []
+        - portalSession: []
       parameters:
         - in: path
           name: id
           required: true
           schema:
             type: string
-            format: uuid
       responses:
         '204':
           description: Webhook endpoint deleted
@@ -1149,7 +1035,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /refund-policies:
+  /v1/refund-policies:
     post:
       tags: [policies]
       summary: Create a merchant refund policy
@@ -1170,6 +1056,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [policy]
                 properties:
                   policy:
                     $ref: '#/components/schemas/RefundPolicy'
@@ -1194,6 +1081,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [policy]
                 properties:
                   policy:
                     $ref: '#/components/schemas/RefundPolicy'
@@ -1222,6 +1110,7 @@ paths:
             application/json:
               schema:
                 type: object
+                required: [policy]
                 properties:
                   policy:
                     $ref: '#/components/schemas/RefundPolicy'
@@ -1234,7 +1123,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /reconciliation/{transactionId}:
+  /v1/reconciliation/{transactionId}:
     post:
       tags: [reconciliation]
       summary: Reconcile a transaction against expected state
@@ -1247,7 +1136,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       requestBody:
         required: true
         content:
@@ -1271,7 +1159,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /reconciliation/mismatches:
+  /v1/reconciliation/mismatches:
     get:
       tags: [reconciliation]
       summary: List reconciliation mismatches
@@ -1299,7 +1187,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
-  /reconciliation/{id}/resolve:
+  /v1/reconciliation/{id}/resolve:
     post:
       tags: [reconciliation]
       summary: Resolve a reconciliation mismatch
@@ -1312,7 +1200,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       responses:
         '204':
           description: Reconciliation resolved
@@ -1321,7 +1208,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /settlements/{id}:
+  /v1/settlements/{id}:
     get:
       tags: [settlement]
       summary: Get a settlement batch by ID
@@ -1335,7 +1222,6 @@ paths:
           required: true
           schema:
             type: string
-            format: uuid
       responses:
         '200':
           description: Settlement batch
@@ -1348,10 +1234,12 @@ paths:
                     $ref: '#/components/schemas/SettlementBatch'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /settlements:
+  /v1/settlements:
     get:
       tags: [settlement]
       summary: List settlement batches for merchant
@@ -1380,8 +1268,10 @@ paths:
                       $ref: '#/components/schemas/SettlementBatch'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
 
-  /outbox/dlq:
+  /v1/outbox/dlq:
     get:
       tags: [outbox]
       summary: List outbox dead-letter queue entries
@@ -1409,6 +1299,1708 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /v1/api-keys:
+    get:
+      tags: [api-keys]
+      summary: List merchant API keys without exposing key material
+      operationId: listApiKeys
+      security:
+        - apiKey: []
+        - portalSession: []
+      responses:
+        '200':
+          description: API key metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [apiKeys]
+                properties:
+                  apiKeys:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ApiKey'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [api-keys]
+      summary: Issue a scoped API key (secret is returned once)
+      operationId: createApiKey
+      security:
+        - apiKey: []
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scopes]
+              properties:
+                name:
+                  type: string
+                  maxLength: 100
+                scopes:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    enum:
+                      - payments:write
+                      - payments:read
+                      - refunds:read
+                      - refunds:write
+                      - webhooks:write
+                      - webhooks:read
+                      - policies:write
+                      - policies:read
+                      - transfers:write
+                      - transfers:read
+                      - chargebacks:write
+                      - reconciliation:write
+                      - reconciliation:read
+                      - settlements:read
+                      - operations:read
+                      - operations:write
+                      - api_keys:read
+                      - api_keys:write
+                expiresAt:
+                  type: string
+                  format: date-time
+      responses:
+        '201':
+          description: Issued key; retain its secret because it cannot be retrieved again
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [apiKey]
+                properties:
+                  apiKey:
+                    type: object
+                    properties:
+                      key:
+                        type: string
+                        description: The API key secret; returned only once
+                      keyPrefix:
+                        type: string
+                      name:
+                        type: string
+                      scopes:
+                        type: array
+                        items:
+                          type: string
+                      expiresAt:
+                        type: string
+                        format: date-time
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/api-keys/audit:
+    get:
+      tags: [api-keys]
+      summary: List recent API-key lifecycle audit events
+      operationId: listApiKeyAuditEvents
+      security:
+        - apiKey: []
+        - portalSession: []
+      responses:
+        '200':
+          description: Up to 100 recent events for the authenticated merchant
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events:
+                    type: array
+                    items:
+                      type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/api-keys/{id}/rotate:
+    post:
+      tags: [api-keys]
+      summary: Atomically rotate another active API key
+      operationId: rotateApiKey
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: Replacement key; secret is returned once
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Caller attempted to rotate its own key
+
+  /v1/api-keys/{id}:
+    delete:
+      tags: [api-keys]
+      summary: Revoke another active API key
+      operationId: revokeApiKey
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Key revoked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Caller attempted to revoke its own key
+
+  # Customers
+  /v1/customers:
+    get:
+      tags: [customers]
+      summary: List merchant customers
+      operationId: listCustomers
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Paginated customers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [customers, pagination]
+                properties:
+                  customers:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Customer'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [customers]
+      summary: Create a customer
+      operationId: createCustomer
+      security:
+        - apiKey: []
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomerCreateInput'
+      responses:
+        '201':
+          description: Customer created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [customer]
+                properties:
+                  customer:
+                    $ref: '#/components/schemas/Customer'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/customers/{id}:
+    get:
+      tags: [customers]
+      summary: Get a customer
+      operationId: getCustomer
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Customer record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [customer]
+                properties:
+                  customer:
+                    $ref: '#/components/schemas/Customer'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [customers]
+      summary: Update a customer
+      operationId: updateCustomer
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomerUpdateInput'
+      responses:
+        '200':
+          description: Customer updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [customer]
+                properties:
+                  customer:
+                    $ref: '#/components/schemas/Customer'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      tags: [customers]
+      summary: Delete a customer
+      operationId: deleteCustomer
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Customer deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/customers/{customerId}/payment-methods:
+    get:
+      tags: [customers]
+      summary: List customer payment methods
+      operationId: listCustomerPaymentMethods
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: customerId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Customer payment methods
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  paymentMethods:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CustomerPaymentMethod'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [customers]
+      summary: Add a payment method to a customer
+      operationId: createCustomerPaymentMethod
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: customerId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomerPaymentMethodCreateInput'
+      responses:
+        '201':
+          description: Payment method created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [paymentMethod]
+                properties:
+                  paymentMethod:
+                    $ref: '#/components/schemas/CustomerPaymentMethod'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/customers/{customerId}/payment-methods/{id}:
+    delete:
+      tags: [customers]
+      summary: Delete a customer payment method
+      operationId: deleteCustomerPaymentMethod
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: customerId
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Payment method deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # Checkout sessions
+  /v1/checkout/sessions:
+    get:
+      tags: [checkout]
+      summary: List checkout sessions
+      operationId: listCheckoutSessions
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Paginated checkout sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions, pagination]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CheckoutSession'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [checkout]
+      summary: Create a checkout session
+      operationId: createCheckoutSession
+      security:
+        - apiKey: []
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CheckoutSessionCreateInput'
+      responses:
+        '201':
+          description: Checkout session created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session]
+                properties:
+                  session:
+                    $ref: '#/components/schemas/CheckoutSession'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/checkout/sessions/{id}:
+    get:
+      tags: [checkout]
+      summary: Get a checkout session
+      operationId: getCheckoutSession
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Checkout session record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session]
+                properties:
+                  session:
+                    $ref: '#/components/schemas/CheckoutSession'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [checkout]
+      summary: Update a checkout session status
+      operationId: updateCheckoutSession
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [open, completed, expired, canceled]
+      responses:
+        '200':
+          description: Checkout session updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session]
+                properties:
+                  session:
+                    $ref: '#/components/schemas/CheckoutSession'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # Payment links
+  /v1/payment-links:
+    get:
+      tags: [payment-links]
+      summary: List payment links
+      operationId: listPaymentLinks
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Paginated payment links
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [links, pagination]
+                properties:
+                  links:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PaymentLink'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [payment-links]
+      summary: Create a payment link
+      operationId: createPaymentLink
+      security:
+        - apiKey: []
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaymentLinkCreateInput'
+      responses:
+        '201':
+          description: Payment link created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [link]
+                properties:
+                  link:
+                    $ref: '#/components/schemas/PaymentLink'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/payment-links/{id}:
+    get:
+      tags: [payment-links]
+      summary: Get a payment link
+      operationId: getPaymentLink
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payment link record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [link]
+                properties:
+                  link:
+                    $ref: '#/components/schemas/PaymentLink'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [payment-links]
+      summary: Update a payment link status
+      operationId: updatePaymentLink
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [active, disabled, expired]
+      responses:
+        '200':
+          description: Payment link updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [link]
+                properties:
+                  link:
+                    $ref: '#/components/schemas/PaymentLink'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # Payouts
+  /v1/payouts:
+    get:
+      tags: [payouts]
+      summary: List merchant payouts
+      operationId: listPayouts
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Paginated payouts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payouts, pagination]
+                properties:
+                  payouts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Payout'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [payouts]
+      summary: Create a payout (idempotent)
+      operationId: createPayout
+      security:
+        - apiKey: []
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayoutCreateInput'
+      responses:
+        '201':
+          description: Payout created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payout]
+                properties:
+                  payout:
+                    $ref: '#/components/schemas/Payout'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/payouts/{id}:
+    get:
+      tags: [payouts]
+      summary: Get a payout
+      operationId: getPayout
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Payout record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payout]
+                properties:
+                  payout:
+                    $ref: '#/components/schemas/Payout'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [payouts]
+      summary: Update a payout status
+      operationId: updatePayout
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status:
+                  type: string
+                  enum: [pending, authorized, completed, failed, canceled]
+                providerReference:
+                  type: string
+                failureReason:
+                  type: string
+      responses:
+        '200':
+          description: Payout updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payout]
+                properties:
+                  payout:
+                    $ref: '#/components/schemas/Payout'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # Balances
+  /v1/balances:
+    get:
+      tags: [balances]
+      summary: List merchant balances by currency
+      operationId: listBalances
+      security:
+        - apiKey: []
+        - portalSession: []
+      responses:
+        '200':
+          description: Merchant balances
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [balances]
+                properties:
+                  balances:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MerchantBalance'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/balances/{currency}:
+    get:
+      tags: [balances]
+      summary: Get a merchant balance for a currency
+      operationId: getBalance
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: currency
+          required: true
+          schema:
+            type: string
+            enum: [USD, NGN, GHS, KES, UGX, ZAR]
+      responses:
+        '200':
+          description: Merchant balance
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [balance]
+                properties:
+                  balance:
+                    $ref: '#/components/schemas/MerchantBalance'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/balances/{currency}/credit:
+    post:
+      tags: [balances]
+      summary: Credit a merchant balance (admin/test)
+      operationId: creditBalance
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: currency
+          required: true
+          schema:
+            type: string
+            enum: [USD, NGN, GHS, KES, UGX, ZAR]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties:
+                amount:
+                  type: number
+                  minimum: 1
+      responses:
+        '200':
+          description: Balance credited
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [balance]
+                properties:
+                  balance:
+                    $ref: '#/components/schemas/MerchantBalance'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/balances/{currency}/debit:
+    post:
+      tags: [balances]
+      summary: Debit a merchant balance (admin/test)
+      operationId: debitBalance
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: currency
+          required: true
+          schema:
+            type: string
+            enum: [USD, NGN, GHS, KES, UGX, ZAR]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties:
+                amount:
+                  type: number
+                  minimum: 1
+      responses:
+        '200':
+          description: Balance debited
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [balance]
+                properties:
+                  balance:
+                    $ref: '#/components/schemas/MerchantBalance'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Insufficient available balance
+
+  # Invoices
+  /v1/invoices:
+    get:
+      tags: [invoices]
+      summary: List merchant invoices
+      operationId: listInvoices
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Paginated invoices
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invoices, pagination]
+                properties:
+                  invoices:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Invoice'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [invoices]
+      summary: Create an invoice
+      operationId: createInvoice
+      security:
+        - apiKey: []
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InvoiceCreateInput'
+      responses:
+        '201':
+          description: Invoice created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invoice]
+                properties:
+                  invoice:
+                    $ref: '#/components/schemas/Invoice'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/invoices/{id}:
+    get:
+      tags: [invoices]
+      summary: Get an invoice with its items
+      operationId: getInvoice
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Invoice with items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invoice, items]
+                properties:
+                  invoice:
+                    $ref: '#/components/schemas/Invoice'
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/InvoiceItem'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      tags: [invoices]
+      summary: Update an invoice status
+      operationId: updateInvoice
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [draft, open, paid, void, uncollectible]
+      responses:
+        '200':
+          description: Invoice updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invoice]
+                properties:
+                  invoice:
+                    $ref: '#/components/schemas/Invoice'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/invoices/{id}/items:
+    post:
+      tags: [invoices]
+      summary: Add an item to an invoice
+      operationId: createInvoiceItem
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InvoiceItemCreateInput'
+      responses:
+        '201':
+          description: Invoice item created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [item]
+                properties:
+                  item:
+                    $ref: '#/components/schemas/InvoiceItem'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # Reports
+  /v1/reports:
+    get:
+      tags: [reports]
+      summary: List merchant reports
+      operationId: listReports
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: page
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+      responses:
+        '200':
+          description: Paginated reports
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reports, pagination]
+                properties:
+                  reports:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Report'
+                  pagination:
+                    $ref: '#/components/schemas/Pagination'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [reports]
+      summary: Create a report generation job
+      operationId: createReport
+      security:
+        - apiKey: []
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportCreateInput'
+      responses:
+        '201':
+          description: Report created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [report]
+                properties:
+                  report:
+                    $ref: '#/components/schemas/Report'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/reports/{id}:
+    get:
+      tags: [reports]
+      summary: Get a report
+      operationId: getReport
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Report record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [report]
+                properties:
+                  report:
+                    $ref: '#/components/schemas/Report'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  # Developer platform
+  /v1/developers/register:
+    post:
+      tags: [developer-platform]
+      summary: Register a new developer account
+      operationId: registerDeveloper
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeveloperRegisterInput'
+      responses:
+        '201':
+          description: Developer account created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [developer]
+                properties:
+                  developer:
+                    $ref: '#/components/schemas/Developer'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '409':
+          description: A developer account with this email already exists
+
+  /v1/developers/me:
+    get:
+      tags: [developer-platform]
+      summary: Get the authenticated developer's profile
+      operationId: getDeveloperProfile
+      security:
+        - developerApiKey: []
+      responses:
+        '200':
+          description: Developer profile
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [developer]
+                properties:
+                  developer:
+                    $ref: '#/components/schemas/Developer'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/projects:
+    get:
+      tags: [developer-platform]
+      summary: List the authenticated developer's projects
+      operationId: listDeveloperProjects
+      security:
+        - developerApiKey: []
+      responses:
+        '200':
+          description: Developer projects
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [projects]
+                properties:
+                  projects:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DeveloperProject'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+    post:
+      tags: [developer-platform]
+      summary: Create a developer project
+      operationId: createDeveloperProject
+      security:
+        - developerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeveloperProjectCreateInput'
+      responses:
+        '201':
+          description: Project created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [project]
+                properties:
+                  project:
+                    $ref: '#/components/schemas/DeveloperProject'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/projects/{id}:
+    get:
+      tags: [developer-platform]
+      summary: Get a developer project
+      operationId: getDeveloperProject
+      security:
+        - developerApiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Project record
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [project]
+                properties:
+                  project:
+                    $ref: '#/components/schemas/DeveloperProject'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      tags: [developer-platform]
+      summary: Delete a developer project
+      operationId: deleteDeveloperProject
+      security:
+        - developerApiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Project deleted
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/projects/{id}/environments:
+    get:
+      tags: [developer-platform]
+      summary: List project environments
+      operationId: listProjectEnvironments
+      security:
+        - developerApiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Project environments
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [environments]
+                properties:
+                  environments:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectEnvironment'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [developer-platform]
+      summary: Create a project environment
+      operationId: createProjectEnvironment
+      security:
+        - developerApiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectEnvironmentCreateInput'
+      responses:
+        '201':
+          description: Environment created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [environment]
+                properties:
+                  environment:
+                    $ref: '#/components/schemas/ProjectEnvironment'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Environment already exists for this project
+
+  /v1/projects/{id}/api-keys:
+    get:
+      tags: [developer-platform]
+      summary: List project API keys
+      operationId: listDeveloperApiKeys
+      security:
+        - developerApiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Developer API keys
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [apiKeys]
+                properties:
+                  apiKeys:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DeveloperApiKey'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      tags: [developer-platform]
+      summary: Create a project API key (secret is returned once)
+      operationId: createDeveloperApiKey
+      security:
+        - developerApiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeveloperApiKeyCreateInput'
+      responses:
+        '201':
+          description: API key created; secret is returned once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [apiKey]
+                properties:
+                  apiKey:
+                    type: object
+                    properties:
+                      key:
+                        type: string
+                        description: The API key secret; returned only once
+                      keyPrefix:
+                        type: string
+                      name:
+                        type: string
+                      scopes:
+                        type: array
+                        items:
+                          type: string
+                      environment:
+                        type: string
+                        enum: [sandbox, live]
+                      expiresAt:
+                        type: string
+                        format: date-time
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/api-keys/{id}:
+    delete:
+      tags: [developer-platform]
+      summary: Revoke a developer API key
+      operationId: revokeDeveloperApiKey
+      security:
+        - developerApiKey: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: API key revoked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/tiers:
+    get:
+      tags: [developer-platform]
+      summary: List developer tiers
+      operationId: listDeveloperTiers
+      responses:
+        '200':
+          description: Developer tiers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tiers]
+                properties:
+                  tiers:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/DeveloperTier'
+
 components:
   securitySchemes:
     apiKey:
@@ -1421,6 +3013,11 @@ components:
       in: cookie
       name: era_portal_session
       description: OIDC-backed merchant portal session cookie; unsafe HTTP methods also require the X-CSRF-Token header.
+    developerApiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: Developer API key for third-party integrator authentication
 
   responses:
     ValidationError:
@@ -1470,6 +3067,8 @@ components:
               error:
                 type: string
                 example: not_found
+              message:
+                type: string
 
   schemas:
     ApiError:
@@ -1497,6 +3096,30 @@ components:
       type: string
       enum: [pending, authorized, captured, settled, failed, refunded, partially_refunded, chargebacked, cancelled]
 
+    ProviderHealth:
+      type: object
+      required: [provider, channel, healthy, circuitState, successRate, avgLatencyMs, lastCheckedAt, consecutiveFailures]
+      properties:
+        provider:
+          type: string
+        channel:
+          type: string
+          enum: [cards, bank_transfer, mobile_money, ussd, qr, tap]
+        healthy:
+          type: boolean
+        circuitState:
+          type: string
+          enum: [closed, open, half_open]
+        successRate:
+          type: number
+        avgLatencyMs:
+          type: number
+        lastCheckedAt:
+          type: string
+          format: date-time
+        consecutiveFailures:
+          type: integer
+
     MerchantCurrencySummary:
       type: object
       required:
@@ -1521,7 +3144,6 @@ components:
           type: integer
         pendingAmountMinor:
           type: string
-          description: Exact integer amount in currency minor units.
         failedCount:
           type: integer
         capturedCount:
@@ -1532,13 +3154,10 @@ components:
           type: integer
         capturedGrossMinor:
           type: string
-          description: Ledger-derived captured gross amount in currency minor units.
         refundedMinor:
           type: string
-          description: Ledger-derived refunded amount in currency minor units.
         netCapturedMinor:
           type: string
-          description: Captured gross less refunds; not an available balance or payout amount.
 
     TransactionListItem:
       type: object
@@ -1550,7 +3169,6 @@ components:
           $ref: '#/components/schemas/TransactionStatus'
         amountMinor:
           type: string
-          description: Exact integer amount in currency minor units.
         currency:
           type: string
           enum: [USD, NGN, GHS, KES, UGX, ZAR]
@@ -1591,7 +3209,7 @@ components:
 
     TransactionDetails:
       type: object
-      required: [id, status, amount, currency, updatedAt, amountMinor, refundedAmountMinor, reservedRefundAmountMinor, refundableAmountMinor]
+      required: [id, status, amountMinor, currency, updatedAt, refundedAmountMinor, reservedRefundAmountMinor, refundableAmountMinor]
       properties:
         id:
           type: string
@@ -1601,10 +3219,8 @@ components:
           type: string
         amount:
           type: number
-          description: Legacy compatible amount in currency minor units.
         amountMinor:
           type: string
-          description: Exact integer amount in currency minor units.
         currency:
           type: string
         updatedAt:
@@ -1645,7 +3261,6 @@ components:
           type: string
         reservedRefundAmountMinor:
           type: string
-          description: Funds reserved for a refund with an unresolved provider outcome.
         refundableAmountMinor:
           type: string
 
@@ -1777,12 +3392,10 @@ components:
       properties:
         idempotencyKey:
           type: string
-          description: Idempotency key for exactly-once semantics
         merchantId:
           type: string
         amount:
           type: number
-          description: Amount in minor units (cents/kobo)
         currency:
           type: string
           enum: [USD, NGN, GHS, KES, UGX, ZAR]
@@ -1953,9 +3566,6 @@ components:
           type: string
         url:
           type: string
-        secret:
-          type: string
-          description: Returned only when the endpoint is created; omitted from reads
         events:
           type: array
           items:
@@ -2071,10 +3681,8 @@ components:
           type: string
         expectedAmount:
           type: number
-          description: Expected amount in currency minor units.
         actualAmount:
           type: number
-          description: Amount recorded by ERA in currency minor units.
         expectedProviderRef:
           type: string
           nullable: true
@@ -2106,10 +3714,8 @@ components:
           type: string
         totalAmount:
           type: number
-          description: Legacy numeric amount in minor units; omitted if it cannot be represented safely as a JavaScript integer.
         totalAmountMinor:
           type: string
-          description: Exact integer amount in currency minor units.
         transactionCount:
           type: integer
         status:
@@ -2127,6 +3733,7 @@ components:
         paidAt:
           type: string
           format: date-time
+          nullable: true
 
     OutboxEntry:
       type: object
@@ -2150,3 +3757,694 @@ components:
           format: date-time
         error:
           type: string
+
+    ApiKey:
+      type: object
+      properties:
+        id:
+          type: string
+        keyPrefix:
+          type: string
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        lastUsedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+
+    # Customers
+    Customer:
+      type: object
+      required: [id, merchantId, email, name, phone, metadata, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        email:
+          type: string
+        name:
+          type: string
+          nullable: true
+        phone:
+          type: string
+          nullable: true
+        metadata:
+          type: object
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    CustomerCreateInput:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+          maxLength: 200
+        phone:
+          type: string
+          maxLength: 50
+        metadata:
+          type: object
+
+    CustomerUpdateInput:
+      type: object
+      properties:
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+          maxLength: 200
+        phone:
+          type: string
+          maxLength: 50
+        metadata:
+          type: object
+
+    CustomerPaymentMethod:
+      type: object
+      required: [id, customerId, merchantId, type, providerReference, isDefault, metadata, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        customerId:
+          type: string
+        merchantId:
+          type: string
+        type:
+          type: string
+          enum: [card, bank_account, mobile_money, ussd, qr, tap]
+        providerReference:
+          type: string
+        isDefault:
+          type: boolean
+        metadata:
+          type: object
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    CustomerPaymentMethodCreateInput:
+      type: object
+      required: [type, providerReference]
+      properties:
+        type:
+          type: string
+          enum: [card, bank_account, mobile_money, ussd, qr, tap]
+        providerReference:
+          type: string
+        isDefault:
+          type: boolean
+        metadata:
+          type: object
+
+    # Checkout sessions
+    CheckoutSession:
+      type: object
+      required: [id, merchantId, customerId, amount, currency, status, paymentMethodTypes, successUrl, cancelUrl, customerEmail, metadata, expiresAt, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        customerId:
+          type: string
+          nullable: true
+        amount:
+          type: number
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        status:
+          type: string
+          enum: [open, completed, expired, canceled]
+        paymentMethodTypes:
+          type: array
+          items:
+            type: string
+        successUrl:
+          type: string
+          format: uri
+          nullable: true
+        cancelUrl:
+          type: string
+          format: uri
+          nullable: true
+        customerEmail:
+          type: string
+          format: email
+          nullable: true
+        metadata:
+          type: object
+        expiresAt:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    CheckoutSessionCreateInput:
+      type: object
+      required: [amount, currency]
+      properties:
+        customerId:
+          type: string
+        amount:
+          type: number
+          minimum: 1
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        paymentMethodTypes:
+          type: array
+          items:
+            type: string
+        successUrl:
+          type: string
+          format: uri
+        cancelUrl:
+          type: string
+          format: uri
+        customerEmail:
+          type: string
+          format: email
+        metadata:
+          type: object
+        expiresInSeconds:
+          type: integer
+          minimum: 300
+          maximum: 604800
+          default: 86400
+
+    # Payment links
+    PaymentLink:
+      type: object
+      required: [id, merchantId, customerId, amount, currency, status, title, description, checkoutSessionId, maxUses, currentUses, expiresAt, metadata, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        customerId:
+          type: string
+          nullable: true
+        amount:
+          type: number
+          nullable: true
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+          nullable: true
+        status:
+          type: string
+          enum: [active, disabled, expired]
+        title:
+          type: string
+        description:
+          type: string
+          nullable: true
+        checkoutSessionId:
+          type: string
+          nullable: true
+        maxUses:
+          type: integer
+          nullable: true
+        currentUses:
+          type: integer
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        metadata:
+          type: object
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    PaymentLinkCreateInput:
+      type: object
+      required: [title]
+      properties:
+        customerId:
+          type: string
+        amount:
+          type: number
+          minimum: 1
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        title:
+          type: string
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 500
+        checkoutSessionId:
+          type: string
+        maxUses:
+          type: integer
+          minimum: 1
+        expiresInSeconds:
+          type: integer
+          minimum: 300
+          maximum: 604800
+        metadata:
+          type: object
+
+    # Payouts
+    Payout:
+      type: object
+      required: [id, merchantId, destinationAccount, destinationType, amount, currency, status, provider, providerReference, failureReason, metadata, idempotencyKey, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        destinationAccount:
+          type: string
+        destinationType:
+          type: string
+          enum: [bank_account, mobile_money, card]
+        amount:
+          type: number
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        status:
+          type: string
+          enum: [pending, authorized, completed, failed, canceled]
+        provider:
+          type: string
+          nullable: true
+        providerReference:
+          type: string
+          nullable: true
+        failureReason:
+          type: string
+          nullable: true
+        metadata:
+          type: object
+        idempotencyKey:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    PayoutCreateInput:
+      type: object
+      required: [idempotencyKey, destinationAccount, destinationType, amount, currency]
+      properties:
+        idempotencyKey:
+          type: string
+        destinationAccount:
+          type: string
+        destinationType:
+          type: string
+          enum: [bank_account, mobile_money, card]
+        amount:
+          type: number
+          minimum: 1
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        metadata:
+          type: object
+
+    # Balances
+    MerchantBalance:
+      type: object
+      required: [id, merchantId, currency, available, pending, reserved, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        available:
+          type: number
+        pending:
+          type: number
+        reserved:
+          type: number
+        updatedAt:
+          type: string
+          format: date-time
+
+    # Invoices
+    Invoice:
+      type: object
+      required: [id, merchantId, customerId, status, currency, amount, amountPaid, amountRemaining, dueAt, paidAt, metadata, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        customerId:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [draft, open, paid, void, uncollectible]
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        amount:
+          type: number
+        amountPaid:
+          type: number
+        amountRemaining:
+          type: number
+        dueAt:
+          type: string
+          format: date-time
+          nullable: true
+        paidAt:
+          type: string
+          format: date-time
+          nullable: true
+        metadata:
+          type: object
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    InvoiceCreateInput:
+      type: object
+      required: [currency]
+      properties:
+        customerId:
+          type: string
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        dueInSeconds:
+          type: integer
+          minimum: 0
+          maximum: 31536000
+        metadata:
+          type: object
+
+    InvoiceItem:
+      type: object
+      required: [id, invoiceId, description, quantity, unitAmount, amount, currency, createdAt]
+      properties:
+        id:
+          type: string
+        invoiceId:
+          type: string
+        description:
+          type: string
+        quantity:
+          type: integer
+        unitAmount:
+          type: number
+        amount:
+          type: number
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        createdAt:
+          type: string
+          format: date-time
+
+    InvoiceItemCreateInput:
+      type: object
+      required: [description, unitAmount, currency]
+      properties:
+        description:
+          type: string
+          maxLength: 500
+        quantity:
+          type: integer
+          minimum: 1
+          default: 1
+        unitAmount:
+          type: number
+          minimum: 1
+        currency:
+          type: string
+          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+
+    # Reports
+    Report:
+      type: object
+      required: [id, merchantId, type, status, parameters, url, expiresAt, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        type:
+          type: string
+          enum: [settlement, transaction, refund, payout, balance]
+        status:
+          type: string
+          enum: [pending, completed, failed]
+        parameters:
+          type: object
+        url:
+          type: string
+          nullable: true
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    ReportCreateInput:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [settlement, transaction, refund, payout, balance]
+        parameters:
+          type: object
+
+    # Developer platform
+    Developer:
+      type: object
+      required: [id, email, displayName, status, tierId, emailVerified, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+        displayName:
+          type: string
+        status:
+          type: string
+          enum: [active, suspended, pending]
+        tierId:
+          type: string
+        emailVerified:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    DeveloperRegisterInput:
+      type: object
+      required: [email, displayName]
+      properties:
+        email:
+          type: string
+          format: email
+        displayName:
+          type: string
+          maxLength: 100
+
+    DeveloperProject:
+      type: object
+      required: [id, developerId, name, description, status, environmentPreference, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        developerId:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [active, suspended, deleted]
+        environmentPreference:
+          type: string
+          enum: [sandbox, live, both]
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    DeveloperProjectCreateInput:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 100
+        description:
+          type: string
+          maxLength: 500
+        environmentPreference:
+          type: string
+          enum: [sandbox, live, both]
+          default: sandbox
+
+    ProjectEnvironment:
+      type: object
+      required: [id, projectId, environment, status, rateLimitPerMinute, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        projectId:
+          type: string
+        environment:
+          type: string
+          enum: [sandbox, live]
+        status:
+          type: string
+          enum: [active, suspended]
+        rateLimitPerMinute:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    ProjectEnvironmentCreateInput:
+      type: object
+      required: [environment]
+      properties:
+        environment:
+          type: string
+          enum: [sandbox, live]
+        rateLimitPerMinute:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 100
+
+    DeveloperApiKey:
+      type: object
+      required: [id, projectId, environment, keyPrefix, name, scopes, status, expiresAt, lastUsedAt, createdAt]
+      properties:
+        id:
+          type: string
+        projectId:
+          type: string
+        environment:
+          type: string
+          enum: [sandbox, live]
+        keyPrefix:
+          type: string
+        name:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [active, revoked, expired]
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        lastUsedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+
+    DeveloperApiKeyCreateInput:
+      type: object
+      required: [environment, name]
+      properties:
+        environment:
+          type: string
+          enum: [sandbox, live]
+        name:
+          type: string
+          maxLength: 100
+        scopes:
+          type: array
+          items:
+            type: string
+        expiresAt:
+          type: string
+          format: date-time
+
+    DeveloperTier:
+      type: object
+      required: [id, name, rateLimitPerMinute, maxProjects, maxApiKeysPerProject, features]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        rateLimitPerMinute:
+          type: integer
+        maxProjects:
+          type: integer
+        maxApiKeysPerProject:
+          type: integer
+        features:
+          type: array
+          items:
+            type: string

@@ -206,6 +206,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
   status TEXT NOT NULL CHECK (status IN ('active','revoked','expired')) DEFAULT 'active',
   expires_at TIMESTAMPTZ,
   last_used_at TIMESTAMPTZ,
+  max_age_days INTEGER,
+  rotation_required BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -611,3 +613,290 @@ CREATE INDEX IF NOT EXISTS idx_chargebacks_status ON chargebacks(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_chargebacks_one_active_per_transaction
   ON chargebacks(transaction_id)
   WHERE status IN ('pending', 'accepted', 'contested');
+
+-- Developer platform: third-party developers building on ERA's API
+-- Developers are separate from merchants; they create projects and environments
+-- to integrate with ERA's payment APIs.
+
+CREATE TABLE IF NOT EXISTS developer_tiers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  rate_limit_per_minute INTEGER NOT NULL DEFAULT 100,
+  max_projects INTEGER NOT NULL DEFAULT 5,
+  max_api_keys_per_project INTEGER NOT NULL DEFAULT 10,
+  features JSONB NOT NULL DEFAULT '[]'::JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_developer_tiers_name ON developer_tiers(name);
+
+INSERT INTO developer_tiers (id, name, rate_limit_per_minute, max_projects, max_api_keys_per_project, features)
+VALUES
+  ('starter', 'Starter', 100, 3, 5, '["payments:read","payments:write","refunds:read","webhooks:read"]'::JSONB),
+  ('growth', 'Growth', 1000, 10, 20, '["payments:read","payments:write","refunds:read","refunds:write","transfers:read","transfers:write","webhooks:read","webhooks:write","reconciliation:read"]'::JSONB),
+  ('enterprise', 'Enterprise', 10000, 100, 100, '["*"]'::JSONB)
+ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS developers (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  display_name TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'pending')) DEFAULT 'pending',
+  tier_id TEXT NOT NULL REFERENCES developer_tiers(id) DEFAULT 'starter',
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_developers_email ON developers(email);
+CREATE INDEX IF NOT EXISTS idx_developers_status ON developers(status);
+
+CREATE TABLE IF NOT EXISTS developer_projects (
+  id TEXT PRIMARY KEY,
+  developer_id TEXT NOT NULL REFERENCES developers(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  description TEXT,
+  status TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'deleted')) DEFAULT 'active',
+  environment_preference TEXT CHECK (environment_preference IN ('sandbox', 'live', 'both')) DEFAULT 'sandbox',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_developer_projects_developer ON developer_projects(developer_id);
+CREATE INDEX IF NOT EXISTS idx_developer_projects_status ON developer_projects(status);
+
+CREATE TABLE IF NOT EXISTS project_environments (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES developer_projects(id) ON DELETE CASCADE,
+  environment TEXT NOT NULL CHECK (environment IN ('sandbox', 'live')),
+  status TEXT NOT NULL CHECK (status IN ('active', 'suspended')) DEFAULT 'active',
+  rate_limit_per_minute INTEGER NOT NULL DEFAULT 100,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (project_id, environment)
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_environments_project ON project_environments(project_id);
+CREATE INDEX IF NOT EXISTS idx_project_environments_env ON project_environments(environment);
+
+CREATE TABLE IF NOT EXISTS developer_api_keys (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES developer_projects(id) ON DELETE CASCADE,
+  environment TEXT NOT NULL CHECK (environment IN ('sandbox', 'live')),
+  key_hash TEXT NOT NULL UNIQUE,
+  key_prefix TEXT NOT NULL,
+  name TEXT NOT NULL,
+  scopes TEXT[] NOT NULL DEFAULT ARRAY['payments:read', 'payments:write']::TEXT[],
+  status TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'expired')) DEFAULT 'active',
+  expires_at TIMESTAMPTZ,
+  last_used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_developer_api_keys_project ON developer_api_keys(project_id);
+CREATE INDEX IF NOT EXISTS idx_developer_api_keys_hash_status ON developer_api_keys(key_hash, status);
+
+CREATE TABLE IF NOT EXISTS developer_api_key_audit_events (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES developer_projects(id) ON DELETE CASCADE,
+  api_key_id TEXT NOT NULL REFERENCES developer_api_keys(id) ON DELETE CASCADE,
+  actor_developer_id TEXT NOT NULL REFERENCES developers(id) ON DELETE CASCADE,
+  action TEXT NOT NULL CHECK (action IN ('created', 'rotated', 'revoked')),
+  correlation_id TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_developer_api_key_audit_project ON developer_api_key_audit_events(project_id, created_at DESC);
+
+-- Missing modules: customers, checkout sessions, payment links, payouts, balances, invoices, reports
+
+CREATE TABLE IF NOT EXISTS customers (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  name TEXT,
+  phone TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_customers_merchant ON customers(merchant_id);
+CREATE INDEX IF NOT EXISTS idx_customers_email ON customers(merchant_id, email);
+
+CREATE TABLE IF NOT EXISTS customer_payment_methods (
+  id TEXT PRIMARY KEY,
+  customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  type TEXT NOT NULL CHECK (type IN ('card', 'bank_account', 'mobile_money', 'ussd', 'qr', 'tap')),
+  provider_reference TEXT NOT NULL,
+  is_default BOOLEAN NOT NULL DEFAULT FALSE,
+  metadata JSONB NOT NULL DEFAULT '{}'::JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_customer_payment_methods_customer ON customer_payment_methods(customer_id);
+CREATE INDEX IF NOT EXISTS idx_customer_payment_methods_merchant ON customer_payment_methods(merchant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_customer_payment_methods_default
+  ON customer_payment_methods(customer_id)
+  WHERE is_default = TRUE;
+
+CREATE TABLE IF NOT EXISTS checkout_sessions (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
+  amount BIGINT NOT NULL CHECK (amount > 0),
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('open', 'completed', 'expired', 'canceled')) DEFAULT 'open',
+  payment_method_types TEXT[] NOT NULL DEFAULT ARRAY['card', 'mobile_money']::TEXT[],
+  success_url TEXT,
+  cancel_url TEXT,
+  customer_email TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::JSONB,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_checkout_sessions_merchant ON checkout_sessions(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_checkout_sessions_status ON checkout_sessions(status);
+CREATE INDEX IF NOT EXISTS idx_checkout_sessions_customer ON checkout_sessions(customer_id);
+
+CREATE TABLE IF NOT EXISTS payment_links (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
+  amount BIGINT CHECK (amount > 0),
+  currency TEXT,
+  status TEXT NOT NULL CHECK (status IN ('active', 'disabled', 'expired')) DEFAULT 'active',
+  title TEXT NOT NULL,
+  description TEXT,
+  checkout_session_id TEXT REFERENCES checkout_sessions(id) ON DELETE SET NULL,
+  max_uses INTEGER,
+  current_uses INTEGER NOT NULL DEFAULT 0,
+  expires_at TIMESTAMPTZ,
+  metadata JSONB NOT NULL DEFAULT '{}'::JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_payment_links_merchant ON payment_links(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payment_links_status ON payment_links(status);
+
+CREATE TABLE IF NOT EXISTS payouts (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  destination_account TEXT NOT NULL,
+  destination_type TEXT NOT NULL CHECK (destination_type IN ('bank_account', 'mobile_money', 'card')),
+  amount BIGINT NOT NULL CHECK (amount > 0),
+  currency TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'authorized', 'completed', 'failed', 'canceled')) DEFAULT 'pending',
+  provider TEXT,
+  provider_reference TEXT,
+  failure_reason TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::JSONB,
+  idempotency_key TEXT UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_payouts_merchant ON payouts(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payouts_status ON payouts(status);
+CREATE INDEX IF NOT EXISTS idx_payouts_idempotency ON payouts(idempotency_key);
+
+CREATE TABLE IF NOT EXISTS merchant_balances (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL UNIQUE REFERENCES merchants(id) ON DELETE CASCADE,
+  currency TEXT NOT NULL,
+  available BIGINT NOT NULL DEFAULT 0,
+  pending BIGINT NOT NULL DEFAULT 0,
+  reserved BIGINT NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (merchant_id, currency)
+);
+
+CREATE INDEX IF NOT EXISTS idx_merchant_balances_merchant_currency ON merchant_balances(merchant_id, currency);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  customer_id TEXT REFERENCES customers(id) ON DELETE SET NULL,
+  status TEXT NOT NULL CHECK (status IN ('draft', 'open', 'paid', 'void', 'uncollectible')) DEFAULT 'draft',
+  currency TEXT NOT NULL,
+  amount BIGINT NOT NULL CHECK (amount > 0),
+  amount_paid BIGINT NOT NULL DEFAULT 0,
+  amount_remaining BIGINT NOT NULL DEFAULT 0,
+  due_at TIMESTAMPTZ,
+  paid_at TIMESTAMPTZ,
+  metadata JSONB NOT NULL DEFAULT '{}'::JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoices_merchant ON invoices(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_invoices_status ON invoices(status);
+CREATE INDEX IF NOT EXISTS idx_invoices_customer ON invoices(customer_id);
+
+CREATE TABLE IF NOT EXISTS invoice_items (
+  id TEXT PRIMARY KEY,
+  invoice_id TEXT NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  description TEXT NOT NULL,
+  quantity INTEGER NOT NULL DEFAULT 1,
+  unit_amount BIGINT NOT NULL,
+  amount BIGINT NOT NULL,
+  currency TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice ON invoice_items(invoice_id);
+
+CREATE TABLE IF NOT EXISTS reports (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  type TEXT NOT NULL CHECK (type IN ('settlement', 'transaction', 'refund', 'payout', 'balance')),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed')) DEFAULT 'pending',
+  parameters JSONB NOT NULL DEFAULT '{}'::JSONB,
+  url TEXT,
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_reports_merchant ON reports(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
+
+-- IP allowlist per merchant for restricting API access
+CREATE TABLE IF NOT EXISTS ip_allowlist (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  ip_address TEXT NOT NULL,
+  note TEXT,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_ip_allowlist_merchant ON ip_allowlist(merchant_id, active);
+CREATE INDEX IF NOT EXISTS idx_ip_allowlist_ip ON ip_allowlist(ip_address);
+
+-- General audit log for all mutating API operations
+CREATE TABLE IF NOT EXISTS api_audit_events (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  actor_api_key_id TEXT,
+  actor_user_id UUID,
+  action TEXT NOT NULL,
+  resource_type TEXT NOT NULL,
+  resource_id TEXT,
+  request_id TEXT NOT NULL,
+  ip_address TEXT,
+  user_agent TEXT,
+  metadata JSONB NOT NULL DEFAULT '{}'::JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_audit_merchant_created ON api_audit_events(merchant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_api_audit_resource ON api_audit_events(resource_type, resource_id);
+CREATE INDEX IF NOT EXISTS idx_api_audit_action ON api_audit_events(action, created_at DESC);
