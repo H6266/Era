@@ -68,9 +68,10 @@ focused automated tests, schema application and database-backed integration
 tests. No Microsoft/Google/Apple provider credentials were supplied, so no
 real-provider sign-in or linking flow has been verified. Existing TOTP
 records stored only as one-way hashes cannot be migrated into decryptable
-secrets; the schema removes those unusable records, and affected users must
-enroll a new authenticator. Ghana is the initial beneficial-ownership
-jurisdiction, but its required fields await legal/product confirmation. The
+secrets; the schema disables those factors and clears the hash while retaining
+the method record, so affected users must re-enroll. Ghana is the initial
+beneficial-ownership jurisdiction, but its required fields await
+legal/product confirmation. The
 operator selected metadata-only as a temporary KYB document approach;
 production file storage still needs a provider/region/encryption/access-policy
 decision.

@@ -271,8 +271,10 @@ ALTER TABLE portal_mfa_methods
   ADD COLUMN IF NOT EXISTS credential_backed_up BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_portal_mfa_credential_id
   ON portal_mfa_methods (credential_id) WHERE credential_id IS NOT NULL;
-DELETE FROM portal_mfa_methods
-WHERE method_type = 'totp' AND secret_ciphertext IS NULL;
+UPDATE portal_mfa_methods
+SET is_verified = FALSE, is_primary = FALSE, secret_hash = NULL, updated_at = NOW()
+WHERE method_type = 'totp' AND secret_ciphertext IS NULL
+  AND (secret_hash IS NOT NULL OR is_verified = TRUE OR is_primary = TRUE);
 
 CREATE INDEX IF NOT EXISTS idx_portal_mfa_methods_user
   ON portal_mfa_methods (user_id, is_verified);

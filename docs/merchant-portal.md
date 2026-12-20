@@ -274,8 +274,9 @@ Recovery codes are shown once, stored hashed, and single-use. WebAuthn requires
 a secure browser origin in production; localhost is suitable only for local
 development. SMS remains phone verification only and is not advertised as an
 MFA factor. Existing TOTP rows that contain only one-way hashes cannot be
-converted to encrypted secrets; applying the schema removes those unusable
-factors, so affected users must enroll an authenticator again.
+converted to encrypted secrets; the schema disables those factors and clears
+the unusable hash while retaining the method record, so affected users must
+enroll a new authenticator.
 
 ### Configuration and credentials checklist
 

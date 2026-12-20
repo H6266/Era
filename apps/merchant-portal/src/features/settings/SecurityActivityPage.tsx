@@ -259,7 +259,7 @@ export default function SecurityActivityPage() {
                 />
               </>
             )}
-            {method.isVerified && (
+            {(method.isVerified || method.methodType === "totp") && (
               <button
                 type="button"
                 className="auth-link"
