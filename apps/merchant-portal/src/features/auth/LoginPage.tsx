@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Mail, Lock, ShieldCheck, ArrowRight } from "lucide-react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { portalApi, type PortalAuthProvider, type PortalAuthStatus } from "../../api";
 import "../../features/auth/auth.css";
@@ -32,6 +32,12 @@ const SIGN_IN_MESSAGES: Record<string, string> = {
   authentication_not_configured:
     "Secure sign-in is not configured for this ERA environment. Contact an ERA administrator.",
   membership_required: "No merchant membership found for this email.",
+  invalid_credentials: "Invalid email or password.",
+  email_not_verified:
+    "Please verify your email address before signing in. Check your inbox for a verification message.",
+  account_locked:
+    "Your account is temporarily locked due to multiple failed login attempts. Please try again later.",
+  account_suspended: "This account is not active.",
 };
 
 export default function LoginPage({ onSignup }: LoginPageProps) {
@@ -39,6 +45,8 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const navigate = useNavigate();
 
   const authStatus = useQuery<PortalAuthStatus>({
     queryKey: ["portal-auth-status"],
@@ -61,7 +69,7 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
     portalApi.startLogin(provider, "login");
   };
 
-  const handleSignIn = (e: React.FormEvent) => {
+  const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     if (!email || !password) {
@@ -69,8 +77,20 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
       return;
     }
     setIsSubmitting(true);
-    // ERA authenticates through your configured identity provider.
-    // Choose a provider below to continue securely.
+    try {
+      const result = await portalApi.login({ email, password });
+      if (result.requiresOtp) {
+        navigate("/verify-otp", { state: { email, purpose: "login" } });
+      } else {
+        navigate("/");
+      }
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error ? err.message : "Sign-in failed. Please try again.";
+      setError(message);
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -83,8 +103,7 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
         <div className="auth-eyebrow">MERCHANT PORTAL</div>
         <h1>Sign in to ERA</h1>
         <p className="subtitle">
-          Continue securely with your organisation's identity provider to open your merchant
-          workspace.
+          Continue securely with your email and password to open your merchant workspace.
         </p>
 
         {signInError && (
@@ -101,9 +120,11 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
 
         <form onSubmit={handleSignIn} noValidate>
           {error && (
-            <div className="auth-notice auth-notice-error" role="alert">{error}</div>
+            <div className="auth-notice auth-notice-error" role="alert">
+              {error}
+            </div>
           )}
-          <div className="auth-field">
+          <div className="auth-field" style={{ position: "relative" }}>
             <label htmlFor="login-email">Email address</label>
             <Mail className="auth-field-icon" aria-hidden="true" />
             <input
@@ -117,7 +138,7 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
               placeholder="you@company.com"
             />
           </div>
-          <div className="auth-field">
+          <div className="auth-field" style={{ position: "relative" }}>
             <label htmlFor="login-password">Password</label>
             <Lock className="auth-field-icon" aria-hidden="true" />
             <input

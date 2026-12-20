@@ -58,6 +58,7 @@ import { router as v1Router, closeEngine as closeV1Engine } from "./routes/v1.js
 import { router as developerPlatformRouter, closeEngine as closeDevEngine } from "./routes/developer-platform.js";
 import { router as missingModulesRouter, closeEngine as closeMissingModulesEngine } from "./routes/missing-modules.js";
 import { router as securityRouter } from "./routes/security.js";
+import { authRouter } from "./routes/auth.js";
 import {
   initTracing,
   shutdownTracing,
@@ -149,6 +150,8 @@ app.use(express.urlencoded({ extended: false, limit: "8kb" }));
 const deps: PlatformDeps = buildPlatform();
 const { authPool, rateLimitRedis, close: closeEngine } = deps;
 
+(app as { authPool?: Pool }).authPool = authPool;
+
 const {
   orchestrator,
   routing,
@@ -162,6 +165,7 @@ app.use("/v1", v1Router);
 app.use("/v1", developerPlatformRouter);
 app.use("/v1", missingModulesRouter);
 app.use("/v1", securityRouter);
+app.use("/v1", authRouter);
 
 // Backward-compatible root mount for existing portals and SDK clients.
 // New integrations should use the /v1 namespace.

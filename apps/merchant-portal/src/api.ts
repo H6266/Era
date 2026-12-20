@@ -43,6 +43,72 @@ export interface PortalAuthActivityEvent {
   created_at: string;
 }
 
+export interface AuthRegisterRequest {
+  email: string;
+  password: string;
+}
+
+export interface AuthRegisterResponse {
+  requiresOtp: boolean;
+  email: string;
+  expiresAt: string;
+  message: string;
+}
+
+export interface AuthLoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface AuthLoginResponse {
+  requiresOtp: boolean;
+  email: string;
+  expiresAt: string;
+  message: string;
+}
+
+export interface AuthVerifyOtpRequest {
+  email: string;
+  otp: string;
+  purpose: "login" | "signup" | "password_reset" | "email_change";
+}
+
+export interface AuthVerifyOtpResponse {
+  emailVerified?: boolean;
+  sessionCreated?: boolean;
+  user?: {
+    id: string;
+    email: string;
+    displayName: string;
+  };
+  memberships?: MerchantMembership[];
+  hasMembership?: boolean;
+  selectedMerchantId?: string;
+  message: string;
+}
+
+export interface AuthVerifyEmailRequest {
+  email: string;
+  token: string;
+}
+
+export interface AuthVerifyEmailResponse {
+  emailVerified: boolean;
+  message: string;
+}
+
+export interface AuthResendOtpRequest {
+  email: string;
+  purpose: "login" | "signup" | "password_reset" | "email_change";
+}
+
+export interface AuthResendOtpResponse {
+  requiresOtp: boolean;
+  email: string;
+  expiresAt: string;
+  message: string;
+}
+
 export type ApiScope =
   | "payments:write"
   | "payments:read"
@@ -562,6 +628,31 @@ export const portalApi = {
       { method: "POST", body: JSON.stringify({ merchantId }) },
       csrfToken
     ),
+  register: (body: AuthRegisterRequest) =>
+    request<AuthRegisterResponse>("/v1/auth/register", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  login: (body: AuthLoginRequest) =>
+    request<AuthLoginResponse>("/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  verifyOtp: (body: AuthVerifyOtpRequest) =>
+    request<AuthVerifyOtpResponse>("/v1/auth/verify-otp", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  verifyEmail: (body: AuthVerifyEmailRequest) =>
+    request<AuthVerifyEmailResponse>("/v1/auth/verify-email", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  resendOtp: (body: AuthResendOtpRequest) =>
+    request<AuthResendOtpResponse>("/v1/auth/resend-otp", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   startLogin: (provider: PortalAuthProvider, intent: PortalAuthIntent) => {
     window.location.assign(`/auth/oidc/${provider}/start?intent=${intent}`);
   }

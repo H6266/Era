@@ -30,6 +30,8 @@ import { formatMinorUnits } from "./format";
 import AppLayout from "./components/layout/AppLayout";
 import LoginPage from "./features/auth/LoginPage";
 import SignupPage from "./features/auth/SignupPage";
+import OtpVerifyPage from "./features/auth/OtpVerifyPage";
+import EmailVerifyPage from "./features/auth/EmailVerifyPage";
 import "./features/auth/auth.css";
 import DemoPortal from "./DemoPortal";
 import AdminDemoPortal from "./AdminDemoPortal";
@@ -126,12 +128,14 @@ function App() {
     );
   }
 
-  if (sessionQuery.isError) {
+    if (sessionQuery.isError) {
     if (sessionQuery.error instanceof ApiError && sessionQuery.error.status === 401) {
       return (
         <Routes>
           <Route path="/login" element={<LoginPage onSignup={() => navigate("/signup")} />} />
           <Route path="/signup" element={<SignupPage onLogin={() => navigate("/login")} />} />
+          <Route path="/verify-otp" element={<OtpVerifyPage />} />
+          <Route path="/verify-email" element={<EmailVerifyPage />} />
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>
       );

@@ -25,7 +25,7 @@ export interface AuthContext {
   userId?: string;
   sessionId?: string;
   sessionToken?: string;
-  authProvider?: "google" | "apple" | "custom";
+  authProvider?: "google" | "apple" | "custom" | "password";
   portalUser?: {
     email: string;
     displayName: string;
@@ -39,7 +39,7 @@ export interface PortalSettings {
   sessionSecret: string;
 }
 
-export type OidcProvider = "google" | "apple" | "custom";
+export type OidcProvider = "google" | "apple" | "custom" | "password";
 export type OidcIntent = "login" | "signup";
 
 export const PORTAL_SESSION_COOKIE = "era_portal_session";
@@ -263,7 +263,7 @@ export async function authenticatePortalSession(
   if (!row) return null;
   const role = PortalRoleSchema.parse(row.role);
   const authProvider = row.auth_provider as OidcProvider;
-  if (authProvider !== "google" && authProvider !== "apple" && authProvider !== "custom") {
+  if (authProvider !== "google" && authProvider !== "apple" && authProvider !== "custom" && authProvider !== "password") {
     throw new Error("Portal session contains an unsupported authentication provider");
   }
   return {

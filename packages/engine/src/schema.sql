@@ -900,3 +900,54 @@ CREATE TABLE IF NOT EXISTS api_audit_events (
 CREATE INDEX IF NOT EXISTS idx_api_audit_merchant_created ON api_audit_events(merchant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_api_audit_resource ON api_audit_events(resource_type, resource_id);
 CREATE INDEX IF NOT EXISTS idx_api_audit_action ON api_audit_events(action, created_at DESC);
+
+-- Password-based user credentials for email/password authentication
+CREATE TABLE IF NOT EXISTS portal_user_credentials (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  email_hash TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  status TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'deleted')) DEFAULT 'active',
+  failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_user_credentials_email ON portal_user_credentials(email);
+CREATE INDEX IF NOT EXISTS idx_portal_user_credentials_email_hash ON portal_user_credentials(email_hash);
+
+-- Email verification tokens
+CREATE TABLE IF NOT EXISTS email_verification_tokens (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  email_hash TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_email ON email_verification_tokens(email);
+CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_token ON email_verification_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_expires ON email_verification_tokens(expires_at);
+
+-- OTP (one-time password) tokens for login and verification
+CREATE TABLE IF NOT EXISTS otp_tokens (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  email_hash TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  purpose TEXT NOT NULL CHECK (purpose IN ('login', 'signup', 'password_reset', 'email_change')),
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_otp_tokens_email ON otp_tokens(email);
+CREATE INDEX IF NOT EXISTS idx_otp_tokens_token ON otp_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_otp_tokens_expires ON otp_tokens(expires_at);
