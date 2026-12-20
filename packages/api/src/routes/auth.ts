@@ -40,7 +40,27 @@ import {
   createRecoveryCodes,
   consumeRecoveryCode,
   recordLoginHistory,
+  hashPhone,
+  findCredentialsByPhone,
+  addPhoneToCredentials,
+  markPhoneVerified,
+  createPhoneVerificationToken,
+  consumePhoneVerificationToken,
+  cleanupExpiredPhoneVerificationTokens,
+  createOtpTokenForPhone,
+  consumeOtpTokenForPhone,
+  cleanupExpiredPhoneOtps,
 } from "../lib/auth-password.js";
+import {
+  emailService,
+  sendOtpEmail as deliverOtpEmail,
+  sendVerificationEmail as deliverVerificationEmail,
+  sendRecoveryEmail as deliverRecoveryEmail,
+  deliverOtpByEmail,
+  deliverVerificationByEmail,
+  deliverRecoveryByEmail,
+} from "../lib/email.js";
+import { smsService, sendOtpSms, normalizePhone, isValidE164 } from "../lib/sms.js";
 import {
   getPortalSettings,
   portalAuthEmailHash,
@@ -98,25 +118,6 @@ function requireAppAuth() {
   };
 }
 
-async function sendOtpEmail(email: string, otpCode: string, purpose: string): Promise<void> {
-  if (isProduction()) {
-    // Production email delivery would go here via configured SMTP/email provider.
-    // For now, the OTP is delivered through the application's email service.
-    return;
-  }
-  // Development: log the OTP so it can be retrieved without a real email provider.
-  // eslint-disable-next-line no-console
-  console.log(`[ERA auth] OTP for ${email} (${purpose}): ${otpCode}`);
-}
-
-async function sendVerificationEmail(email: string, token: string): Promise<void> {
-  if (isProduction()) {
-    return;
-  }
-  // eslint-disable-next-line no-console
-  console.log(`[ERA auth] Email verification for ${email}: ${token}`);
-}
-
 router.post("/register", async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { email, password } = RegisterSchema.parse(req.body);
@@ -137,8 +138,12 @@ router.post("/register", async (req: Request, res: Response, next: NextFunction)
     const { hash: passwordHash, salt: passwordSalt } = await hashPassword(password);
     await createCredentials(pool, normalizedEmail, passwordHash, passwordSalt);
 
-    const { token, expiresAt } = await createOtpToken(pool, normalizedEmail, "signup");
-    await sendOtpEmail(normalizedEmail, token, "signup");
+    const { token, expiresAt, delivery } = await deliverOtpByEmail(pool, normalizedEmail, "signup");
+
+    if (!delivery.accepted && process.env.NODE_ENV === "production") {
+      res.status(503).json({ error: "email_service_not_configured", message: "Email service is not configured" });
+      return;
+    }
 
     const settings = getPortalSettings();
     const secret = settings?.sessionSecret ?? "";
@@ -209,8 +214,12 @@ router.post("/login", async (req: Request, res: Response, next: NextFunction): P
 
     await resetFailedLogin(pool, normalizedEmail);
 
-    const { token, expiresAt } = await createOtpToken(pool, normalizedEmail, "login");
-    await sendOtpEmail(normalizedEmail, token, "login");
+    const { token, expiresAt, delivery } = await deliverOtpByEmail(pool, normalizedEmail, "login");
+
+    if (!delivery.accepted && process.env.NODE_ENV === "production") {
+      res.status(503).json({ error: "email_service_not_configured", message: "Email service is not configured" });
+      return;
+    }
 
     await recordPasswordAuthEvent(pool, {
       email: normalizedEmail,
@@ -370,8 +379,12 @@ router.post("/resend-otp", async (req: Request, res: Response, next: NextFunctio
 
     await cleanupExpiredOtps(pool);
 
-    const { token, expiresAt } = await createOtpToken(pool, normalizedEmail, purpose);
-    await sendOtpEmail(normalizedEmail, token, purpose);
+    const { token, expiresAt, delivery } = await deliverOtpByEmail(pool, normalizedEmail, purpose);
+
+    if (!delivery.accepted && process.env.NODE_ENV === "production") {
+      res.status(503).json({ error: "email_service_not_configured", message: "Email service is not configured" });
+      return;
+    }
 
     res.json({
       requiresOtp: true,
@@ -411,8 +424,12 @@ router.post("/password-reset-request", async (req: Request, res: Response, next:
     // Never reveal whether the account exists — always return success
     const credentials = await findCredentialsByEmail(pool, normalizedEmail);
     if (credentials) {
-      const { token, expiresAt } = await createRecoveryToken(pool, credentials.id, normalizedEmail);
-      await sendOtpEmail(normalizedEmail, token, "password_reset");
+      const { token, expiresAt, delivery } = await deliverRecoveryByEmail(pool, credentials.id, normalizedEmail);
+
+      if (!delivery.accepted && process.env.NODE_ENV === "production") {
+        res.status(503).json({ error: "email_service_not_configured", message: "Email service is not configured" });
+        return;
+      }
 
       await recordLoginHistory(pool, {
         email: normalizedEmail,
@@ -770,6 +787,166 @@ router.delete("/mfa/methods/:methodId", requireAppAuth(), async (req: Request, r
     });
 
     res.json({ message: "MFA method removed." });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/* Phone verification                                                 */
+/* ------------------------------------------------------------------ */
+
+const PhoneVerifyRequestSchema = z.object({
+  phone: z.string().min(1).max(20),
+  purpose: z.enum(["login", "signup", "password_reset", "phone_add"]),
+});
+
+const PhoneVerifyOtpSchema = z.object({
+  phone: z.string().min(1).max(20),
+  otp: z.string().regex(/^\d{6}$/, "OTP must be a 6-digit code"),
+  purpose: z.enum(["login", "signup", "password_reset", "phone_add", "phone_verify"]),
+});
+
+const PhoneAddSchema = z.object({
+  phone: z.string().min(1).max(20),
+});
+
+router.post("/phone/verify-request", async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const { phone, purpose } = PhoneVerifyRequestSchema.parse(req.body);
+    const normalizedPhone = normalizePhone(phone);
+
+    if (!isValidE164(normalizedPhone)) {
+      res.status(400).json({ error: "invalid_phone", message: "Please provide a valid phone number in international format (e.g. +233501234567)." });
+      return;
+    }
+
+    const pool = (req.app as { authPool?: Pool }).authPool;
+    if (!pool) {
+      res.status(503).json({ error: "authentication_not_available" });
+      return;
+    }
+
+    // For signup/password_reset, check if phone already has an account (no enumeration)
+    if (purpose === "signup") {
+      const existing = await findCredentialsByPhone(pool, normalizedPhone);
+      if (existing) {
+        // Don't reveal that the phone exists; still send OTP but mark as login instead
+        // Actually, to avoid enumeration, we send OTP either way
+      }
+    }
+
+    const { token, expiresAt } = await createOtpTokenForPhone(pool, normalizedPhone, purpose);
+    const delivery = await sendOtpSms(normalizedPhone, token, purpose, 10);
+
+    if (!delivery.accepted && process.env.NODE_ENV === "production") {
+      res.status(503).json({ error: "sms_service_not_configured", message: "SMS service is not configured" });
+      return;
+    }
+
+    await recordLoginHistory(pool, {
+      email: undefined,
+      success: false,
+      failureReason: "phone_otp_requested",
+      ipAddress: req.ip ?? req.headers["x-forwarded-for"] as string | undefined,
+      userAgent: req.headers["user-agent"],
+    });
+
+    res.json({
+      requiresOtp: true,
+      phone: normalizedPhone,
+      expiresAt,
+      message: "A 6-digit code has been sent to your phone number.",
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/phone/verify-otp", async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const { phone, otp, purpose } = PhoneVerifyOtpSchema.parse(req.body);
+    const normalizedPhone = normalizePhone(phone);
+
+    const pool = (req.app as { authPool?: Pool }).authPool;
+    if (!pool) {
+      res.status(503).json({ error: "authentication_not_available" });
+      return;
+    }
+
+    const result = await consumeOtpTokenForPhone(pool, normalizedPhone, otp, purpose);
+    if (!result) {
+      res.status(401).json({ error: "invalid_or_expired_otp", message: "The code is invalid or has expired" });
+      return;
+    }
+
+    await cleanupExpiredPhoneOtps(pool);
+
+    if (purpose === "phone_add") {
+      // The user must be authenticated to add a phone
+      const ctx = getAuthContext(req);
+      if (ctx.authType !== "portal_session" || !ctx.userId) {
+        res.status(403).json({ error: "forbidden", message: "Authentication required to add a phone number" });
+        return;
+      }
+      await addPhoneToCredentials(pool, ctx.userId, normalizedPhone);
+      await markPhoneVerified(pool, normalizedPhone);
+
+      res.json({
+        phoneAdded: true,
+        phoneVerified: true,
+        message: "Phone number added and verified.",
+      });
+      return;
+    }
+
+    if (purpose === "login" || purpose === "signup" || purpose === "password_reset") {
+      res.json({
+        phoneVerified: true,
+        phone: normalizedPhone,
+        message: "Phone number verified.",
+      });
+      return;
+    }
+
+    res.status(400).json({ error: "unsupported_purpose", message: `Phone OTP purpose '${purpose}' is not supported here` });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post("/phone/resend", async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const { phone, purpose } = PhoneVerifyRequestSchema.parse(req.body);
+    const normalizedPhone = normalizePhone(phone);
+
+    if (!isValidE164(normalizedPhone)) {
+      res.status(400).json({ error: "invalid_phone", message: "Please provide a valid phone number in international format." });
+      return;
+    }
+
+    const pool = (req.app as { authPool?: Pool }).authPool;
+    if (!pool) {
+      res.status(503).json({ error: "authentication_not_available" });
+      return;
+    }
+
+    await cleanupExpiredPhoneOtps(pool);
+
+    const { token, expiresAt } = await createOtpTokenForPhone(pool, normalizedPhone, purpose);
+    const delivery = await sendOtpSms(normalizedPhone, token, purpose, 10);
+
+    if (!delivery.accepted && process.env.NODE_ENV === "production") {
+      res.status(503).json({ error: "sms_service_not_configured", message: "SMS service is not configured" });
+      return;
+    }
+
+    res.json({
+      requiresOtp: true,
+      phone: normalizedPhone,
+      expiresAt,
+      message: "A new code has been sent to your phone number.",
+    });
   } catch (err) {
     next(err);
   }

@@ -109,6 +109,42 @@ export interface AuthResendOtpResponse {
   message: string;
 }
 
+export interface AuthPhoneVerifyRequest {
+  phone: string;
+  purpose: "login" | "signup" | "password_reset" | "phone_add";
+}
+
+export interface AuthPhoneVerifyResponse {
+  requiresOtp: boolean;
+  phone: string;
+  expiresAt: string;
+  message: string;
+}
+
+export interface AuthPhoneVerifyOtpRequest {
+  phone: string;
+  otp: string;
+  purpose: "login" | "signup" | "password_reset" | "phone_add" | "phone_verify";
+}
+
+export interface AuthPhoneVerifyOtpResponse {
+  phoneVerified: boolean;
+  phone: string;
+  message: string;
+}
+
+export interface AuthPhoneResendRequest {
+  phone: string;
+  purpose: "login" | "signup" | "password_reset" | "phone_add";
+}
+
+export interface AuthPhoneResendResponse {
+  requiresOtp: boolean;
+  phone: string;
+  expiresAt: string;
+  message: string;
+}
+
 export interface AuthPasswordResetRequest {
   email: string;
 }
@@ -756,6 +792,21 @@ export const portalApi = {
       { method: "DELETE" },
       csrfToken
     ),
+  phoneVerifyRequest: (body: AuthPhoneVerifyRequest) =>
+    request<AuthPhoneVerifyResponse>("/v1/auth/phone/verify-request", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  phoneVerifyOtp: (body: AuthPhoneVerifyOtpRequest) =>
+    request<AuthPhoneVerifyOtpResponse>("/v1/auth/phone/verify-otp", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  phoneResend: (body: AuthPhoneResendRequest) =>
+    request<AuthPhoneResendResponse>("/v1/auth/phone/resend", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   startLogin: (provider: PortalAuthProvider, intent: PortalAuthIntent) => {
     window.location.assign(`/auth/oidc/${provider}/start?intent=${intent}`);
   }

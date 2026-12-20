@@ -872,3 +872,228 @@ export async function recordLoginHistory(
     ]
   );
 }
+
+/* ------------------------------------------------------------------ */
+/* Phone verification                                                 */
+/* ------------------------------------------------------------------ */
+
+export function hashPhone(phone: string): string {
+  return createHash("sha256").update(phone).digest("hex");
+}
+
+export interface PhoneCredentials {
+  id: string;
+  email: string | null;
+  phone: string | null;
+  phoneHash: string | null;
+  phoneVerified: boolean;
+  status: string;
+}
+
+export async function findCredentialsByPhone(
+  pool: Pool,
+  phone: string
+): Promise<PhoneCredentials | null> {
+  const normalizedPhone = phone.trim();
+  const result = await pool.query(
+    `SELECT id, email, phone, phone_hash, phone_verified, status
+     FROM portal_user_credentials
+     WHERE phone = $1`,
+    [normalizedPhone]
+  );
+  if (!result.rows[0]) return null;
+  const row = result.rows[0];
+  return {
+    id: row.id,
+    email: row.email,
+    phone: row.phone,
+    phoneHash: row.phone_hash,
+    phoneVerified: row.phone_verified,
+    status: row.status,
+  };
+}
+
+export async function addPhoneToCredentials(
+  pool: Pool,
+  userId: string,
+  phone: string
+): Promise<void> {
+  await pool.query(
+    `UPDATE portal_user_credentials
+     SET phone = $1, phone_hash = $2, updated_at = NOW()
+     WHERE id = $3`,
+    [phone, hashPhone(phone), userId]
+  );
+}
+
+export async function markPhoneVerified(
+  pool: Pool,
+  phone: string
+): Promise<void> {
+  await pool.query(
+    `UPDATE portal_user_credentials SET phone_verified = TRUE, updated_at = NOW() WHERE phone = $1`,
+    [phone]
+  );
+}
+
+interface PhoneVerificationTokenRow {
+  id: string;
+  phone: string;
+  token_hash: string;
+  purpose: string;
+  expires_at: Date;
+  used_at: Date | null;
+  attempts: number;
+  max_attempts: number;
+}
+
+export async function createPhoneVerificationToken(
+  pool: Pool,
+  phone: string,
+  purpose: "login" | "signup" | "password_reset" | "phone_add",
+  ttlMinutes: number = OTP_TTL_MINUTES
+): Promise<{ token: string; tokenHash: string; expiresAt: Date }> {
+  const token = generateOtpCode();
+  const tokenHash = hashOtpToken(token);
+  const id = randomUUID();
+  const normalizedPhone = phone.trim();
+  const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
+
+  await pool.query(
+    `INSERT INTO phone_verification_tokens (id, phone, phone_hash, token_hash, purpose, expires_at, attempts, max_attempts)
+     VALUES ($1, $2, $3, $4, $5, $6, 0, $7)`,
+    [id, normalizedPhone, hashPhone(normalizedPhone), tokenHash, purpose, expiresAt, MAX_LOGIN_ATTEMPTS]
+  );
+
+  return { token, tokenHash, expiresAt };
+}
+
+export async function consumePhoneVerificationToken(
+  pool: Pool,
+  phone: string,
+  token: string,
+  purpose: "login" | "signup" | "password_reset" | "phone_add"
+): Promise<{ phone: string } | null> {
+  const normalizedPhone = phone.trim();
+  const tokenHash = hashOtpToken(token);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const result = await client.query<PhoneVerificationTokenRow>(
+      `SELECT id, phone, token_hash, purpose, expires_at, used_at, attempts, max_attempts
+       FROM phone_verification_tokens
+       WHERE phone = $1 AND token_hash = $2 AND purpose = $3 AND used_at IS NULL AND expires_at > NOW()
+       FOR UPDATE`,
+      [normalizedPhone, tokenHash, purpose]
+    );
+
+    const row = result.rows[0];
+    if (!row) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    if (row.attempts >= row.max_attempts) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    await client.query(
+      `UPDATE phone_verification_tokens SET used_at = NOW(), attempts = attempts + 1 WHERE id = $1`,
+      [row.id]
+    );
+
+    await client.query("COMMIT");
+
+    return { phone: row.phone };
+  } catch (_err) {
+    await client.query("ROLLBACK");
+    throw _err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function cleanupExpiredPhoneVerificationTokens(pool: Pool): Promise<void> {
+  await pool.query(`DELETE FROM phone_verification_tokens WHERE expires_at <= NOW() OR used_at IS NOT NULL`);
+}
+
+/* ------------------------------------------------------------------ */
+/* OTP via phone (extends createOtpToken for phone)                   */
+/* ------------------------------------------------------------------ */
+
+export async function createOtpTokenForPhone(
+  pool: Pool,
+  phone: string,
+  purpose: "login" | "signup" | "password_reset" | "phone_verify" | "phone_add",
+  ttlMinutes: number = OTP_TTL_MINUTES
+): Promise<{ token: string; tokenHash: string; expiresAt: Date }> {
+  const token = generateOtpCode();
+  const tokenHash = hashOtpToken(token);
+  const id = randomUUID();
+  const normalizedPhone = phone.trim();
+  const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
+
+  await pool.query(
+    `INSERT INTO otp_tokens (id, phone, phone_hash, token_hash, purpose, expires_at, attempts, max_attempts)
+     VALUES ($1, $2, $3, $4, $5, $6, 0, $7)`,
+    [id, normalizedPhone, hashPhone(normalizedPhone), tokenHash, purpose, expiresAt, MAX_LOGIN_ATTEMPTS]
+  );
+
+  return { token, tokenHash, expiresAt };
+}
+
+export async function consumeOtpTokenForPhone(
+  pool: Pool,
+  phone: string,
+  token: string,
+  purpose: "login" | "signup" | "password_reset" | "phone_verify" | "phone_add"
+): Promise<{ phone: string } | null> {
+  const normalizedPhone = phone.trim();
+  const tokenHash = hashOtpToken(token);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const result = await client.query(
+      `SELECT id, phone, token_hash, purpose, expires_at, used_at, attempts, max_attempts
+       FROM otp_tokens
+       WHERE phone = $1 AND token_hash = $2 AND purpose = $3 AND used_at IS NULL AND expires_at > NOW()
+       FOR UPDATE`,
+      [normalizedPhone, tokenHash, purpose]
+    );
+
+    const row = result.rows[0];
+    if (!row) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    if (Number(row.attempts) >= Number(row.max_attempts)) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    await client.query(
+      `UPDATE otp_tokens SET used_at = NOW(), attempts = attempts + 1 WHERE id = $1`,
+      [row.id]
+    );
+
+    await client.query("COMMIT");
+
+    return { phone: row.phone };
+  } catch (_err) {
+    await client.query("ROLLBACK");
+    throw _err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function cleanupExpiredPhoneOtps(pool: Pool): Promise<void> {
+  await pool.query(`DELETE FROM otp_tokens WHERE phone IS NOT NULL AND (expires_at <= NOW() OR used_at IS NOT NULL)`);
+}
+

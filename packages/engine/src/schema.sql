@@ -984,6 +984,9 @@ CREATE TABLE IF NOT EXISTS portal_user_credentials (
   password_hash TEXT NOT NULL,
   password_salt TEXT NOT NULL,
   email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  phone TEXT,
+  phone_hash TEXT,
+  phone_verified BOOLEAN NOT NULL DEFAULT FALSE,
   status TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'deleted')) DEFAULT 'active',
   failed_login_attempts INTEGER NOT NULL DEFAULT 0,
   locked_until TIMESTAMPTZ,
@@ -993,6 +996,8 @@ CREATE TABLE IF NOT EXISTS portal_user_credentials (
 
 CREATE INDEX IF NOT EXISTS idx_portal_user_credentials_email ON portal_user_credentials(email);
 CREATE INDEX IF NOT EXISTS idx_portal_user_credentials_email_hash ON portal_user_credentials(email_hash);
+CREATE INDEX IF NOT EXISTS idx_portal_user_credentials_phone ON portal_user_credentials(phone);
+CREATE INDEX IF NOT EXISTS idx_portal_user_credentials_phone_hash ON portal_user_credentials(phone_hash);
 
 -- Email verification tokens
 CREATE TABLE IF NOT EXISTS email_verification_tokens (
@@ -1009,13 +1014,33 @@ CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_email ON email_verifica
 CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_token ON email_verification_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_email_verification_tokens_expires ON email_verification_tokens(expires_at);
 
+-- Phone verification tokens
+CREATE TABLE IF NOT EXISTS phone_verification_tokens (
+  id TEXT PRIMARY KEY,
+  phone TEXT NOT NULL,
+  phone_hash TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  purpose TEXT NOT NULL CHECK (purpose IN ('login', 'signup', 'password_reset', 'phone_add')),
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_phone_verification_tokens_phone ON phone_verification_tokens(phone);
+CREATE INDEX IF NOT EXISTS idx_phone_verification_tokens_token ON phone_verification_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_phone_verification_tokens_expires ON phone_verification_tokens(expires_at);
+
 -- OTP (one-time password) tokens for login and verification
 CREATE TABLE IF NOT EXISTS otp_tokens (
   id TEXT PRIMARY KEY,
-  email TEXT NOT NULL,
-  email_hash TEXT NOT NULL,
+  email TEXT,
+  email_hash TEXT,
+  phone TEXT,
+  phone_hash TEXT,
   token_hash TEXT NOT NULL UNIQUE,
-  purpose TEXT NOT NULL CHECK (purpose IN ('login', 'signup', 'password_reset', 'email_change')),
+  purpose TEXT NOT NULL CHECK (purpose IN ('login', 'signup', 'password_reset', 'email_change', 'phone_verify')),
   expires_at TIMESTAMPTZ NOT NULL,
   used_at TIMESTAMPTZ,
   attempts INTEGER NOT NULL DEFAULT 0,
@@ -1026,3 +1051,4 @@ CREATE TABLE IF NOT EXISTS otp_tokens (
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_email ON otp_tokens(email);
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_token ON otp_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_expires ON otp_tokens(expires_at);
+CREATE INDEX IF NOT EXISTS idx_otp_tokens_phone ON otp_tokens(phone);
