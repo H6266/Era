@@ -24,15 +24,20 @@
     "@tailwindcss/node": "^4.3.5",
     "@tailwindcss/oxide": "^4.3.5",
     "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/dom": "^10.4.2",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "data-urls": "^5.0.0",
+    "estree-walker": "^3.0.3",
     "jsdom": "^27.4.0",
+    "punycode": "^2.3.1",
     "rolldown": "^1.5.1",
     "tailwindcss": "^4.3.5",
     "vite": "^8.4.4",
-    "vitest": "^5.1.2"
+    "vitest": "^5.1.2",
+    "whatwg-mimetype": "^4.0.0"
   }
 }

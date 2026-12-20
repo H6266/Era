@@ -226,6 +226,28 @@ function publicWebhookDelivery(delivery: WebhookDelivery) {
   };
 }
 
+function webhookDeliveryRow(row: Record<string, unknown>): WebhookDelivery {
+  return {
+    id: String(row.id),
+    endpointId: String(row.endpoint_id),
+    eventType: String(row.event_type),
+    payload: row.payload,
+    signature: String(row.signature),
+    status: row.status as WebhookDelivery["status"],
+    attempts: Number(row.attempts),
+    sourceEventId: row.source_event_id == null ? undefined : String(row.source_event_id),
+    replayOfId: row.replay_of_id == null ? undefined : String(row.replay_of_id),
+    lastError: row.last_error == null ? undefined : String(row.last_error),
+    responseCode: row.response_code == null ? undefined : Number(row.response_code),
+    responseBody: row.response_body == null ? undefined : String(row.response_body),
+    scheduledAt: row.scheduled_at instanceof Date ? row.scheduled_at.toISOString() : String(row.scheduled_at),
+    deliveredAt: row.delivered_at == null ? undefined : (
+      row.delivered_at instanceof Date ? row.delivered_at.toISOString() : String(row.delivered_at)
+    ),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+  };
+}
+
 function publicSettlementBatch(batch: SettlementBatch) {
   const row = batch as SettlementBatch & Partial<{
     merchant_id: string;
@@ -923,18 +945,59 @@ router.post(
       apiError(res, "not_found", "Webhook endpoint not found", 404, req);
       return;
     }
-    if (!endpoint.active || !["failed", "dead"].includes(delivery.status)) {
+    if (!endpoint.active) {
       apiError(res, "delivery_not_replayable",
-        "Only failed deliveries for active endpoints can be replayed",
+        "Only deliveries for active endpoints can be replayed",
         409, req);
       return;
     }
-    const replay = await orchestrator.replayWebhookDelivery(delivery.id);
-    if (!replay) {
+    const existing = await authPool.query(
+      `SELECT * FROM webhook_deliveries WHERE replay_of_id = $1`,
+      [delivery.id]
+    );
+    if (existing.rows[0]) {
+      apiResponse(res, { delivery: publicWebhookDelivery(webhookDeliveryRow(existing.rows[0])) }, 202, req);
+      return;
+    }
+
+    const original = await authPool.query(
+      `SELECT wd.*
+       FROM webhook_deliveries wd
+       JOIN webhook_endpoints endpoint ON endpoint.id = wd.endpoint_id
+       WHERE wd.id = $1
+         AND endpoint.active = TRUE`,
+      [delivery.id]
+    );
+    if (!original.rows[0]) {
       apiError(res, "delivery_not_replayable", "Delivery could not be replayed", 409, req);
       return;
     }
-    apiResponse(res, { delivery: publicWebhookDelivery(replay) }, 202, req);
+    const row = original.rows[0];
+    const now = new Date().toISOString();
+    const replayId = randomUUID();
+    const inserted = await authPool.query(
+      `INSERT INTO webhook_deliveries
+         (id, endpoint_id, event_type, payload, signature, status, attempts,
+          source_event_id, replay_of_id, scheduled_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, 'pending', 0, NULL, $6, $7, $7)
+       ON CONFLICT (replay_of_id) WHERE replay_of_id IS NOT NULL DO NOTHING
+       RETURNING *`,
+      [replayId, row.endpoint_id, row.event_type, row.payload, row.signature, delivery.id, now]
+    );
+    const replayRow = inserted.rows[0] ?? existing.rows[0];
+    if (!replayRow) {
+      const afterInsert = await authPool.query(
+        `SELECT * FROM webhook_deliveries WHERE replay_of_id = $1`,
+        [delivery.id]
+      );
+      if (!afterInsert.rows[0]) {
+        apiError(res, "delivery_not_replayable", "Delivery could not be replayed", 409, req);
+        return;
+      }
+      apiResponse(res, { delivery: publicWebhookDelivery(webhookDeliveryRow(afterInsert.rows[0])) }, 202, req);
+      return;
+    }
+    apiResponse(res, { delivery: publicWebhookDelivery(webhookDeliveryRow(replayRow)) }, 202, req);
   })
 );
 

@@ -38,32 +38,73 @@ export type NavigationItem = {
   to: string;
   icon: LucideIcon;
   scope: ApiScope;
+  iconColor: string;
+  iconBg: string;
 };
 
+const iconTheme: Record<string, { color: string; bg: string }> = {
+  home: { color: "#15803d", bg: "#e7f5ee" },
+  accounts: { color: "#166534", bg: "#ecfdf5" },
+  transactions: { color: "#0d9488", bg: "#ccfbf1" },
+  "accept-payments": { color: "#15803d", bg: "#e7f5ee" },
+  refunds: { color: "#d97706", bg: "#fffbeb" },
+  "send-money": { color: "#2563eb", bg: "#eff6ff" },
+  transfers: { color: "#2563eb", bg: "#eff6ff" },
+  invoices: { color: "#7c3aed", bg: "#f5f3ff" },
+  international: { color: "#0891b2", bg: "#ecfeff" },
+  settlements: { color: "#7c3aed", bg: "#f5f3ff" },
+  customers: { color: "#0891b2", bg: "#ecfeff" },
+  reconciliation: { color: "#4f46e5", bg: "#eef2ff" },
+  disputes: { color: "#dc2626", bg: "#fef2f2" },
+  "financial-intelligence": { color: "#be185d", bg: "#fce7f3" },
+  "team-business": { color: "#1d4ed8", bg: "#dbeafe" },
+  integrations: { color: "#0ea5e9", bg: "#cffafe" },
+  "help-support": { color: "#0891b2", bg: "#ecfeff" },
+  webhooks: { color: "#0891b2", bg: "#ecfeff" },
+  "api-keys": { color: "#ca8a04", bg: "#fefce8" },
+  "developer-tools": { color: "#7c3aed", bg: "#f5f3ff" },
+  settings: { color: "#475569", bg: "#f1f5f9" },
+  "sign-in-activity": { color: "#db2777", bg: "#fce7f3" },
+  demo: { color: "#ea580c", bg: "#ffedd5" },
+  "request-access": { color: "#be123c", bg: "#fdf2f8" },
+};
+
+function NavIcon({ icon: Icon, isActive, color, bg }: { icon: LucideIcon; isActive: boolean; color: string; bg: string }) {
+  return (
+    <div
+      className={`nav-icon-badge ${isActive ? "nav-icon-active" : ""}`}
+      style={{ color, backgroundColor: bg }}
+      aria-hidden="true"
+    >
+      <Icon size={15} strokeWidth={2} />
+    </div>
+  );
+}
+
 export const primaryNavigation: NavigationItem[] = [
-  { label: "Home", to: "/", icon: LayoutDashboard, scope: "payments:read" },
-  { label: "Accounts", to: "/accounts", icon: Landmark, scope: "payments:read" },
-  { label: "Transactions", to: "/transactions", icon: Receipt, scope: "payments:read" },
-  { label: "Accept payments", to: "/accept-payments", icon: CreditCard, scope: "payments:read" },
-  { label: "Refunds", to: "/refunds", icon: Undo2, scope: "refunds:read" },
+  { label: "Home", to: "/", icon: LayoutDashboard, scope: "payments:read", iconColor: "#15803d", iconBg: "#e7f5ee" },
+  { label: "Accounts", to: "/accounts", icon: Landmark, scope: "payments:read", iconColor: "#166534", iconBg: "#ecfdf5" },
+  { label: "Transactions", to: "/transactions", icon: Receipt, scope: "payments:read", iconColor: "#0d9488", iconBg: "#ccfbf1" },
+  { label: "Accept payments", to: "/accept-payments", icon: CreditCard, scope: "payments:read", iconColor: "#15803d", iconBg: "#e7f5ee" },
+  { label: "Refunds", to: "/refunds", icon: Undo2, scope: "refunds:read", iconColor: "#d97706", iconBg: "#fffbeb" },
 ];
 
 export const moneyMovementNavigation: NavigationItem[] = [
-  { label: "Send money", to: "/send-money", icon: Banknote, scope: "transfers:write" },
-  { label: "Transfers", to: "/transfers", icon: ArrowLeftRight, scope: "transfers:read" },
-  { label: "Invoices", to: "/invoices", icon: ReceiptText, scope: "payments:read" },
-  { label: "International", to: "/international", icon: Globe2, scope: "payments:read" },
-  { label: "Settlements", to: "/settlements", icon: Coins, scope: "settlements:read" },
+  { label: "Send money", to: "/send-money", icon: Banknote, scope: "transfers:write", iconColor: "#2563eb", iconBg: "#eff6ff" },
+  { label: "Transfers", to: "/transfers", icon: ArrowLeftRight, scope: "transfers:read", iconColor: "#2563eb", iconBg: "#eff6ff" },
+  { label: "Invoices", to: "/invoices", icon: ReceiptText, scope: "payments:read", iconColor: "#7c3aed", iconBg: "#f5f3ff" },
+  { label: "International", to: "/international", icon: Globe2, scope: "payments:read", iconColor: "#0891b2", iconBg: "#ecfeff" },
+  { label: "Settlements", to: "/settlements", icon: Coins, scope: "settlements:read", iconColor: "#7c3aed", iconBg: "#f5f3ff" },
 ];
 
 export const operationsNavigation: NavigationItem[] = [
-  { label: "Customers", to: "/customers", icon: Users, scope: "payments:read" },
-  { label: "Reconciliation", to: "/reconciliation", icon: GitCompareArrows, scope: "reconciliation:read" },
-  { label: "Disputes", to: "/disputes", icon: ShieldAlert, scope: "chargebacks:write" },
-  { label: "Financial intelligence", to: "/financial-intelligence", icon: ChartNoAxesCombined, scope: "payments:read" },
-  { label: "Team & business", to: "/team", icon: BriefcaseBusiness, scope: "payments:read" },
-  { label: "Integrations", to: "/integrations", icon: PlugZap, scope: "payments:read" },
-  { label: "Help & support", to: "/support", icon: Headphones, scope: "payments:read" },
+  { label: "Customers", to: "/customers", icon: Users, scope: "payments:read", iconColor: "#0891b2", iconBg: "#ecfeff" },
+  { label: "Reconciliation", to: "/reconciliation", icon: GitCompareArrows, scope: "reconciliation:read", iconColor: "#4f46e5", iconBg: "#eef2ff" },
+  { label: "Disputes", to: "/disputes", icon: ShieldAlert, scope: "chargebacks:write", iconColor: "#dc2626", iconBg: "#fef2f2" },
+  { label: "Financial intelligence", to: "/financial-intelligence", icon: ChartNoAxesCombined, scope: "payments:read", iconColor: "#be185d", iconBg: "#fce7f3" },
+  { label: "Team & business", to: "/team", icon: BriefcaseBusiness, scope: "payments:read", iconColor: "#1d4ed8", iconBg: "#dbeafe" },
+  { label: "Integrations", to: "/integrations", icon: PlugZap, scope: "payments:read", iconColor: "#0ea5e9", iconBg: "#cffafe" },
+  { label: "Help & support", to: "/support", icon: Headphones, scope: "payments:read", iconColor: "#0891b2", iconBg: "#ecfeff" },
 ];
 
 export default function AppLayout(): ReactNode {
@@ -82,11 +123,11 @@ export default function AppLayout(): ReactNode {
     ...primaryNavigation,
     ...moneyMovementNavigation,
     ...operationsNavigation,
-    { label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope },
-    { label: "API keys", to: "/api-keys", icon: KeyRound, scope: "api_keys:read" as ApiScope },
-    { label: "Developer tools", to: "/developer", icon: TerminalSquare, scope: "api_keys:read" as ApiScope },
-    { label: "Settings", to: "/settings", icon: Settings, scope: "policies:read" as ApiScope },
-    { label: "Sign-in activity", to: "/security", icon: Fingerprint, scope: "payments:read" as ApiScope }
+    { label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope, iconColor: "#0891b2", iconBg: "#ecfeff" },
+    { label: "API keys", to: "/api-keys", icon: KeyRound, scope: "api_keys:read" as ApiScope, iconColor: "#ca8a04", iconBg: "#fefce8" },
+    { label: "Developer tools", to: "/developer", icon: TerminalSquare, scope: "api_keys:read" as ApiScope, iconColor: "#7c3aed", iconBg: "#f5f3ff" },
+    { label: "Settings", to: "/settings", icon: Settings, scope: "policies:read" as ApiScope, iconColor: "#475569", iconBg: "#f1f5f9" },
+    { label: "Sign-in activity", to: "/security", icon: Fingerprint, scope: "payments:read" as ApiScope, iconColor: "#db2777", iconBg: "#fce7f3" },
   ].find((item) => item.to === location.pathname)?.label ?? "Workspace";
 
   async function handleLogout() {
@@ -97,6 +138,23 @@ export default function AppLayout(): ReactNode {
     } catch (error) {
       setLogoutError(error instanceof Error ? error.message : "Sign-out failed");
     }
+  }
+
+  function renderNavItem(item: NavigationItem) {
+    const theme = iconTheme[item.to === "/" ? "home" : item.to.replace(/^\//, "").replace(/\//g, "-")] ?? { color: item.iconColor, bg: item.iconBg };
+    const isActive = location.pathname === item.to || (item.to === "/" && location.pathname === "/");
+    return (
+      <NavLink
+        key={item.to}
+        to={item.to}
+        end={item.to === "/"}
+        className={({ isActive: active }) => `nav-link ${active ? "nav-link-active" : ""}`}
+        onClick={() => setMobileOpen(false)}
+      >
+        <NavIcon icon={item.icon} isActive={isActive} color={theme.color} bg={theme.bg} />
+        <span>{item.label}</span>
+      </NavLink>
+    );
   }
 
   return (
@@ -155,61 +213,43 @@ export default function AppLayout(): ReactNode {
         </div>
         <nav className="main-nav" aria-label="Main navigation">
           <div className="nav-section-label">BUSINESS</div>
-          {primaryNavigation.filter((item) => session.scopes.includes(item.scope)).map(({ label, to, icon: Icon }) => (
-            <NavLink
-              key={to}
-              to={to}
-              end={to === "/"}
-              className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`}
-              onClick={() => setMobileOpen(false)}
-            >
-              <Icon size={17} strokeWidth={1.8} aria-hidden="true" />
-              <span>{label}</span>
-            </NavLink>
-          ))}
+          {primaryNavigation.filter((item) => session.scopes.includes(item.scope)).map(renderNavItem)}
           {moneyMovementNavigation.some((item) => session.scopes.includes(item.scope)) && <div className="nav-section-label nav-section-spaced">MONEY MOVEMENT</div>}
-          {moneyMovementNavigation.filter((item) => session.scopes.includes(item.scope)).map(({ label, to, icon: Icon }) => (
-            <NavLink key={to} to={to} className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-              <Icon size={17} strokeWidth={1.8} aria-hidden="true" /><span>{label}</span>
-            </NavLink>
-          ))}
+          {moneyMovementNavigation.filter((item) => session.scopes.includes(item.scope)).map(renderNavItem)}
           {operationsNavigation.some((item) => session.scopes.includes(item.scope)) && <div className="nav-section-label nav-section-spaced">OPERATIONS</div>}
-          {operationsNavigation.filter((item) => session.scopes.includes(item.scope)).map(({ label, to, icon: Icon }) => (
-            <NavLink key={to} to={to} className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-              <Icon size={17} strokeWidth={1.8} aria-hidden="true" /><span>{label}</span>
-            </NavLink>
-          ))}
+          {operationsNavigation.filter((item) => session.scopes.includes(item.scope)).map(renderNavItem)}
           {(canReadApiKeys || canReadWebhooks) && <div className="nav-section-label nav-section-spaced">DEVELOPERS</div>}
-          {canReadWebhooks && (
-            <NavLink to="/webhooks" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-              <Webhook size={17} strokeWidth={1.8} aria-hidden="true" /><span>Webhooks</span>
-            </NavLink>
-          )}
+          {canReadWebhooks && renderNavItem({ label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope, iconColor: "#0891b2", iconBg: "#ecfeff" })}
           {(canReadApiKeys || canReadWebhooks) && (
             <>
               <NavLink to="/developers" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-                <Code2 size={17} strokeWidth={1.8} aria-hidden="true" /><span>ERA Developers</span>
+                <NavIcon icon={Code2} isActive={location.pathname === "/developers"} color="#7c3aed" bg="#f5f3ff" />
+                <span>ERA Developers</span>
               </NavLink>
               <NavLink to="/developer" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-                <KeyRound size={17} strokeWidth={1.8} aria-hidden="true" /><span>Developer tools</span>
+                <NavIcon icon={KeyRound} isActive={location.pathname === "/developer"} color="#7c3aed" bg="#f5f3ff" />
+                <span>Developer tools</span>
               </NavLink>
             </>
           )}
           {canReadApiKeys && (
             <NavLink to="/api-keys" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-              <KeyRound size={17} strokeWidth={1.8} aria-hidden="true" /><span>API keys</span>
+              <NavIcon icon={KeyRound} isActive={location.pathname === "/api-keys"} color="#ca8a04" bg="#fefce8" />
+              <span>API keys</span>
             </NavLink>
           )}
         </nav>
         <div className="sidebar-bottom">
           <div className="nav-section-label">ACCOUNT</div>
           <NavLink to="/security" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-            <Fingerprint size={17} strokeWidth={1.8} aria-hidden="true" /><span>Sign-in activity</span>
+            <NavIcon icon={Fingerprint} isActive={location.pathname === "/security"} color="#db2777" bg="#fce7f3" />
+            <span>Sign-in activity</span>
           </NavLink>
           {canReadPolicies && (
             <>
               <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-                <Settings size={17} strokeWidth={1.8} aria-hidden="true" /><span>Settings</span>
+                <NavIcon icon={Settings} isActive={location.pathname === "/settings"} color="#475569" bg="#f1f5f9" />
+                <span>Settings</span>
               </NavLink>
             </>
           )}

@@ -197,7 +197,7 @@ export async function authenticate(req: Request, authPool: Pool): Promise<AuthCo
          AND ak.status = 'active'
          AND m.status = 'active'
          AND (ak.expires_at IS NULL OR ak.expires_at > NOW())
-         AND (ak.max_age_days IS NULL OR ak.created_at + (ak.max_age_days || 0) * INTERVAL '1 day' > NOW())
+         AND (ak.max_age_days IS NULL OR ak.created_at + (COALESCE(ak.max_age_days, 0) * INTERVAL '1 day') > NOW())
          AND ak.rotation_required = FALSE`,
       [keyHash]
     );

@@ -1700,26 +1700,42 @@ export class PostgresWebhookDeliveryRepository implements WebhookDeliveryReposit
     if (!this.available) return this.fallback.replay(id);
     try {
       const now = new Date().toISOString();
-      const inserted = await this.pool.query(
-        `INSERT INTO webhook_deliveries
-           (id, endpoint_id, event_type, payload, signature, status, attempts, source_event_id, replay_of_id, scheduled_at, created_at)
-         SELECT $2, original.endpoint_id, original.event_type, original.payload, original.signature,
-                'pending', 0, NULL, original.id, $3, $3
-         FROM webhook_deliveries AS original
-         JOIN webhook_endpoints AS endpoint
-           ON endpoint.id = original.endpoint_id AND endpoint.active = TRUE
-         WHERE original.id = $1 AND original.status IN ('failed', 'dead')
-         ON CONFLICT (replay_of_id) WHERE replay_of_id IS NOT NULL DO NOTHING
-         RETURNING *`,
-        [id, crypto.randomUUID(), now]
-      );
-      if (inserted.rows[0]) return this.rowToDelivery(inserted.rows[0]);
-
       const existing = await this.pool.query(
         `SELECT * FROM webhook_deliveries WHERE replay_of_id = $1`,
         [id]
       );
-      return existing.rows[0] ? this.rowToDelivery(existing.rows[0]) : null;
+      if (existing.rows[0]) return this.rowToDelivery(existing.rows[0]);
+
+      const original = await this.pool.query(
+        `SELECT wd.*
+         FROM webhook_deliveries wd
+         JOIN webhook_endpoints endpoint ON endpoint.id = wd.endpoint_id
+         WHERE wd.id = $1
+           AND wd.status IN ('failed', 'dead')
+           AND endpoint.active = TRUE`,
+        [id]
+      );
+      if (!original.rows[0]) return null;
+
+      const row = original.rows[0];
+      const replayId = crypto.randomUUID();
+      const inserted = await this.pool.query(
+        `INSERT INTO webhook_deliveries
+           (id, endpoint_id, event_type, payload, signature, status, attempts,
+            source_event_id, replay_of_id, scheduled_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, 'pending', 0, NULL, $6, $7, $7)
+         RETURNING *`,
+        [
+          replayId,
+          row.endpoint_id,
+          row.event_type,
+          row.payload,
+          row.signature,
+          id,
+          now,
+        ]
+      );
+      return inserted.rows[0] ? this.rowToDelivery(inserted.rows[0]) : null;
     } catch {
       this.available = false;
       return this.fallback.replay(id);

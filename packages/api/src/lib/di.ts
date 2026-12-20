@@ -177,7 +177,6 @@ function buildPlatform(): PlatformDeps {
           signature: `sha256=${createHmac("sha256", endpoint.secret).update(serializedPayload).digest("hex")}`,
           status: "pending",
           attempts: 0,
-          sourceEventId: crypto.randomUUID(),
           scheduledAt,
         })
       ));

@@ -23,7 +23,7 @@ const PROVIDER_ICONS: Record<PortalAuthProvider, React.ElementType> = {
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function SignupPage({ onLogin }: SignupPageProps) {
-  const [step, setStep] = useState<"email" | "provider" | "submitted">("email");
+  const [step, setStep] = useState<"email" | "provider" | "submitted">("provider");
   const [email, setEmail] = useState("");
   const [emailError, setEmailError] = useState("");
   const [providerError, setProviderError] = useState("");
@@ -112,6 +112,17 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
               Verify your email with an identity provider. An administrator must approve your
               merchant access before you can enter the portal.
             </p>
+            {authStatus.data?.configured === false && !authStatus.isPending && !authStatus.isError && (
+              <div className="auth-notice auth-notice-info" role="status">
+                <ShieldCheck size={16} aria-hidden="true" />
+                <span style={{ marginLeft: 8 }}>
+                  <strong>Secure sign-in is not available yet.</strong>
+                  <span style={{ display: "block", marginTop: 4 }}>
+                    Contact an ERA administrator to configure an identity provider.
+                  </span>
+                </span>
+              </div>
+            )}
             {providerError && (
               <div className="auth-notice auth-notice-error" role="alert">
                 {providerError}

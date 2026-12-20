@@ -153,6 +153,122 @@
 .era-state-label { position: absolute; bottom: 18px; font-size: 11px; }
 @keyframes era-pulse { 50% { opacity: .45; } }
 
+/* -------------------------------------------------------------- */
+/* Navigation icon logos & animations                             */
+/* -------------------------------------------------------------- */
+
+.nav-icon-badge {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  font-size: 15px;
+  transition: transform 180ms ease, box-shadow 180ms ease, filter 180ms ease;
+  will-change: transform;
+}
+
+.nav-icon-badge:hover {
+  transform: translateY(-2px) scale(1.08);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  filter: brightness(1.05);
+}
+
+.nav-icon-active {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.35);
+  animation: nav-icon-pulse 2s ease-in-out infinite;
+}
+
+@keyframes nav-icon-pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.12); opacity: 0.85; }
+}
+
+.nav-link {
+  min-height: 42px;
+  margin: 3px 4px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 8px;
+  color: #aab9c7;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  transition: all 200ms cubic-bezier(0.4, 0, 0.2, 1);
+  position: relative;
+  overflow: hidden;
+}
+
+.nav-link::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 8px;
+  background: linear-gradient(90deg, var(--era-emerald) 0%, transparent 100%);
+  opacity: 0;
+  transition: opacity 200ms ease;
+  z-index: 0;
+}
+
+.nav-link:hover {
+  color: #eff8f3;
+  background: #16324a;
+  transform: translateX(4px);
+}
+
+.nav-link:hover .nav-icon-badge {
+  transform: translateY(-2px) scale(1.1);
+  filter: brightness(1.1);
+}
+
+.nav-link-active {
+  color: #ffffff;
+  background: linear-gradient(135deg, #194a40 0%, #123a32 100%);
+  box-shadow: inset 3px 0 var(--era-emerald);
+  font-weight: 650;
+  z-index: 2;
+}
+
+.nav-link-active::before {
+  opacity: 0.15;
+}
+
+.nav-link-active .nav-icon-badge {
+  animation: nav-icon-pulse 2s ease-in-out infinite;
+}
+
+.nav-section-label {
+  padding: 0 10px 8px;
+  color: #7f94a8;
+  font-size: 8px;
+  font-weight: 750;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+}
+
+.nav-section-spaced {
+  padding-top: 22px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-icon-badge,
+  .nav-link,
+  .nav-link-active {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+  .nav-link:hover {
+    transform: none;
+  }
+  .nav-icon-badge:hover {
+    transform: none;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     scroll-behavior: auto !important;

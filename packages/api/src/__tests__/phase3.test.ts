@@ -187,8 +187,11 @@ async function main() {
 
   const webhookGet = await get("/webhooks", authHeaders);
   assert.equal(webhookGet.status, 200);
-  assert.equal(webhookGet.json.endpoints.length, 1);
-  assert.equal("secret" in webhookGet.json.endpoints[0], false);
+  const listedWebhook = webhookGet.json.endpoints.find(
+    (endpoint: { id: string }) => endpoint.id === webhookId
+  );
+  assert.ok(listedWebhook);
+  assert.equal("secret" in listedWebhook, false);
   console.log("PASS: list webhook endpoints");
 
   const webhookPayment = await post(

@@ -23,6 +23,12 @@ import {
 import { Pool, type PoolClient } from "pg";
 import { randomBytes, createHash, createHmac, timingSafeEqual, randomUUID } from "node:crypto";
 import { z, ZodError } from "zod";
+import {
+  IdempotencyInProgressError,
+  IdempotencyPayloadMismatchError,
+  NoProviderAvailableError,
+  ChargebackValidationError,
+} from "@era/engine";
 import { buildPlatform, type PlatformDeps } from "./lib/di.js";
 import {
   authenticate,
@@ -132,6 +138,13 @@ app.use((req, _res, next) => {
   }
   next();
 });
+app.use(express.json({
+  limit: "1mb",
+  verify: (req, _res, body) => {
+    (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(body);
+  },
+}));
+app.use(express.urlencoded({ extended: false, limit: "8kb" }));
 
 const deps: PlatformDeps = buildPlatform();
 const { authPool, rateLimitRedis, close: closeEngine } = deps;
@@ -149,6 +162,42 @@ app.use("/v1", v1Router);
 app.use("/v1", developerPlatformRouter);
 app.use("/v1", missingModulesRouter);
 app.use("/v1", securityRouter);
+
+// Backward-compatible root mount for existing portals and SDK clients.
+// New integrations should use the /v1 namespace.
+app.use("/", (req: Request, res: Response, next: NextFunction) => {
+  const sendJson = res.json.bind(res);
+  res.json = ((body: unknown) => {
+    if (
+      typeof body === "object" &&
+      body !== null &&
+      "data" in body &&
+      "meta" in body &&
+      "error" in body
+    ) {
+      const envelope = body as {
+        data?: unknown;
+        error?: null | { code?: string; message?: string; issues?: Record<string, string[]> };
+      };
+      if (envelope.error === null) {
+        return sendJson(envelope.data);
+      }
+      if (envelope.error) {
+        return sendJson({
+          error: envelope.error.code,
+          message: envelope.error.message,
+          ...(envelope.error.issues ? { issues: envelope.error.issues } : {}),
+        });
+      }
+    }
+    return sendJson(body);
+  }) as typeof res.json;
+  next();
+});
+app.use("/", v1Router);
+app.use("/", developerPlatformRouter);
+app.use("/", missingModulesRouter);
+app.use("/", securityRouter);
 
 const close = async () => {
   await Promise.all([closeEngine(), closeV1Engine(), closeDevEngine(), closeMissingModulesEngine(), platformAdmin.close()]);
@@ -1071,6 +1120,45 @@ app.get(
 /* ------------------------------------------------------------------ */
 
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof IdempotencyPayloadMismatchError) {
+    apiError(res, "idempotency_key_conflict",
+      "This idempotency key was already used with a different request",
+      409, _req);
+    recordApiError("idempotency_key_conflict", 409);
+    return;
+  }
+  if (err instanceof IdempotencyInProgressError) {
+    apiError(res, "request_in_progress",
+      "A request with this idempotency key is still being processed",
+      409, _req);
+    recordApiError("request_in_progress", 409);
+    return;
+  }
+  if (err instanceof NoProviderAvailableError) {
+    const code = err.reason === "unsupported"
+      ? "payment_method_unavailable"
+      : "provider_unavailable";
+    apiError(res, code, err.message, 503, _req);
+    recordApiError(code, 503);
+    return;
+  }
+  if (err instanceof ChargebackValidationError) {
+    apiError(res, "validation_error", err.message, 400, _req);
+    recordApiError("validation_error", 400);
+    return;
+  }
+  const validationMessages = [
+    "Partial refunds not allowed",
+    "exceeds maximum percentage",
+    "exceeds maximum amount",
+    "Refund window",
+    "exceeds 50%",
+  ];
+  if (validationMessages.some((message) => err.message.includes(message))) {
+    apiError(res, "validation_error", err.message, 400, _req);
+    recordApiError("validation_error", 400);
+    return;
+  }
   if (err instanceof ZodError) {
     apiError(res, "validation_error", "Request validation failed", 400, _req, err.flatten().fieldErrors);
     recordApiError("validation_error", 400);
