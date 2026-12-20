@@ -1,7 +1,14 @@
+import type {
+  AuthenticationResponseJSON,
+  PublicKeyCredentialCreationOptionsJSON,
+  PublicKeyCredentialRequestOptionsJSON,
+  RegistrationResponseJSON,
+} from "@simplewebauthn/browser";
+
 export interface MerchantMembership {
   merchantId: string;
   merchantName: string;
-  role: "owner" | "admin" | "developer" | "finance" | "viewer";
+  role: "owner" | "admin" | "developer" | "finance" | "viewer" | "operator" | "auditor";
 }
 
 export interface PortalSession {
@@ -9,6 +16,7 @@ export interface PortalSession {
     email: string;
     displayName: string;
   };
+  onboardingRequired?: boolean;
   memberships: MerchantMembership[];
   selectedMerchantId: string;
   scopes: ApiScope[];
@@ -22,6 +30,7 @@ export interface PortalAuthStatus {
   providers: {
     google: boolean;
     apple: boolean;
+    microsoft: boolean;
     custom: boolean;
   };
   missingConfiguration: {
@@ -35,17 +44,33 @@ export type PortalAuthProvider = keyof PortalAuthStatus["providers"];
 export type PortalAuthIntent = "login" | "signup";
 
 export interface PortalAuthActivityEvent {
-  provider: PortalAuthProvider;
-  event: "login_started" | "login_succeeded" | "login_denied" | "signup_requested" | "logout";
+  provider: PortalAuthProvider | "password";
+  event:
+    | "login_started"
+    | "login_succeeded"
+    | "login_denied"
+    | "signup_requested"
+    | "logout"
+    | "identity_linked"
+    | "identity_unlinked";
   outcome: "started" | "success" | "denied" | "pending";
   reason_code: string | null;
   request_id: string;
   created_at: string;
 }
 
+export interface PortalIdentity {
+  provider: PortalAuthProvider | "password" | "other";
+  linkedAt: string;
+}
+
 export interface AuthRegisterRequest {
+  fullName: string;
   email: string;
+  countryCode: string;
   password: string;
+  acceptedTerms: true;
+  acceptedPrivacy: true;
 }
 
 export interface AuthRegisterResponse {
@@ -67,6 +92,20 @@ export interface AuthLoginResponse {
   message: string;
 }
 
+export interface PortalOnboardingBusiness {
+  legalName: string;
+  tradingName?: string | null;
+  country: string;
+  businessType: "registered_company" | "sole_proprietor" | "freelancer" | "partnership" | "other";
+  industry?: string | null;
+  kybStatus: string;
+  createdAt?: string;
+}
+
+export interface PortalOnboardingBusinessResponse {
+  business: PortalOnboardingBusiness | null;
+}
+
 export interface AuthVerifyOtpRequest {
   email: string;
   otp: string;
@@ -74,8 +113,10 @@ export interface AuthVerifyOtpRequest {
 }
 
 export interface AuthVerifyOtpResponse {
+  requiresMfa?: boolean;
   emailVerified?: boolean;
   sessionCreated?: boolean;
+  onboardingRequired?: boolean;
   user?: {
     id: string;
     email: string;
@@ -84,6 +125,13 @@ export interface AuthVerifyOtpResponse {
   memberships?: MerchantMembership[];
   hasMembership?: boolean;
   selectedMerchantId?: string;
+  message: string;
+}
+
+export interface AuthMfaLoginChallengeResponse {
+  sessionCreated: boolean;
+  onboardingRequired?: boolean;
+  selectedMerchantId?: string | null;
   message: string;
 }
 
@@ -170,6 +218,8 @@ export interface AuthSessionRecord {
   createdAt: string;
   lastSeenAt: string;
   isCurrent: boolean;
+  ipAddress: string | null;
+  userAgent: string | null;
 }
 
 export interface AuthSessionsResponse {
@@ -205,10 +255,14 @@ export interface AuthMfaTotpEnrollResponse {
 export interface AuthMfaTotpVerifyRequest {
   methodId: string;
   code: string;
-  secret: string;
 }
 
 export interface AuthMfaTotpVerifyResponse {
+  message: string;
+}
+
+export interface AuthMfaRecoveryCodesResponse {
+  codes: string[];
   message: string;
 }
 
@@ -602,9 +656,33 @@ async function request<T>(
 
 export const portalApi = {
   getAuthStatus: () => request<PortalAuthStatus>("/auth/oidc/status"),
+  getIdentities: async () =>
+    (await request<{ identities: PortalIdentity[] }>("/auth/identities")).identities,
+  startIdentityLink: (provider: Exclude<PortalAuthProvider, "custom">, csrfToken: string) =>
+    request<{ authorizationUrl: string }>(
+      `/auth/oidc/${encodeURIComponent(provider)}/link`,
+      { method: "POST" },
+      csrfToken
+    ),
+  unlinkIdentity: (provider: Exclude<PortalAuthProvider, "custom">, csrfToken: string) =>
+    request<void>(
+      `/auth/oidc/${encodeURIComponent(provider)}/link`,
+      { method: "DELETE" },
+      csrfToken
+    ),
   getAuthActivity: async () =>
     (await request<{ events: PortalAuthActivityEvent[] }>("/auth/activity")).events,
   getSession: () => request<PortalSession>("/auth/session"),
+  getOnboardingBusiness: () =>
+    request<PortalOnboardingBusinessResponse>("/v1/auth/onboarding/business"),
+  submitOnboardingBusiness: (
+    body: Omit<PortalOnboardingBusiness, "kybStatus" | "createdAt">,
+    csrfToken: string
+  ) => request<PortalOnboardingBusinessResponse & { access: "onboarding_only"; message: string }>(
+    "/v1/auth/onboarding/business",
+    { method: "POST", body: JSON.stringify(body) },
+    csrfToken
+  ),
   initiatePayment: (
     body: {
       idempotencyKey: string;
@@ -861,8 +939,12 @@ export const portalApi = {
       body: JSON.stringify(body),
     }),
   getSessions: () => request<AuthSessionsResponse>("/v1/auth/sessions"),
-  revokeSession: (csrfToken: string) =>
-    request<void>("/v1/auth/sessions/revoke", { method: "POST" }, csrfToken),
+  revokeSession: (sessionId: string, csrfToken: string) =>
+    request<void>(
+      `/v1/auth/sessions/${encodeURIComponent(sessionId)}/revoke`,
+      { method: "POST" },
+      csrfToken
+    ),
   revokeAllSessions: (csrfToken: string) =>
     request<void>("/v1/auth/sessions/revoke-all", { method: "POST" }, csrfToken),
   getMfaMethods: () => request<AuthMfaMethodsResponse>("/v1/auth/mfa/methods"),
@@ -876,10 +958,44 @@ export const portalApi = {
       method: "POST",
       body: JSON.stringify(body),
     }, csrfToken),
-  removeMfaMethod: (methodId: string, csrfToken: string) =>
+  createMfaRecoveryCodes: (code: string, csrfToken: string) =>
+    request<AuthMfaRecoveryCodesResponse>("/v1/auth/mfa/recovery-codes", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }, csrfToken),
+  getWebAuthnRegistrationOptions: (csrfToken: string) =>
+    request<PublicKeyCredentialCreationOptionsJSON>("/v1/auth/mfa/webauthn/registration/options", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }, csrfToken),
+  verifyWebAuthnRegistration: (
+    name: string,
+    response: RegistrationResponseJSON,
+    csrfToken: string
+  ) => request<{ methodId: string; isPrimary: boolean; verified: boolean; message: string }>(
+    "/v1/auth/mfa/webauthn/registration/verify",
+    { method: "POST", body: JSON.stringify({ name, response }) },
+    csrfToken
+  ),
+  getWebAuthnLoginOptions: () =>
+    request<PublicKeyCredentialRequestOptionsJSON>("/v1/auth/mfa/webauthn/login/options", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  verifyWebAuthnLogin: (response: AuthenticationResponseJSON) =>
+    request<AuthMfaLoginChallengeResponse>("/v1/auth/mfa/webauthn/login/verify", {
+      method: "POST",
+      body: JSON.stringify({ response }),
+    }),
+  verifyMfaLoginChallenge: (code: string) =>
+    request<AuthMfaLoginChallengeResponse>("/v1/auth/mfa/login-challenge", {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }),
+  removeMfaMethod: (methodId: string, code: string | undefined, csrfToken: string) =>
     request<AuthMfaRemoveMethodResponse>(
       `/v1/auth/mfa/methods/${encodeURIComponent(methodId)}`,
-      { method: "DELETE" },
+      { method: "DELETE", body: JSON.stringify(code ? { code } : {}) },
       csrfToken
     ),
   phoneVerifyRequest: (body: AuthPhoneVerifyRequest) =>

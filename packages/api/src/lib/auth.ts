@@ -25,7 +25,8 @@ export interface AuthContext {
   userId?: string;
   sessionId?: string;
   sessionToken?: string;
-  authProvider?: "google" | "apple" | "custom" | "password";
+  sessionCreatedAt?: Date;
+  authProvider?: "google" | "apple" | "microsoft" | "custom" | "password";
   portalUser?: {
     email: string;
     displayName: string;
@@ -39,11 +40,89 @@ export interface PortalSettings {
   sessionSecret: string;
 }
 
-export type OidcProvider = "google" | "apple" | "custom" | "password";
+export type OidcProvider = "google" | "apple" | "microsoft" | "custom" | "password";
 export type OidcIntent = "login" | "signup";
 
 export const PORTAL_SESSION_COOKIE = "era_portal_session";
 export const PORTAL_SESSION_DURATION_SECONDS = 8 * 60 * 60;
+export const PORTAL_ONBOARDING_SESSION_COOKIE = "era_portal_onboarding_session";
+export const PORTAL_ONBOARDING_SESSION_DURATION_SECONDS = 2 * 60 * 60;
+export const PORTAL_MFA_CHALLENGE_COOKIE = "era_portal_mfa_challenge";
+
+export interface PortalOnboardingSession {
+  userId: string;
+  email: string;
+  displayName: string;
+  sessionToken: string;
+}
+
+export async function createPortalOnboardingSession(
+  authPool: Pool,
+  userId: string,
+  res: Response
+): Promise<string> {
+  const settings = getPortalSettings();
+  if (!settings) throw new Error("Portal session not configured");
+
+  const sessionToken = randomBytes(32).toString("base64url");
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT id FROM portal_users WHERE id = $1 FOR UPDATE`, [userId]);
+    await client.query(`DELETE FROM portal_onboarding_sessions WHERE user_id = $1`, [userId]);
+    await client.query(
+      `INSERT INTO portal_onboarding_sessions (id, token_hash, user_id, expires_at)
+       VALUES ($1, $2, $3, NOW() + INTERVAL '2 hours')`,
+      [randomUUID(), hashApiKey(sessionToken), userId]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  setAuthCookie(
+    res,
+    PORTAL_ONBOARDING_SESSION_COOKIE,
+    sessionToken,
+    PORTAL_ONBOARDING_SESSION_DURATION_SECONDS
+  );
+  return sessionToken;
+}
+
+export async function authenticatePortalOnboardingSession(
+  req: Request,
+  authPool: Pool
+): Promise<PortalOnboardingSession | null> {
+  const settings = getPortalSettings();
+  const token = getCookieValue(req, PORTAL_ONBOARDING_SESSION_COOKIE);
+  if (!settings || !token || !/^[A-Za-z0-9_-]{40,}$/.test(token)) return null;
+
+  const result = await authPool.query(
+    `SELECT s.user_id, u.email, u.display_name
+     FROM portal_onboarding_sessions s
+     JOIN portal_users u ON u.id = s.user_id AND u.status = 'active'
+     JOIN portal_user_credentials c
+       ON c.email = u.email AND c.email_verified = TRUE AND c.status = 'active'
+     WHERE s.token_hash = $1 AND s.expires_at > NOW()
+       AND NOT EXISTS (
+         SELECT 1
+         FROM merchant_portal_memberships mp
+         JOIN merchants m ON m.id = mp.merchant_id AND m.status = 'active'
+         WHERE mp.user_id = u.id AND mp.status = 'active'
+       )`,
+    [hashApiKey(token)]
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  return {
+    userId: row.user_id,
+    email: row.email,
+    displayName: row.display_name,
+    sessionToken: token,
+  };
+}
 
 export function getPortalSettings(): PortalSettings | null {
   const sessionSecret = process.env.ERA_SESSION_SECRET;
@@ -138,7 +217,17 @@ export async function insertPortalAuthEvent(
     userId?: string | null;
     email?: string;
     provider: OidcProvider;
-    event: "login_started" | "login_succeeded" | "login_denied" | "signup_requested" | "logout";
+    event:
+      | "login_started"
+      | "login_succeeded"
+      | "login_denied"
+      | "signup_requested"
+      | "logout"
+      | "identity_linked"
+      | "identity_unlinked"
+      | "mfa_enrolled"
+      | "mfa_method_removed"
+      | "recovery_codes_generated";
     outcome: "started" | "success" | "denied" | "pending";
     reasonCode?: string | null;
     requestId: string;
@@ -248,6 +337,7 @@ export async function authenticatePortalSession(
 
   const result = await authPool.query(
     `SELECT s.id AS session_id, s.user_id, s.selected_merchant_id, s.auth_provider,
+            s.created_at AS session_created_at,
             u.email, u.display_name, mp.role
      FROM merchant_portal_sessions s
      JOIN portal_users u ON u.id = s.user_id AND u.status = 'active'
@@ -261,9 +351,21 @@ export async function authenticatePortalSession(
   );
   const row = result.rows[0];
   if (!row) return null;
+  await authPool.query(
+    `UPDATE merchant_portal_sessions
+     SET last_seen_at = NOW()
+     WHERE id = $1 AND last_seen_at < NOW() - INTERVAL '1 minute'`,
+    [row.session_id]
+  );
   const role = PortalRoleSchema.parse(row.role);
   const authProvider = row.auth_provider as OidcProvider;
-  if (authProvider !== "google" && authProvider !== "apple" && authProvider !== "custom" && authProvider !== "password") {
+  if (
+    authProvider !== "google" &&
+    authProvider !== "apple" &&
+    authProvider !== "microsoft" &&
+    authProvider !== "custom" &&
+    authProvider !== "password"
+  ) {
     throw new Error("Portal session contains an unsupported authentication provider");
   }
   return {
@@ -271,6 +373,7 @@ export async function authenticatePortalSession(
     userId: row.user_id,
     sessionId: row.session_id,
     sessionToken: token,
+    sessionCreatedAt: row.session_created_at,
     authProvider,
     authType: "portal_session",
     scopes: PORTAL_ROLE_SCOPES[role],

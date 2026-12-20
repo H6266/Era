@@ -48,11 +48,15 @@ import {
   portalCsrfToken,
   PORTAL_SESSION_COOKIE,
   PORTAL_SESSION_DURATION_SECONDS,
+  PORTAL_ONBOARDING_SESSION_COOKIE,
+  PORTAL_MFA_CHALLENGE_COOKIE,
+  authenticatePortalOnboardingSession,
   type AuthContext,
   type OidcProvider,
   type OidcIntent,
   type PortalSettings,
 } from "./lib/auth.js";
+import { hashOtpToken } from "./lib/auth-password.js";
 import { apiError, apiResponse, type ErrorCode, type ApiMeta } from "./middleware/api-response.js";
 import { router as v1Router, closeEngine as closeV1Engine } from "./routes/v1.js";
 import { router as developerPlatformRouter, closeEngine as closeDevEngine } from "./routes/developer-platform.js";
@@ -69,11 +73,17 @@ import {
 } from "./lib/observability.js";
 import { createPlatformAdminRouter } from "./platform-admin.js";
 
-type OidcProviderLiteral = "google" | "apple" | "custom";
+type OidcProviderLiteral = "google" | "apple" | "microsoft" | "custom";
 
 const OIDC_PROVIDER_ENVIRONMENT_VARIABLES: Record<OidcProviderLiteral, readonly string[]> = {
   google: ["ERA_GOOGLE_CLIENT_ID", "ERA_GOOGLE_CLIENT_SECRET", "ERA_GOOGLE_REDIRECT_URI"],
   apple: ["ERA_APPLE_CLIENT_ID", "ERA_APPLE_CLIENT_SECRET", "ERA_APPLE_REDIRECT_URI"],
+  microsoft: [
+    "ERA_MICROSOFT_CLIENT_ID",
+    "ERA_MICROSOFT_CLIENT_SECRET",
+    "ERA_MICROSOFT_REDIRECT_URI",
+    "ERA_MICROSOFT_TENANT_ID",
+  ],
   custom: [
     "ERA_OIDC_ISSUER",
     "ERA_OIDC_CLIENT_ID",
@@ -166,7 +176,7 @@ app.use("/v1", v1Router);
 app.use("/v1", developerPlatformRouter);
 app.use("/v1", missingModulesRouter);
 app.use("/v1", securityRouter);
-app.use("/v1", authRouter);
+app.use("/v1/auth", authRouter);
 app.use("/v1", businessRouter);
 
 // Backward-compatible root mount for existing portals and SDK clients.
@@ -204,7 +214,7 @@ app.use("/", v1Router);
 app.use("/", developerPlatformRouter);
 app.use("/", missingModulesRouter);
 app.use("/", securityRouter);
-app.use("/", authRouter);
+app.use("/auth", authRouter);
 app.use("/", businessRouter);
 
 const close = async () => {
@@ -217,7 +227,9 @@ const close = async () => {
 /* ------------------------------------------------------------------ */
 
 function parseOidcProvider(value: string): OidcProviderLiteral | null {
-  return value === "google" || value === "apple" || value === "custom" ? value : null;
+  return value === "google" || value === "apple" || value === "microsoft" || value === "custom"
+    ? value
+    : null;
 }
 
 function getOidcCallbackQuery(req: Request): URLSearchParams {
@@ -245,6 +257,13 @@ function getOidcProviderSettings(
           clientSecret: process.env.ERA_APPLE_CLIENT_SECRET,
           redirectUri: process.env.ERA_APPLE_REDIRECT_URI,
         }
+      : provider === "microsoft"
+        ? {
+            issuer: `https://login.microsoftonline.com/${process.env.ERA_MICROSOFT_TENANT_ID ?? ""}/v2.0`,
+            clientId: process.env.ERA_MICROSOFT_CLIENT_ID,
+            clientSecret: process.env.ERA_MICROSOFT_CLIENT_SECRET,
+            redirectUri: process.env.ERA_MICROSOFT_REDIRECT_URI,
+          }
       : {
           issuer: process.env.ERA_OIDC_ISSUER,
           clientId: process.env.ERA_OIDC_CLIENT_ID,
@@ -265,6 +284,14 @@ function getOidcProviderSettings(
   const expectedPath = provider === "custom"
     ? "/auth/oidc/callback"
     : `/auth/oidc/${provider}/callback`;
+  if (
+    provider === "microsoft" &&
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      process.env.ERA_MICROSOFT_TENANT_ID ?? ""
+    )
+  ) {
+    throw new Error("ERA_MICROSOFT_TENANT_ID must be a tenant GUID for single-tenant sign-in");
+  }
   const localRedirect = process.env.NODE_ENV !== "production" &&
     ["localhost", "127.0.0.1", "::1"].includes(redirectUri.hostname) &&
     ["localhost", "127.0.0.1", "::1"].includes(new URL(portalSettings.portalOrigin).hostname);
@@ -454,7 +481,7 @@ async function completeOidcLogin(provider: OidcProviderLiteral, req: Request, re
   const stateResult = await authPool.query(
     `DELETE FROM portal_oidc_requests
      WHERE state_hash = $1 AND provider = $2 AND expires_at > NOW()
-     RETURNING nonce, pkce_verifier, intent`,
+     RETURNING nonce, pkce_verifier, intent, link_user_id`,
     [hashApiKey(state), provider]
   );
   const oidcRequest = stateResult.rows[0];
@@ -525,21 +552,87 @@ async function completeOidcLogin(provider: OidcProviderLiteral, req: Request, re
   }
 
   const claimEmail = claims && typeof claims.email === "string" ? claims.email : undefined;
-  if (!claims || typeof claims.sub !== "string" || claims.email_verified !== true) {
+  if (!claims || typeof claims.sub !== "string") {
     await recordPortalAuthEvent(authPool, portalSettings, {
       email: claimEmail,
       provider,
       event: "login_denied",
       outcome: "denied",
-      reasonCode: "verified_email_required",
+      reasonCode: "identity_subject_required",
       requestId: typeof req.id === "string" ? req.id : "unknown",
     });
-    res.redirect(303, "/login?error=verified_email_required");
+    res.redirect(303, "/login?error=sign_in_failed");
+    return;
+  }
+  const subject = claims.sub;
+
+  if (oidcRequest.intent === "link") {
+    const linkUserId = oidcRequest.link_user_id as string | undefined;
+    const activeSession = await authenticatePortalSession(req, authPool);
+    if (!linkUserId || activeSession?.userId !== linkUserId) {
+      res.redirect(303, "/security?identity=link_failed");
+      return;
+    }
+    const client = await authPool.connect();
+    try {
+      await client.query("BEGIN");
+      const owner = await client.query(
+        `SELECT user_id FROM portal_user_identities WHERE issuer = $1 AND subject = $2 FOR UPDATE`,
+        [settings.issuer.href, subject]
+      );
+      if (owner.rows[0] && owner.rows[0].user_id !== linkUserId) {
+        await client.query("ROLLBACK");
+        res.redirect(303, "/security?identity=already_linked");
+        return;
+      }
+      const user = await client.query(
+        `SELECT id FROM portal_users WHERE id = $1 AND status = 'active' FOR UPDATE`,
+        [linkUserId]
+      );
+      if (!user.rows[0]) {
+        await client.query("ROLLBACK");
+        res.redirect(303, "/security?identity=link_failed");
+        return;
+      }
+      await client.query(
+        `INSERT INTO portal_user_identities (id, user_id, provider, issuer, subject)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (issuer, subject) DO NOTHING`,
+        [randomUUID(), linkUserId, provider, settings.issuer.href, subject]
+      );
+      await insertPortalAuthEvent(client, portalSettings, {
+        userId: linkUserId,
+        provider,
+        event: "identity_linked",
+        outcome: "success",
+        reasonCode: provider,
+        requestId: typeof req.id === "string" ? req.id : "unknown",
+      });
+      await client.query("COMMIT");
+      res.redirect(303, "/security?identity=linked");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
     return;
   }
 
-  const emailResult = z.string().trim().email().max(320).safeParse(claimEmail);
-  if (!emailResult.success) {
+  const emailResult = claims.email_verified === true
+    ? z.string().trim().email().max(320).safeParse(claimEmail)
+    : null;
+  const linkedIdentity = await authPool.query(
+    `SELECT u.email, u.display_name
+     FROM portal_user_identities i
+     JOIN portal_users u ON u.id = i.user_id AND u.status = 'active'
+     WHERE i.issuer = $1 AND i.subject = $2`,
+    [settings.issuer.href, subject]
+  );
+  const email = emailResult?.success
+    ? emailResult.data.toLowerCase()
+    : linkedIdentity.rows[0]?.email;
+  if (!email) {
     await recordPortalAuthEvent(authPool, portalSettings, {
       email: claimEmail,
       provider,
@@ -551,10 +644,9 @@ async function completeOidcLogin(provider: OidcProviderLiteral, req: Request, re
     res.redirect(303, "/login?error=verified_email_required");
     return;
   }
-  const email = emailResult.data.toLowerCase();
-  const displayName = claims && typeof claims.name === "string" && claims.name.trim()
+  const displayName = emailResult?.success && claims && typeof claims.name === "string" && claims.name.trim()
     ? claims.name.trim().slice(0, 200)
-    : email.split("@")[0];
+    : linkedIdentity.rows[0]?.display_name ?? email.split("@")[0];
 
   const client = await authPool.connect();
   let sessionToken: string | undefined;
@@ -615,7 +707,7 @@ async function completeOidcLogin(provider: OidcProviderLiteral, req: Request, re
        JOIN portal_users u ON u.id = i.user_id
        WHERE i.issuer = $1 AND i.subject = $2
        FOR UPDATE OF u`,
-      [settings.issuer.href, claims.sub]
+      [settings.issuer.href, subject]
     );
     let user = identityResult.rows[0] as { id: string; status: string } | undefined;
     if (user && invitation.rows[0].user_id && invitation.rows[0].user_id !== user.id) {
@@ -648,7 +740,7 @@ async function completeOidcLogin(provider: OidcProviderLiteral, req: Request, re
            display_name = EXCLUDED.display_name,
            updated_at = NOW()
          RETURNING id, status`,
-        [randomUUID(), settings.issuer.href, claims.sub, email, displayName]
+        [randomUUID(), settings.issuer.href, subject, email, displayName]
       );
       user = userResult.rows[0];
     }
@@ -676,14 +768,14 @@ async function completeOidcLogin(provider: OidcProviderLiteral, req: Request, re
       [user.id, email, displayName]
     );
     await client.query(
-      `INSERT INTO portal_user_identities (id, user_id, issuer, subject)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO portal_user_identities (id, user_id, provider, issuer, subject)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (issuer, subject) DO NOTHING`,
-      [randomUUID(), user.id, settings.issuer.href, claims.sub]
+      [randomUUID(), user.id, provider, settings.issuer.href, subject]
     );
     const identityOwner = await client.query(
       `SELECT user_id FROM portal_user_identities WHERE issuer = $1 AND subject = $2`,
-      [settings.issuer.href, claims.sub]
+      [settings.issuer.href, subject]
     );
     if (identityOwner.rows[0]?.user_id !== user.id) {
       await insertPortalAuthEvent(client, portalSettings, {
@@ -725,17 +817,55 @@ async function completeOidcLogin(provider: OidcProviderLiteral, req: Request, re
       return;
     }
 
+    const activeMfaMethod = await client.query(
+      `SELECT 1 FROM portal_mfa_methods
+       WHERE user_id = $1 AND is_verified = TRUE
+         AND (
+           (method_type = 'totp' AND secret_ciphertext IS NOT NULL) OR
+           (method_type = 'webauthn' AND credential_id IS NOT NULL AND public_key IS NOT NULL)
+         )
+       LIMIT 1`,
+      [user.id]
+    );
+    if (activeMfaMethod.rows[0]) {
+      const challengeToken = randomBytes(32).toString("base64url");
+      await client.query(
+        `DELETE FROM portal_mfa_challenges WHERE expires_at <= NOW()`
+      );
+      await client.query(
+        `INSERT INTO portal_mfa_challenges
+           (id, token_hash, user_id, selected_merchant_id, auth_provider, expires_at)
+         VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '5 minutes')`,
+        [randomUUID(), hashOtpToken(challengeToken), user.id, membership.merchant_id, provider]
+      );
+      await insertPortalAuthEvent(client, portalSettings, {
+        userId: user.id,
+        email,
+        provider,
+        event: "login_started",
+        outcome: "pending",
+        reasonCode: "mfa_required",
+        requestId: typeof req.id === "string" ? req.id : "unknown",
+      });
+      await client.query("COMMIT");
+      setAuthCookie(res, PORTAL_MFA_CHALLENGE_COOKIE, challengeToken, 5 * 60);
+      res.redirect(303, "/mfa-challenge");
+      return;
+    }
+
     sessionToken = randomBytes(32).toString("base64url");
     await client.query(
       `INSERT INTO merchant_portal_sessions
-         (id, token_hash, user_id, selected_merchant_id, auth_provider, expires_at)
-       VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '8 hours')`,
+         (id, token_hash, user_id, selected_merchant_id, auth_provider, expires_at, ip_address, user_agent)
+       VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '8 hours', $6, $7)`,
       [
         randomUUID(),
         hashApiKey(sessionToken),
         user.id,
         membership.merchant_id,
         provider,
+        req.ip,
+        req.get("user-agent")?.slice(0, 512) ?? null,
       ]
     );
     await client.query(
@@ -797,6 +927,7 @@ function getOidcProviderStatus() {
   const providers: Record<OidcProviderLiteral, boolean> = {
     google: false,
     apple: false,
+    microsoft: false,
     custom: false,
   };
   if (portalSettings) {
@@ -901,6 +1032,163 @@ app.get("/auth/oidc/:provider/callback", async (req: Request, res: Response) => 
   await completeOidcLogin(provider, req, res);
 });
 
+app.get("/auth/identities", async (req: Request, res: Response) => {
+  const context = await authenticatePortalSession(req, authPool);
+  if (!context?.userId) {
+    res.status(401).json({ error: "unauthorized" });
+    return;
+  }
+  const result = await authPool.query(
+    `SELECT provider, MIN(created_at) AS linked_at
+     FROM portal_user_identities
+     WHERE user_id = $1
+     GROUP BY provider
+     ORDER BY MIN(created_at)`,
+    [context.userId]
+  );
+  const identities = result.rows.map((row) => ({ provider: row.provider, linkedAt: row.linked_at }));
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ identities });
+});
+
+app.post("/auth/oidc/:provider/link", async (req: Request, res: Response) => {
+  const provider = parseOidcProvider(req.params.provider);
+  const context = await authenticatePortalSession(req, authPool);
+  const portalSettings = getPortalSettings();
+  if (!provider || provider === "custom") {
+    res.status(404).json({ error: "provider_not_found" });
+    return;
+  }
+  if (!context?.userId || !context.sessionToken || !context.sessionCreatedAt || !portalSettings) {
+    res.status(401).json({ error: "unauthorized" });
+    return;
+  }
+  if (Date.now() - new Date(context.sessionCreatedAt).getTime() > 5 * 60 * 1000) {
+    res.status(403).json({ error: "step_up_verification_required" });
+    return;
+  }
+  if (!validPortalCsrf(req, context.sessionToken, portalSettings)) {
+    res.status(403).json({ error: "csrf_validation_failed" });
+    return;
+  }
+  const settings = getOidcProviderSettings(provider, portalSettings);
+  if (!settings) {
+    res.status(503).json({ error: "authentication_not_configured" });
+    return;
+  }
+  const configuration = await getOidcConfiguration(settings);
+  const state = randomState();
+  const nonce = randomNonce();
+  const verifier = randomPKCECodeVerifier();
+  const challenge = await calculatePKCECodeChallenge(verifier);
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`DELETE FROM portal_oidc_requests WHERE expires_at <= NOW()`);
+    await client.query(
+      `INSERT INTO portal_oidc_requests
+         (state_hash, nonce, pkce_verifier, provider, intent, link_user_id, expires_at)
+       VALUES ($1, $2, $3, $4, 'link', $5, NOW() + INTERVAL '5 minutes')`,
+      [hashApiKey(state), nonce, verifier, provider, context.userId]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+  setAuthCookie(res, getOidcStateCookie(provider), state, 5 * 60, provider === "apple" ? "none" : "lax");
+  const authorizationUrl = buildAuthorizationUrl(configuration, {
+    redirect_uri: settings.redirectUri.href,
+    response_type: "code",
+    scope: provider === "apple" ? "openid email name" : "openid email profile",
+    ...(provider === "apple" ? { response_mode: "form_post" } : {}),
+    state,
+    nonce,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    ...(provider === "google" ? { prompt: "select_account" } : {}),
+  });
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ authorizationUrl: authorizationUrl.href });
+});
+
+app.delete("/auth/oidc/:provider/link", async (req: Request, res: Response) => {
+  const provider = parseOidcProvider(req.params.provider);
+  const context = await authenticatePortalSession(req, authPool);
+  const portalSettings = getPortalSettings();
+  if (!provider || provider === "custom") {
+    res.status(404).json({ error: "provider_not_found" });
+    return;
+  }
+  if (!context?.userId || !context.sessionToken || !context.sessionCreatedAt || !portalSettings) {
+    res.status(401).json({ error: "unauthorized" });
+    return;
+  }
+  if (Date.now() - new Date(context.sessionCreatedAt).getTime() > 5 * 60 * 1000) {
+    res.status(403).json({ error: "step_up_verification_required" });
+    return;
+  }
+  if (!validPortalCsrf(req, context.sessionToken, portalSettings)) {
+    res.status(403).json({ error: "csrf_validation_failed" });
+    return;
+  }
+  const settings = getOidcProviderSettings(provider, portalSettings);
+  if (!settings) {
+    res.status(503).json({ error: "authentication_not_configured" });
+    return;
+  }
+  const client = await authPool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT id FROM portal_users WHERE id = $1 FOR UPDATE`, [context.userId]);
+    const identityCount = await client.query(
+      `SELECT COUNT(*)::int AS count
+       FROM portal_user_identities WHERE user_id = $1`,
+      [context.userId]
+    );
+    const passwordMethod = await client.query(
+      `SELECT 1 FROM portal_user_credentials
+       WHERE email = (SELECT email FROM portal_users WHERE id = $1)
+         AND status = 'active' AND email_verified = TRUE
+       LIMIT 1`,
+      [context.userId]
+    );
+    if (Number(identityCount.rows[0]?.count ?? 0) + (passwordMethod.rows[0] ? 1 : 0) <= 1) {
+      await client.query("ROLLBACK");
+      res.status(409).json({ error: "recovery_method_required" });
+      return;
+    }
+    const deleted = await client.query(
+      `DELETE FROM portal_user_identities
+       WHERE user_id = $1 AND provider = $2
+       RETURNING id`,
+      [context.userId, provider]
+    );
+    if (!deleted.rows[0]) {
+      await client.query("ROLLBACK");
+      res.status(404).json({ error: "identity_not_found" });
+      return;
+    }
+    await insertPortalAuthEvent(client, portalSettings, {
+      userId: context.userId,
+      provider,
+      event: "identity_unlinked",
+      outcome: "success",
+      reasonCode: provider,
+      requestId: typeof req.id === "string" ? req.id : "unknown",
+    });
+    await client.query("COMMIT");
+    res.status(204).send();
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+});
+
 app.post("/auth/oidc/apple/callback", async (req: Request, res: Response) => {
   await completeOidcLogin("apple", req, res);
 });
@@ -934,6 +1222,23 @@ app.get("/auth/session", async (req: Request, res: Response) => {
   res.setHeader("Cache-Control", "no-store");
   const context = await authenticatePortalSession(req, authPool);
   const settings = getPortalSettings();
+  if (!context && settings) {
+    const onboarding = await authenticatePortalOnboardingSession(req, authPool);
+    if (onboarding) {
+      res.json({
+        user: { email: onboarding.email, displayName: onboarding.displayName },
+        memberships: [],
+        selectedMerchantId: "",
+        scopes: [],
+        csrfToken: portalCsrfToken(onboarding.sessionToken, settings.sessionSecret),
+        environment: process.env.ERA_ENVIRONMENT === "sandbox" || process.env.ERA_ENVIRONMENT === "live"
+          ? process.env.ERA_ENVIRONMENT
+          : "unknown",
+        onboardingRequired: true,
+      });
+      return;
+    }
+  }
   if (
     !settings ||
     !context ||
@@ -943,6 +1248,7 @@ app.get("/auth/session", async (req: Request, res: Response) => {
     !context.portalUser
   ) {
     clearAuthCookie(res, PORTAL_SESSION_COOKIE);
+    clearAuthCookie(res, PORTAL_ONBOARDING_SESSION_COOKIE);
     res.status(401).json({ error: "unauthorized" });
     return;
   }
@@ -1023,7 +1329,23 @@ app.post("/auth/logout", async (req: Request, res: Response) => {
   res.setHeader("Cache-Control", "no-store");
   const context = await authenticatePortalSession(req, authPool);
   if (!context) {
+    const onboarding = await authenticatePortalOnboardingSession(req, authPool);
+    const settings = getPortalSettings();
+    if (onboarding && settings) {
+      if (!validPortalCsrf(req, onboarding.sessionToken, settings)) {
+        res.status(403).json({ error: "csrf_validation_failed" });
+        return;
+      }
+      await authPool.query(
+        `DELETE FROM portal_onboarding_sessions WHERE token_hash = $1`,
+        [hashApiKey(onboarding.sessionToken)]
+      );
+      clearAuthCookie(res, PORTAL_ONBOARDING_SESSION_COOKIE);
+      res.status(204).send();
+      return;
+    }
     clearAuthCookie(res, PORTAL_SESSION_COOKIE);
+    clearAuthCookie(res, PORTAL_ONBOARDING_SESSION_COOKIE);
     res.status(204).send();
     return;
   }

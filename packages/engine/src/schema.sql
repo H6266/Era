@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS portal_users (
 CREATE TABLE IF NOT EXISTS portal_user_identities (
   id UUID PRIMARY KEY,
   user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL DEFAULT 'custom'
+    CHECK (provider IN ('google', 'apple', 'microsoft', 'custom', 'password')),
   issuer TEXT NOT NULL,
   subject TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -35,6 +37,27 @@ SELECT gen_random_uuid(), id, issuer, subject
 FROM portal_users
 ON CONFLICT (issuer, subject) DO NOTHING;
 
+ALTER TABLE portal_user_identities
+  ADD COLUMN IF NOT EXISTS provider TEXT;
+UPDATE portal_user_identities
+SET provider = CASE
+  WHEN issuer = 'https://accounts.google.com' THEN 'google'
+  WHEN issuer = 'https://appleid.apple.com' THEN 'apple'
+  WHEN issuer LIKE 'https://login.microsoftonline.com/%/v2.0' THEN 'microsoft'
+  WHEN issuer = 'era' THEN 'password'
+  ELSE 'custom'
+END
+WHERE provider IS NULL OR provider = 'custom';
+ALTER TABLE portal_user_identities
+  ALTER COLUMN provider SET DEFAULT 'custom';
+ALTER TABLE portal_user_identities
+  ALTER COLUMN provider SET NOT NULL;
+ALTER TABLE portal_user_identities
+  DROP CONSTRAINT IF EXISTS portal_user_identities_provider_check;
+ALTER TABLE portal_user_identities
+  ADD CONSTRAINT portal_user_identities_provider_check
+  CHECK (provider IN ('google', 'apple', 'microsoft', 'custom', 'password'));
+
 CREATE INDEX IF NOT EXISTS idx_portal_user_identities_user
   ON portal_user_identities (user_id);
 
@@ -43,7 +66,7 @@ CREATE TABLE IF NOT EXISTS merchant_portal_memberships (
   user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
   merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   invited_email TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'developer', 'finance', 'viewer')),
+  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'developer', 'finance', 'viewer', 'operator', 'auditor')),
   status TEXT NOT NULL CHECK (status IN ('active', 'suspended')) DEFAULT 'active',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (merchant_id, invited_email)
@@ -60,17 +83,47 @@ CREATE TABLE IF NOT EXISTS merchant_portal_sessions (
   user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
   selected_merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   auth_provider TEXT NOT NULL DEFAULT 'custom'
-    CHECK (auth_provider IN ('google', 'apple', 'custom', 'password')),
+    CHECK (auth_provider IN ('google', 'apple', 'microsoft', 'custom', 'password')),
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ip_address INET,
+  user_agent TEXT
 );
 
 ALTER TABLE merchant_portal_sessions
   ADD COLUMN IF NOT EXISTS auth_provider TEXT NOT NULL DEFAULT 'custom';
 
+ALTER TABLE merchant_portal_sessions
+  DROP CONSTRAINT IF EXISTS merchant_portal_sessions_auth_provider_check;
+ALTER TABLE merchant_portal_sessions
+  ADD CONSTRAINT merchant_portal_sessions_auth_provider_check
+  CHECK (auth_provider IN ('google', 'apple', 'microsoft', 'custom', 'password'));
+ALTER TABLE merchant_portal_sessions
+  ADD COLUMN IF NOT EXISTS ip_address INET;
+ALTER TABLE merchant_portal_sessions
+  ADD COLUMN IF NOT EXISTS user_agent TEXT;
+
+ALTER TABLE merchant_portal_memberships
+  DROP CONSTRAINT IF EXISTS merchant_portal_memberships_role_check;
+ALTER TABLE merchant_portal_memberships
+  ADD CONSTRAINT merchant_portal_memberships_role_check
+  CHECK (role IN ('owner', 'admin', 'developer', 'finance', 'viewer', 'operator', 'auditor'));
+
 CREATE INDEX IF NOT EXISTS idx_portal_sessions_expiry
   ON merchant_portal_sessions (expires_at);
+
+-- Short-lived, restricted sessions for verified users completing onboarding.
+CREATE TABLE IF NOT EXISTS portal_onboarding_sessions (
+  id UUID PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_onboarding_sessions_user_expiry
+  ON portal_onboarding_sessions (user_id, expires_at);
 
 CREATE TABLE IF NOT EXISTS merchant_portal_audit_events (
   id UUID PRIMARY KEY,
@@ -89,9 +142,10 @@ CREATE TABLE IF NOT EXISTS portal_oidc_requests (
   nonce TEXT NOT NULL,
   pkce_verifier TEXT NOT NULL,
   provider TEXT NOT NULL DEFAULT 'custom'
-    CHECK (provider IN ('google', 'apple', 'custom')),
+    CHECK (provider IN ('google', 'apple', 'microsoft', 'custom')),
   intent TEXT NOT NULL DEFAULT 'login'
-    CHECK (intent IN ('login', 'signup')),
+    CHECK (intent IN ('login', 'signup', 'link')),
+  link_user_id UUID REFERENCES portal_users(id) ON DELETE CASCADE,
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -100,6 +154,18 @@ ALTER TABLE portal_oidc_requests
   ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'custom';
 ALTER TABLE portal_oidc_requests
   ADD COLUMN IF NOT EXISTS intent TEXT NOT NULL DEFAULT 'login';
+ALTER TABLE portal_oidc_requests
+  ADD COLUMN IF NOT EXISTS link_user_id UUID REFERENCES portal_users(id) ON DELETE CASCADE;
+ALTER TABLE portal_oidc_requests
+  DROP CONSTRAINT IF EXISTS portal_oidc_requests_provider_check;
+ALTER TABLE portal_oidc_requests
+  ADD CONSTRAINT portal_oidc_requests_provider_check
+  CHECK (provider IN ('google', 'apple', 'microsoft', 'custom'));
+ALTER TABLE portal_oidc_requests
+  DROP CONSTRAINT IF EXISTS portal_oidc_requests_intent_check;
+ALTER TABLE portal_oidc_requests
+  ADD CONSTRAINT portal_oidc_requests_intent_check
+  CHECK (intent IN ('login', 'signup', 'link'));
 
 CREATE INDEX IF NOT EXISTS idx_portal_oidc_requests_expiry
   ON portal_oidc_requests (expires_at);
@@ -124,7 +190,7 @@ CREATE TABLE IF NOT EXISTS portal_auth_events (
   id UUID PRIMARY KEY,
   user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
   email_hash TEXT,
-  provider TEXT NOT NULL CHECK (provider IN ('google', 'apple', 'custom', 'password')),
+  provider TEXT NOT NULL CHECK (provider IN ('google', 'apple', 'microsoft', 'custom', 'password')),
   event TEXT NOT NULL CHECK (event IN (
     'login_started', 'login_succeeded', 'login_denied', 'signup_requested', 'logout'
   )),
@@ -133,6 +199,21 @@ CREATE TABLE IF NOT EXISTS portal_auth_events (
   request_id TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE portal_auth_events
+  DROP CONSTRAINT IF EXISTS portal_auth_events_provider_check;
+ALTER TABLE portal_auth_events
+  ADD CONSTRAINT portal_auth_events_provider_check
+  CHECK (provider IN ('google', 'apple', 'microsoft', 'custom', 'password'));
+ALTER TABLE portal_auth_events
+  DROP CONSTRAINT IF EXISTS portal_auth_events_event_check;
+ALTER TABLE portal_auth_events
+  ADD CONSTRAINT portal_auth_events_event_check
+  CHECK (event IN (
+    'login_started', 'login_succeeded', 'login_denied', 'signup_requested', 'logout',
+    'identity_linked', 'identity_unlinked', 'mfa_enrolled', 'mfa_method_removed',
+    'recovery_codes_generated'
+  ));
 
 CREATE INDEX IF NOT EXISTS idx_portal_auth_events_user_created
   ON portal_auth_events (user_id, created_at DESC);
@@ -151,8 +232,8 @@ CREATE TABLE IF NOT EXISTS portal_recovery_tokens (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_portal_recovery_tokens_active
-  ON portal_recovery_tokens (user_id) WHERE used_at IS NULL AND expires_at > NOW();
+CREATE INDEX IF NOT EXISTS idx_portal_recovery_tokens_active
+  ON portal_recovery_tokens (user_id, expires_at) WHERE used_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_portal_recovery_tokens_token
   ON portal_recovery_tokens (token_hash);
 CREATE INDEX IF NOT EXISTS idx_portal_recovery_tokens_expires
@@ -165,14 +246,33 @@ CREATE TABLE IF NOT EXISTS portal_mfa_methods (
   method_type TEXT NOT NULL CHECK (method_type IN ('totp', 'webauthn', 'sms')),
   name TEXT NOT NULL,
   secret_hash TEXT,
+  secret_ciphertext TEXT,
   credential_id TEXT,
   public_key TEXT,
+  credential_counter BIGINT NOT NULL DEFAULT 0,
+  credential_transports JSONB NOT NULL DEFAULT '[]'::jsonb,
+  credential_device_type TEXT,
+  credential_backed_up BOOLEAN NOT NULL DEFAULT FALSE,
   is_verified BOOLEAN NOT NULL DEFAULT FALSE,
   is_primary BOOLEAN NOT NULL DEFAULT FALSE,
   last_used_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE portal_mfa_methods
+  ADD COLUMN IF NOT EXISTS secret_ciphertext TEXT;
+ALTER TABLE portal_mfa_methods
+  ADD COLUMN IF NOT EXISTS credential_counter BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE portal_mfa_methods
+  ADD COLUMN IF NOT EXISTS credential_transports JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE portal_mfa_methods
+  ADD COLUMN IF NOT EXISTS credential_device_type TEXT;
+ALTER TABLE portal_mfa_methods
+  ADD COLUMN IF NOT EXISTS credential_backed_up BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_portal_mfa_credential_id
+  ON portal_mfa_methods (credential_id) WHERE credential_id IS NOT NULL;
+DELETE FROM portal_mfa_methods
+WHERE method_type = 'totp' AND secret_ciphertext IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_portal_mfa_methods_user
   ON portal_mfa_methods (user_id, is_verified);
@@ -213,6 +313,38 @@ CREATE INDEX IF NOT EXISTS idx_portal_login_history_email_created
   ON portal_login_history (email, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_portal_login_history_created
   ON portal_login_history (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS portal_mfa_challenges (
+  id UUID PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  selected_merchant_id TEXT REFERENCES merchants(id) ON DELETE CASCADE,
+  auth_provider TEXT NOT NULL CHECK (auth_provider IN ('google', 'apple', 'microsoft', 'custom', 'password')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  webauthn_challenge TEXT,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE portal_mfa_challenges
+  ADD COLUMN IF NOT EXISTS webauthn_challenge TEXT;
+ALTER TABLE portal_mfa_challenges
+  DROP CONSTRAINT IF EXISTS portal_mfa_challenges_auth_provider_check;
+ALTER TABLE portal_mfa_challenges
+  ADD CONSTRAINT portal_mfa_challenges_auth_provider_check
+  CHECK (auth_provider IN ('google', 'apple', 'microsoft', 'custom', 'password'));
+CREATE INDEX IF NOT EXISTS idx_portal_mfa_challenges_expiry
+  ON portal_mfa_challenges (expires_at);
+
+CREATE TABLE IF NOT EXISTS portal_webauthn_registration_challenges (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  session_id UUID NOT NULL REFERENCES merchant_portal_sessions(id) ON DELETE CASCADE,
+  challenge TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_portal_webauthn_registration_challenges_expiry
+  ON portal_webauthn_registration_challenges (expires_at);
 
 CREATE TABLE IF NOT EXISTS platform_admin_oidc_requests (
   state_hash TEXT PRIMARY KEY,
@@ -983,6 +1115,12 @@ CREATE TABLE IF NOT EXISTS portal_user_credentials (
   email_hash TEXT NOT NULL,
   password_hash TEXT NOT NULL,
   password_salt TEXT NOT NULL,
+  display_name TEXT,
+  country_code CHAR(2),
+  terms_accepted_at TIMESTAMPTZ,
+  terms_policy_version TEXT,
+  privacy_accepted_at TIMESTAMPTZ,
+  privacy_policy_version TEXT,
   email_verified BOOLEAN NOT NULL DEFAULT FALSE,
   phone TEXT,
   phone_hash TEXT,
@@ -993,6 +1131,14 @@ CREATE TABLE IF NOT EXISTS portal_user_credentials (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE portal_user_credentials
+  ADD COLUMN IF NOT EXISTS display_name TEXT,
+  ADD COLUMN IF NOT EXISTS country_code CHAR(2),
+  ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS terms_policy_version TEXT,
+  ADD COLUMN IF NOT EXISTS privacy_accepted_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS privacy_policy_version TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_portal_user_credentials_email ON portal_user_credentials(email);
 CREATE INDEX IF NOT EXISTS idx_portal_user_credentials_email_hash ON portal_user_credentials(email_hash);
@@ -1028,6 +1174,12 @@ CREATE TABLE IF NOT EXISTS phone_verification_tokens (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE phone_verification_tokens
+  DROP CONSTRAINT IF EXISTS phone_verification_tokens_purpose_check;
+ALTER TABLE phone_verification_tokens
+  ADD CONSTRAINT phone_verification_tokens_purpose_check
+  CHECK (purpose IN ('login', 'signup', 'password_reset', 'phone_add'));
+
 CREATE INDEX IF NOT EXISTS idx_phone_verification_tokens_phone ON phone_verification_tokens(phone);
 CREATE INDEX IF NOT EXISTS idx_phone_verification_tokens_token ON phone_verification_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_phone_verification_tokens_expires ON phone_verification_tokens(expires_at);
@@ -1048,10 +1200,28 @@ CREATE TABLE IF NOT EXISTS otp_tokens (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE otp_tokens
+  DROP CONSTRAINT IF EXISTS otp_tokens_purpose_check;
+ALTER TABLE otp_tokens
+  ADD CONSTRAINT otp_tokens_purpose_check
+  CHECK (purpose IN ('login', 'signup', 'password_reset', 'email_change', 'phone_verify', 'phone_add'));
+
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_email ON otp_tokens(email);
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_token ON otp_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_expires ON otp_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_phone ON otp_tokens(phone);
+
+CREATE TABLE IF NOT EXISTS portal_auth_rate_limits (
+  bucket_hash TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  window_started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  request_count INTEGER NOT NULL DEFAULT 0,
+  last_requested_at TIMESTAMPTZ,
+  PRIMARY KEY (bucket_hash, purpose)
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_auth_rate_limits_window
+  ON portal_auth_rate_limits (window_started_at);
 
 -- Business profiles — extended merchant information for KYB/onboarding
 CREATE TABLE IF NOT EXISTS business_profiles (

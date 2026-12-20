@@ -328,7 +328,7 @@ router.get("/businesses/kyb/documents", requirePoolAuth, async (req: Request, re
 
 const InvitationCreateSchema = z.object({
   invitedEmail: z.string().trim().email().max(320),
-  role: z.enum(["owner", "admin", "developer", "finance", "viewer"]),
+  role: z.enum(["owner", "admin", "developer", "finance", "viewer", "operator", "auditor"]),
 });
 
 router.post("/businesses/invitations", requirePoolAuth, async (req: Request, res: Response, next: NextFunction): Promise<void> => {

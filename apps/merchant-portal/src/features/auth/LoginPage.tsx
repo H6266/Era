@@ -1,24 +1,25 @@
 import { useState } from "react";
-import { Mail, Lock, ShieldCheck, ArrowRight } from "lucide-react";
+import { Mail, Lock, ShieldCheck, ArrowRight, Building2 } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { portalApi, type PortalAuthProvider, type PortalAuthStatus } from "../../api";
 import "../../features/auth/auth.css";
+import { getPublicAuthLinks } from "./auth-links";
 
 interface LoginPageProps {
   onSignup: () => void;
 }
 
-const PROVIDER_LABELS: Record<PortalAuthProvider, string> = {
+const PROVIDER_LABELS: Record<Exclude<PortalAuthProvider, "custom">, string> = {
   google: "Google",
   apple: "Apple",
-  custom: "Continue with secure sign-in",
+  microsoft: "Microsoft",
 };
 
-const PROVIDER_ICONS: Record<PortalAuthProvider, React.ElementType> = {
+const PROVIDER_ICONS: Record<Exclude<PortalAuthProvider, "custom">, React.ElementType> = {
   google: Mail,
   apple: Lock,
-  custom: ShieldCheck,
+  microsoft: Building2,
 };
 
 const SIGN_IN_MESSAGES: Record<string, string> = {
@@ -43,6 +44,7 @@ const SIGN_IN_MESSAGES: Record<string, string> = {
 export default function LoginPage({ onSignup }: LoginPageProps) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -55,8 +57,9 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
   });
 
   const configuredProviders = Object.entries(authStatus.data?.providers ?? {}).filter(
-    ([, configured]) => configured === true
-  ) as [PortalAuthProvider, boolean][];
+    ([provider, configured]) => provider !== "custom" && configured === true
+  ) as [Exclude<PortalAuthProvider, "custom">, boolean][];
+  const publicLinks = getPublicAuthLinks();
 
   const signInError = new URLSearchParams(
     typeof window !== "undefined" ? window.location.search : ""
@@ -143,12 +146,20 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
             <Lock className="auth-field-icon" aria-hidden="true" />
             <input
               id="login-password"
-              type="password"
+              type={showPassword ? "text" : "password"}
               autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="••••••••"
             />
+            <button
+              className="auth-password-toggle"
+              type="button"
+              onClick={() => setShowPassword((visible) => !visible)}
+              aria-label={showPassword ? "Hide password" : "Show password"}
+            >
+              {showPassword ? "Hide" : "Show"}
+            </button>
           </div>
           <button
             type="submit"
@@ -167,31 +178,33 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
             )}
           </button>
           <p className="auth-footer">
-            <a href="#" className="auth-link" onClick={(e) => e.preventDefault()}>
+            <Link to="/forgot-password" className="auth-link">
               Forgot password?
-            </a>
+            </Link>
           </p>
         </form>
 
-        <div className="auth-divider">
-          <span>Or continue with</span>
-        </div>
+        {(configuredProviders.length > 0 || authStatus.data?.providers.custom === true) && (
+          <>
+            <div className="auth-divider">
+              <span>Or continue with</span>
+            </div>
 
-        <div className="auth-provider-list">
-          {configuredProviders.map(([provider]) => {
-            const Icon = PROVIDER_ICONS[provider];
-            return (
-              <button
-                key={provider}
-                type="button"
-                className="auth-provider"
-                onClick={() => handleProviderSelect(provider)}
-              >
-                <Icon className="auth-provider-icon" aria-hidden="true" />
-                {`Sign in with ${PROVIDER_LABELS[provider]}`}
-              </button>
-            );
-          })}
+            <div className="auth-provider-list">
+              {configuredProviders.map(([provider]) => {
+                const Icon = PROVIDER_ICONS[provider];
+                return (
+                  <button
+                    key={provider}
+                    type="button"
+                    className="auth-provider"
+                    onClick={() => handleProviderSelect(provider)}
+                  >
+                    <Icon className="auth-provider-icon" aria-hidden="true" />
+                    {`Sign in with ${PROVIDER_LABELS[provider]}`}
+                  </button>
+                );
+              })}
           {authStatus.data?.providers.custom === true && (
             <button
               type="button"
@@ -199,10 +212,12 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
               onClick={() => handleProviderSelect("custom")}
             >
               <ShieldCheck className="auth-provider-icon" aria-hidden="true" />
-              {PROVIDER_LABELS.custom}
+              Continue with secure sign-in
             </button>
           )}
-        </div>
+            </div>
+          </>
+        )}
 
         {authStatus.data?.configured === false && !authStatus.isPending && !authStatus.isError && (
           <div className="auth-notice auth-notice-info" role="status">
@@ -213,6 +228,11 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
                 Contact an ERA administrator to configure an identity provider.
               </span>
             </span>
+          </div>
+        )}
+        {authStatus.isError && (
+          <div className="auth-notice auth-notice-info" role="status">
+            Identity provider availability could not be checked. Email sign-in remains available.
           </div>
         )}
 
@@ -236,6 +256,19 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
               </Link>
             </div>
           </div>
+        )}
+        {(publicLinks.termsUrl || publicLinks.privacyUrl || publicLinks.supportUrl) && (
+          <nav className="auth-utility-links" aria-label="Legal and support">
+            {publicLinks.termsUrl && (
+              <a href={publicLinks.termsUrl} target="_blank" rel="noreferrer">Terms of Service</a>
+            )}
+            {publicLinks.privacyUrl && (
+              <a href={publicLinks.privacyUrl} target="_blank" rel="noreferrer">Privacy Policy</a>
+            )}
+            {publicLinks.supportUrl && (
+              <a href={publicLinks.supportUrl} target="_blank" rel="noreferrer">Help and support</a>
+            )}
+          </nav>
         )}
       </div>
     </main>

@@ -127,7 +127,15 @@ export const ApiKeyCreateSchema = z.object({
   { message: "expiresAt must be in the future", path: ["expiresAt"] }
 );
 
-export const PortalRoleSchema = z.enum(["owner", "admin", "developer", "finance", "viewer"]);
+export const PortalRoleSchema = z.enum([
+  "owner",
+  "admin",
+  "developer",
+  "finance",
+  "viewer",
+  "operator",
+  "auditor",
+]);
 export type PortalRole = z.infer<typeof PortalRoleSchema>;
 
 export const API_SCOPES = [
@@ -178,5 +186,12 @@ export const PORTAL_ROLE_SCOPES: Record<PortalRole, ApiScope[]> = {
   ],
   viewer: [
     "payments:read", "refunds:read", "webhooks:read", "reconciliation:read", "settlements:read",
+  ],
+  operator: [
+    "payments:read", "payments:write", "refunds:read", "webhooks:read",
+  ],
+  auditor: [
+    "payments:read", "refunds:read", "webhooks:read", "reconciliation:read", "settlements:read",
+    "api_keys:read",
   ],
 };

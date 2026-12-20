@@ -568,6 +568,10 @@ async function main() {
     "ERA_APPLE_CLIENT_ID",
     "ERA_APPLE_CLIENT_SECRET",
     "ERA_APPLE_REDIRECT_URI",
+    "ERA_MICROSOFT_CLIENT_ID",
+    "ERA_MICROSOFT_CLIENT_SECRET",
+    "ERA_MICROSOFT_TENANT_ID",
+    "ERA_MICROSOFT_REDIRECT_URI",
     "ERA_SESSION_SECRET",
     "ERA_PORTAL_ORIGIN",
   ];
@@ -582,6 +586,7 @@ async function main() {
   assert.deepEqual(unconfiguredStatus.json.providers, {
     google: false,
     apple: false,
+    microsoft: false,
     custom: false,
   });
   assert.deepEqual(unconfiguredStatus.json.missingConfiguration.session, [
@@ -604,6 +609,10 @@ async function main() {
     ERA_APPLE_CLIENT_ID: process.env.ERA_APPLE_CLIENT_ID,
     ERA_APPLE_CLIENT_SECRET: process.env.ERA_APPLE_CLIENT_SECRET,
     ERA_APPLE_REDIRECT_URI: process.env.ERA_APPLE_REDIRECT_URI,
+    ERA_MICROSOFT_CLIENT_ID: process.env.ERA_MICROSOFT_CLIENT_ID,
+    ERA_MICROSOFT_CLIENT_SECRET: process.env.ERA_MICROSOFT_CLIENT_SECRET,
+    ERA_MICROSOFT_TENANT_ID: process.env.ERA_MICROSOFT_TENANT_ID,
+    ERA_MICROSOFT_REDIRECT_URI: process.env.ERA_MICROSOFT_REDIRECT_URI,
     ERA_SESSION_SECRET: process.env.ERA_SESSION_SECRET,
     ERA_PORTAL_ORIGIN: process.env.ERA_PORTAL_ORIGIN,
   };
@@ -617,6 +626,10 @@ async function main() {
   process.env.ERA_APPLE_CLIENT_ID = "apple-integration-test";
   process.env.ERA_APPLE_CLIENT_SECRET = "apple-client-secret";
   process.env.ERA_APPLE_REDIRECT_URI = `${portalOrigin}/auth/oidc/apple/callback`;
+  process.env.ERA_MICROSOFT_CLIENT_ID = "microsoft-integration-test";
+  process.env.ERA_MICROSOFT_CLIENT_SECRET = "microsoft-client-secret";
+  process.env.ERA_MICROSOFT_TENANT_ID = "11111111-2222-4333-8444-555555555555";
+  process.env.ERA_MICROSOFT_REDIRECT_URI = `${portalOrigin}/auth/oidc/microsoft/callback`;
   process.env.ERA_SESSION_SECRET = sessionSecret;
   process.env.ERA_PORTAL_ORIGIN = portalOrigin;
   const providerStatus = await get("/auth/oidc/status");
@@ -624,10 +637,10 @@ async function main() {
   assert.deepEqual(providerStatus.json, {
     configured: true,
     sessionConfigured: true,
-    providers: { google: true, apple: true, custom: true },
+    providers: { google: true, apple: true, microsoft: true, custom: true },
     missingConfiguration: {
       session: [],
-      providers: { google: [], apple: [], custom: [] },
+      providers: { google: [], apple: [], microsoft: [], custom: [] },
     },
     invalidConfiguration: [],
   });

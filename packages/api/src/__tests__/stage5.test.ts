@@ -16,6 +16,7 @@ import { createServer } from "node:http";
 import assert from "node:assert";
 import {
   createHash,
+  createHmac,
   randomBytes,
   randomUUID,
 } from "node:crypto";
@@ -32,6 +33,10 @@ async function main() {
   const portalOrigin = process.env.ERA_PORTAL_ORIGIN ?? "http://localhost";
   process.env.ERA_SESSION_SECRET = sessionSecret;
   process.env.ERA_PORTAL_ORIGIN = portalOrigin;
+  process.env.ERA_TERMS_URL = "https://era.example.test/terms";
+  process.env.ERA_TERMS_VERSION = "test-terms-v1";
+  process.env.ERA_PRIVACY_URL = "https://era.example.test/privacy";
+  process.env.ERA_PRIVACY_VERSION = "test-privacy-v1";
   process.env.NODE_ENV = "development";
 
   const server = createServer(app);
@@ -91,8 +96,8 @@ async function main() {
 
   const merchantId = `merchant_stage5_${randomUUID()}`;
   await testDatabase.query(
-    `INSERT INTO merchants (id, name, environment, created_at, updated_at)
-     VALUES ($1, 'Stage 5 Test Merchant', 'sandbox', NOW(), NOW())
+    `INSERT INTO merchants (id, name, created_at, updated_at)
+     VALUES ($1, 'Stage 5 Test Merchant', NOW(), NOW())
      ON CONFLICT (id) DO NOTHING`,
     [merchantId]
   );
@@ -101,7 +106,14 @@ async function main() {
   const testPassword = "Str0ngP@ssw0rd!";
 
   // Register user
-  await post("/v1/auth/register", { email: testEmail, password: testPassword });
+  await post("/v1/auth/register", {
+    fullName: "Stage Five Test",
+    email: testEmail,
+    countryCode: "GH",
+    password: testPassword,
+    acceptedTerms: true,
+    acceptedPrivacy: true,
+  });
   const otpResult = await deliverOtpByEmail(testDatabase, testEmail, "signup");
   const verifySignup = await post("/v1/auth/verify-otp", {
     email: testEmail,
@@ -132,7 +144,11 @@ async function main() {
 
   const sessionCookie = getCookie(verifyLogin.headers, "era_portal_session");
   assert.ok(sessionCookie, "session cookie should be set");
-  const cookieHeaders = { Cookie: `era_portal_session=${sessionCookie}` };
+  const cookieHeaders = {
+    Cookie: `era_portal_session=${sessionCookie}`,
+    Origin: portalOrigin,
+    "X-CSRF-Token": createHmac("sha256", sessionSecret).update(sessionCookie).digest("base64url"),
+  };
 
   /* -------------------------------------------------------------- */
   /* 1. Register business profile                                   */

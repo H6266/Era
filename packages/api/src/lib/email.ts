@@ -1,7 +1,7 @@
 import { Pool } from "pg";
 import type { Transporter, SendMailOptions, SentMessageInfo } from "nodemailer";
 import nodemailer from "nodemailer";
-import { hashOtpToken, normalizeEmail, createOtpToken, createEmailVerificationToken, createRecoveryToken } from "./auth-password.js";
+import { normalizeEmail, createOtpToken, createEmailVerificationToken, createRecoveryToken } from "./auth-password.js";
 
 const EMAIL_FROM = process.env.ERA_EMAIL_FROM ?? "no-reply@era.local";
 const EMAIL_FROM_NAME = process.env.ERA_EMAIL_FROM_NAME ?? "ERA";
@@ -36,6 +36,9 @@ class EmailService {
         port,
         secure,
         auth: { user, pass },
+        connectionTimeout: 10_000,
+        greetingTimeout: 10_000,
+        socketTimeout: 15_000,
       });
       this.configured = true;
     } else {
@@ -53,23 +56,14 @@ class EmailService {
     text: string;
     html?: string;
   }): Promise<EmailDeliveryResult> {
+    if (process.env.NODE_ENV !== "production" && process.env.ERA_EMAIL_TEST_MODE === "true") {
+      return { accepted: true, messageId: "test-captured", error: null };
+    }
     if (!this.configured || !this.transporter) {
-      if (process.env.NODE_ENV === "production") {
-        return {
-          accepted: false,
-          messageId: null,
-          error: "email_service_not_configured",
-        };
-      }
-      // Development: log instead of sending
-      // eslint-disable-next-line no-console
-      console.log(`[ERA email] To: ${options.to} | Subject: ${options.subject}`);
-      // eslint-disable-next-line no-console
-      console.log(`[ERA email] Body: ${options.text}`);
       return {
-        accepted: true,
-        messageId: "dev-logged",
-        error: null,
+        accepted: false,
+        messageId: null,
+        error: "email_service_not_configured",
       };
     }
 
@@ -83,6 +77,13 @@ class EmailService {
 
     try {
       const info: SentMessageInfo = await this.transporter.sendMail(mailOptions);
+      if (!info.accepted?.length) {
+        return {
+          accepted: false,
+          messageId: info.messageId ?? null,
+          error: "email_recipient_rejected",
+        };
+      }
       return {
         accepted: true,
         messageId: info.messageId ?? null,
@@ -92,13 +93,38 @@ class EmailService {
       return {
         accepted: false,
         messageId: null,
-        error: _err instanceof Error ? _err.message : "email_send_failed",
+        error: "email_delivery_failed",
       };
     }
   }
 }
 
 export const emailService = new EmailService();
+
+function portalLink(path: string, parameters: Record<string, string>): string | null {
+  const configuredOrigin = process.env.ERA_PORTAL_ORIGIN;
+  if (!configuredOrigin) return null;
+  try {
+    const origin = new URL(configuredOrigin);
+    const allowLocalHttp = process.env.NODE_ENV !== "production" &&
+      ["localhost", "127.0.0.1", "::1"].includes(origin.hostname);
+    if (
+      (origin.protocol !== "https:" && !allowLocalHttp) ||
+      origin.username ||
+      origin.password ||
+      origin.pathname !== "/" ||
+      origin.search ||
+      origin.hash
+    ) return null;
+    const link = new URL(path, origin);
+    for (const [key, value] of Object.entries(parameters)) {
+      link.searchParams.set(key, value);
+    }
+    return link.toString();
+  } catch {
+    return null;
+  }
+}
 
 /* ------------------------------------------------------------------ */
 /* OTP email delivery                                                 */
@@ -108,7 +134,8 @@ export async function sendOtpEmail(
   email: string,
   otpCode: string,
   purpose: string,
-  ttlMinutes: number
+  ttlMinutes: number,
+  verificationToken?: string
 ): Promise<EmailDeliveryResult> {
   const subject = purpose === "signup"
     ? "Verify your ERA account"
@@ -118,11 +145,18 @@ export async function sendOtpEmail(
         ? "Reset your ERA password"
         : "Your ERA verification code";
 
+  const verificationLink = verificationToken
+    ? portalLink("/verify-email", { email: normalizeEmail(email), t: verificationToken })
+    : null;
+  const verificationText = verificationLink
+    ? `\n\nOr verify your email using this link:\n${verificationLink}`
+    : "";
   const text = `
 You requested a ${purpose} code for ERA.
 
 Your verification code is: ${otpCode}
 This code expires in ${ttlMinutes} minutes.
+${verificationText}
 
 If you did not request this code, please ignore this email.
 
@@ -146,12 +180,19 @@ export async function sendVerificationEmail(
   ttlMinutes: number
 ): Promise<EmailDeliveryResult> {
   const subject = "Verify your ERA email address";
+  const verificationLink = portalLink("/verify-email", {
+    email: normalizeEmail(email),
+    t: token,
+  });
+  if (!verificationLink) {
+    return { accepted: false, messageId: null, error: "portal_origin_not_configured" };
+  }
   const text = `
 Welcome to ERA.
 
-Please verify your email address using the following code:
+Please verify your email address using this link:
 
-${token}
+${verificationLink}
 
 This code expires in ${ttlMinutes} minutes.
 
@@ -177,12 +218,16 @@ export async function sendRecoveryEmail(
   ttlMinutes: number
 ): Promise<EmailDeliveryResult> {
   const subject = "Reset your ERA password";
+  const recoveryLink = portalLink("/reset-password", { token });
+  if (!recoveryLink) {
+    return { accepted: false, messageId: null, error: "portal_origin_not_configured" };
+  }
   const text = `
 You requested a password reset for your ERA account.
 
-Use the following code to reset your password:
+Use this link to reset your password:
 
-${token}
+${recoveryLink}
 
 This code expires in ${ttlMinutes} minutes.
 
@@ -209,7 +254,10 @@ export async function deliverOtpByEmail(
   ttlMinutes: number = 10
 ): Promise<{ token: string; tokenHash: string; expiresAt: Date; delivery: EmailDeliveryResult }> {
   const { token, tokenHash, expiresAt } = await createOtpToken(pool, email, purpose, ttlMinutes);
-  const delivery = await sendOtpEmail(email, token, purpose, ttlMinutes);
+  const verificationToken = purpose === "signup"
+    ? (await createEmailVerificationToken(pool, email)).token
+    : undefined;
+  const delivery = await sendOtpEmail(email, token, purpose, ttlMinutes, verificationToken);
   return { token, tokenHash, expiresAt, delivery };
 }
 

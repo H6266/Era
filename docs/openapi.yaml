@@ -15,6 +15,8 @@ servers:
   - url: https://api.era.io
     description: Production
 tags:
+  - name: authentication
+    description: Merchant portal registration and password recovery
   - name: payments
     description: Payment lifecycle (initiate, verify, capture, refund)
   - name: transfers
@@ -51,12 +53,691 @@ tags:
     description: Invoices and invoice items
   - name: reports
     description: Settlement, transaction, refund, payout, and balance reports
-servers:
-  - url: http://localhost:8080
-    description: Local development
-  - url: https://api.era.io
-    description: Production
 paths:
+  /v1/auth/register:
+    post:
+      tags: [authentication]
+      summary: Register a portal account
+      description: Requires configured HTTPS policy URLs and affirmative consent. Email verification is required before a portal user is created.
+      operationId: registerPortalAccount
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortalRegistrationRequest'
+      responses:
+        '200':
+          description: OTP verification is required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalOtpRequired'
+        '400':
+          description: Invalid input or required policy consent was not accepted
+        '409':
+          description: An account with this email already exists
+        '429':
+          description: Email delivery request was rate-limited
+        '503':
+          description: Policy configuration or email delivery is unavailable
+  /v1/auth/login:
+    post:
+      tags: [authentication]
+      summary: Start password sign-in
+      description: Requires a verified email and active credentials. A one-time code is emailed; an enrolled TOTP or passkey factor is then required before creating a portal session.
+      operationId: startPortalPasswordLogin
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  maxLength: 320
+                password:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
+      responses:
+        '200':
+          description: One-time code required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalOtpRequired'
+        '401':
+          description: Credentials are invalid
+        '403':
+          description: Account is suspended or email is not verified
+        '423':
+          description: Account is temporarily locked after failed password attempts
+        '429':
+          description: Email delivery request was rate-limited
+        '503':
+          description: Email delivery is unavailable
+  /v1/auth/verify-otp:
+    post:
+      tags: [authentication]
+      summary: Verify an email one-time code
+      operationId: verifyPortalOtp
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, otp, purpose]
+              properties:
+                email:
+                  type: string
+                  format: email
+                otp:
+                  type: string
+                  pattern: '^[0-9]{6}$'
+                purpose:
+                  type: string
+                  enum: [login, signup, password_reset, email_change]
+      responses:
+        '200':
+          description: Code verified; signup/login sessions are issued only for eligible users
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalOtpVerified'
+        '401':
+          description: Code is invalid, expired, used, or exhausted its attempt limit
+        '429':
+          description: Verification attempts were rate-limited
+  /v1/auth/verify-email:
+    post:
+      tags: [authentication]
+      summary: Verify an email using its single-use link token
+      operationId: verifyPortalEmailLink
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, token]
+              properties:
+                email:
+                  type: string
+                  format: email
+                token:
+                  type: string
+                  minLength: 1
+      responses:
+        '200':
+          description: Email address verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalMessage'
+        '401':
+          description: Link token is invalid, expired, or already used
+  /v1/auth/resend-otp:
+    post:
+      tags: [authentication]
+      summary: Resend an email one-time code
+      operationId: resendPortalOtp
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, purpose]
+              properties:
+                email:
+                  type: string
+                  format: email
+                purpose:
+                  type: string
+                  enum: [login, signup, password_reset, email_change]
+      responses:
+        '200':
+          description: Code delivery request accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalOtpRequired'
+        '429':
+          description: Email delivery request was rate-limited
+        '503':
+          description: Email delivery is unavailable
+  /v1/auth/phone/verify-request:
+    post:
+      tags: [authentication]
+      summary: Request an SMS verification code
+      operationId: requestPortalPhoneOtp
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, purpose]
+              properties:
+                phone:
+                  type: string
+                  maxLength: 20
+                  description: International E.164 number, for example +233501234567
+                purpose:
+                  type: string
+                  enum: [login, signup, password_reset, phone_add]
+      responses:
+        '200':
+          description: SMS delivery request accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalPhoneOtpRequired'
+        '400':
+          description: Phone number is not valid E.164
+        '429':
+          description: SMS delivery request was rate-limited
+        '503':
+          description: SMS delivery is unavailable
+  /v1/auth/phone/verify-otp:
+    post:
+      tags: [authentication]
+      summary: Verify an SMS one-time code
+      operationId: verifyPortalPhoneOtp
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, otp, purpose]
+              properties:
+                phone:
+                  type: string
+                  maxLength: 20
+                otp:
+                  type: string
+                  pattern: '^[0-9]{6}$'
+                purpose:
+                  type: string
+                  enum: [login, signup, password_reset, phone_add, phone_verify]
+      responses:
+        '200':
+          description: Phone OTP verified
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [phoneVerified, phone, message]
+                properties:
+                  phoneVerified:
+                    type: boolean
+                  phone:
+                    type: string
+                  message:
+                    type: string
+        '401':
+          description: Code is invalid, expired, used, or exhausted its attempt limit
+        '429':
+          description: Verification attempts were rate-limited
+  /v1/auth/phone/resend:
+    post:
+      tags: [authentication]
+      summary: Resend an SMS verification code
+      operationId: resendPortalPhoneOtp
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, purpose]
+              properties:
+                phone:
+                  type: string
+                  maxLength: 20
+                purpose:
+                  type: string
+                  enum: [login, signup, password_reset, phone_add]
+      responses:
+        '200':
+          description: SMS delivery request accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalPhoneOtpRequired'
+        '400':
+          description: Phone number is not valid E.164
+        '429':
+          description: SMS delivery request was rate-limited
+        '503':
+          description: SMS delivery is unavailable
+  /v1/auth/onboarding/business:
+    get:
+      tags: [authentication]
+      summary: Get the authenticated user's onboarding business draft
+      description: Requires an onboarding-only session for a verified user without an active merchant membership.
+      operationId: getPortalOnboardingBusiness
+      security:
+        - portalOnboardingSession: []
+      responses:
+        '200':
+          description: The current business draft or null when onboarding has not started
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [business]
+                properties:
+                  business:
+                    type: object
+                    nullable: true
+                    allOf:
+                      - $ref: '#/components/schemas/PortalOnboardingBusiness'
+        '401':
+          description: A verified onboarding-only session is required
+    post:
+      tags: [authentication]
+      summary: Start business onboarding
+      description: Saves one business profile and an in-progress KYB draft as a suspended merchant; it does not create membership or financial access.
+      operationId: createPortalOnboardingBusiness
+      security:
+        - portalOnboardingSession: []
+      parameters:
+        - in: header
+          name: X-CSRF-Token
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortalOnboardingBusinessRequest'
+      responses:
+        '201':
+          description: Business draft saved without merchant access
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [business, access, message]
+                properties:
+                  business:
+                    $ref: '#/components/schemas/PortalOnboardingBusiness'
+                  access:
+                    type: string
+                    enum: [onboarding_only]
+                  message:
+                    type: string
+        '400':
+          description: Invalid business details
+        '401':
+          description: A verified onboarding-only session is required
+        '403':
+          description: CSRF token or request origin is invalid
+        '409':
+          description: Business onboarding already exists for the account
+  /v1/auth/password-reset-request:
+    post:
+      tags: [authentication]
+      summary: Request password recovery
+      description: Always returns a generic confirmation to avoid disclosing whether an account exists.
+      operationId: requestPortalPasswordReset
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  maxLength: 320
+      responses:
+        '200':
+          description: Generic recovery request confirmation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalMessage'
+        '429':
+          description: Recovery request was rate-limited
+        '503':
+          description: Authentication service is unavailable
+  /v1/auth/password-reset-confirm:
+    post:
+      tags: [authentication]
+      summary: Set a new password
+      operationId: confirmPortalPasswordReset
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token:
+                  type: string
+                  minLength: 1
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 128
+      responses:
+        '200':
+          description: Password changed and existing sessions revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortalMessage'
+        '400':
+          description: Invalid input
+        '401':
+          description: Recovery token is invalid or expired
+        '503':
+          description: Authentication service is unavailable
+  /v1/auth/sessions:
+    get:
+      tags: [authentication]
+      summary: List active portal sessions
+      operationId: listPortalSessions
+      security:
+        - portalSession: []
+      responses:
+        '200':
+          description: Active sessions and device metadata
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessions]
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, merchantId, authProvider, expiresAt, createdAt, lastSeenAt, isCurrent]
+                      properties:
+                        id: { type: string, format: uuid }
+                        merchantId: { type: string }
+                        authProvider: { type: string, enum: [google, apple, microsoft, custom, password] }
+                        expiresAt: { type: string, format: date-time }
+                        createdAt: { type: string, format: date-time }
+                        lastSeenAt: { type: string, format: date-time }
+                        isCurrent: { type: boolean }
+                        ipAddress: { type: string, nullable: true }
+                        userAgent: { type: string, nullable: true }
+        '401':
+          description: Portal session is not authenticated
+  /v1/auth/sessions/{sessionId}/revoke:
+    post:
+      tags: [authentication]
+      summary: Revoke a portal session
+      operationId: revokePortalSession
+      security:
+        - portalSession: []
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204':
+          description: Session revoked
+        '404':
+          description: Session not found
+  /v1/auth/sessions/revoke-all:
+    post:
+      tags: [authentication]
+      summary: Revoke all other portal sessions
+      operationId: revokeOtherPortalSessions
+      security:
+        - portalSession: []
+      responses:
+        '200':
+          description: Other sessions revoked
+  /v1/auth/mfa/methods:
+    get:
+      tags: [authentication]
+      summary: List enrolled MFA methods
+      operationId: listPortalMfaMethods
+      security:
+        - portalSession: []
+      responses:
+        '200':
+          description: Enrolled MFA methods
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [methods]
+                properties:
+                  methods:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, methodType, name, isVerified, isPrimary]
+                      properties:
+                        id: { type: string, format: uuid }
+                        methodType: { type: string, enum: [totp, webauthn, sms] }
+                        name: { type: string }
+                        isVerified: { type: boolean }
+                        isPrimary: { type: boolean }
+                        lastUsedAt: { type: string, format: date-time, nullable: true }
+                  primaryMethod: { type: string, format: uuid }
+  /v1/auth/mfa/totp/enroll:
+    post:
+      tags: [authentication]
+      summary: Start TOTP enrollment
+      description: Requires a portal session created within five minutes and a configured ERA_MFA_ENCRYPTION_KEY.
+      operationId: enrollPortalTotp
+      security:
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        '200':
+          description: Secret and provisioning URI; verify a code before using this factor
+        '403':
+          description: Recent session required
+        '503':
+          description: MFA encryption is not configured
+  /v1/auth/mfa/totp/verify:
+    post:
+      tags: [authentication]
+      summary: Verify TOTP enrollment
+      operationId: verifyPortalTotp
+      security:
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [methodId, code]
+              properties:
+                methodId: { type: string, format: uuid }
+                code: { type: string, pattern: '^[0-9]{6}$' }
+      responses:
+        '200':
+          description: TOTP method verified
+        '401':
+          description: TOTP code is invalid
+  /v1/auth/mfa/recovery-codes:
+    post:
+      tags: [authentication]
+      summary: Replace recovery codes
+      description: Requires a recent session and a current TOTP code. Recovery codes are shown once and stored hashed.
+      operationId: createPortalRecoveryCodes
+      security:
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string, pattern: '^[0-9]{6}$' }
+      responses:
+        '200':
+          description: One-time display of new recovery codes
+        '401':
+          description: TOTP code is invalid
+  /v1/auth/mfa/login-challenge:
+    post:
+      tags: [authentication]
+      summary: Complete a TOTP or recovery-code challenge
+      operationId: completePortalMfaChallenge
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  pattern: '^(?:[0-9]{6}|[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4})$'
+      responses:
+        '200':
+          description: MFA verified and portal session created
+        '401':
+          description: Challenge expired, exhausted, or code invalid
+  /v1/auth/mfa/webauthn/registration/options:
+    post:
+      tags: [authentication]
+      summary: Generate passkey registration options
+      operationId: getPortalPasskeyRegistrationOptions
+      security:
+        - portalSession: []
+      responses:
+        '200':
+          description: WebAuthn credential-creation options
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /v1/auth/mfa/webauthn/registration/verify:
+    post:
+      tags: [authentication]
+      summary: Verify and save a passkey
+      operationId: registerPortalPasskey
+      security:
+        - portalSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, response]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 100 }
+                response:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: Passkey registered
+        '401':
+          description: Registration challenge expired or invalid
+  /v1/auth/mfa/webauthn/login/options:
+    post:
+      tags: [authentication]
+      summary: Generate passkey authentication options
+      operationId: getPortalPasskeyAuthenticationOptions
+      security: []
+      responses:
+        '200':
+          description: WebAuthn credential-request options
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          description: MFA challenge is expired
+  /v1/auth/mfa/webauthn/login/verify:
+    post:
+      tags: [authentication]
+      summary: Complete a passkey challenge
+      operationId: completePortalPasskeyChallenge
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                response:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: Passkey verified and portal session created
+        '401':
+          description: Challenge expired, exhausted, or assertion invalid
+  /v1/auth/mfa/methods/{methodId}:
+    delete:
+      tags: [authentication]
+      summary: Remove an MFA method
+      description: Requires a recent portal session; TOTP removal also requires a current authenticator code. At least one recovery method is retained.
+      operationId: removePortalMfaMethod
+      security:
+        - portalSession: []
+      parameters:
+        - name: methodId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code: { type: string, pattern: '^[0-9]{6}$' }
+      responses:
+        '204':
+          description: MFA method removed
+        '409':
+          description: Another recovery method is required
   /health:
     get:
       tags: [health]
@@ -2959,29 +3640,6 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
-  /v1/api-keys/{id}:
-    delete:
-      tags: [developer-platform]
-      summary: Revoke a developer API key
-      operationId: revokeDeveloperApiKey
-      security:
-        - developerApiKey: []
-      parameters:
-        - in: path
-          name: id
-          required: true
-          schema:
-            type: string
-      responses:
-        '204':
-          description: API key revoked
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-
   /v1/tiers:
     get:
       tags: [developer-platform]
@@ -3013,6 +3671,11 @@ components:
       in: cookie
       name: era_portal_session
       description: OIDC-backed merchant portal session cookie; unsafe HTTP methods also require the X-CSRF-Token header.
+    portalOnboardingSession:
+      type: apiKey
+      in: cookie
+      name: era_portal_onboarding_session
+      description: Short-lived restricted session for verified users starting business onboarding; grants no merchant scopes.
     developerApiKey:
       type: apiKey
       in: header
@@ -3071,6 +3734,142 @@ components:
                 type: string
 
   schemas:
+    PortalRegistrationRequest:
+      type: object
+      required: [fullName, email, countryCode, password, acceptedTerms, acceptedPrivacy]
+      properties:
+        fullName:
+          type: string
+          minLength: 1
+          maxLength: 200
+        email:
+          type: string
+          format: email
+          maxLength: 320
+        countryCode:
+          type: string
+          pattern: '^[A-Z]{2}$'
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+        acceptedTerms:
+          type: boolean
+          enum: [true]
+        acceptedPrivacy:
+          type: boolean
+          enum: [true]
+    PortalOtpRequired:
+      type: object
+      required: [requiresOtp, email, expiresAt, message]
+      properties:
+        requiresOtp:
+          type: boolean
+          enum: [true]
+        email:
+          type: string
+          format: email
+        expiresAt:
+          type: string
+          format: date-time
+        message:
+          type: string
+    PortalPhoneOtpRequired:
+      type: object
+      required: [requiresOtp, phone, expiresAt, message]
+      properties:
+        requiresOtp:
+          type: boolean
+          enum: [true]
+        phone:
+          type: string
+        expiresAt:
+          type: string
+          format: date-time
+        message:
+          type: string
+    PortalOtpVerified:
+      type: object
+      required: [sessionCreated, message]
+      properties:
+        emailVerified:
+          type: boolean
+        sessionCreated:
+          type: boolean
+        onboardingRequired:
+          type: boolean
+        hasMembership:
+          type: boolean
+        user:
+          type: object
+          properties:
+            id:
+              type: string
+              format: uuid
+            email:
+              type: string
+              format: email
+            displayName:
+              type: string
+        memberships:
+          type: array
+          items:
+            type: object
+        selectedMerchantId:
+          type: string
+        message:
+          type: string
+    PortalOnboardingBusinessRequest:
+      type: object
+      required: [legalName, country, businessType]
+      additionalProperties: false
+      properties:
+        legalName:
+          type: string
+          minLength: 1
+          maxLength: 200
+        tradingName:
+          type: string
+          nullable: true
+          maxLength: 200
+        country:
+          type: string
+          pattern: '^[A-Z]{2}$'
+        businessType:
+          type: string
+          enum: [registered_company, sole_proprietor, freelancer, partnership, other]
+        industry:
+          type: string
+          nullable: true
+          maxLength: 100
+    PortalOnboardingBusiness:
+      type: object
+      required: [legalName, country, businessType, kybStatus]
+      properties:
+        legalName:
+          type: string
+        tradingName:
+          type: string
+          nullable: true
+        country:
+          type: string
+        businessType:
+          type: string
+        industry:
+          type: string
+          nullable: true
+        kybStatus:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+    PortalMessage:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string
+
     ApiError:
       type: object
       properties:

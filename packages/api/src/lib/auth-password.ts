@@ -3,7 +3,10 @@ import type { Response } from "express";
 import {
   createHash,
   createHmac,
+  createCipheriv,
+  createDecipheriv,
   randomBytes,
+  randomInt,
   randomUUID,
   scrypt,
   timingSafeEqual,
@@ -14,6 +17,7 @@ import {
   PORTAL_SESSION_DURATION_SECONDS,
   getPortalSettings,
   type PortalSettings,
+  type OidcProvider,
 } from "./auth.js";
 
 const SCRYPT_KEYLEN = 64;
@@ -55,15 +59,127 @@ export function verifyPassword(password: string, hash: string, salt: string): Pr
 }
 
 export function generateOtpCode(): string {
-  let code = "";
-  for (let i = 0; i < OTP_CODE_LENGTH; i++) {
-    code += String(Math.floor(Math.random() * 10));
-  }
-  return code;
+  return randomInt(0, 10 ** OTP_CODE_LENGTH).toString().padStart(OTP_CODE_LENGTH, "0");
 }
 
 export function hashOtpToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
+}
+
+function hashAuthRateLimitBucket(value: string): string {
+  const secret = process.env.ERA_SESSION_SECRET;
+  if (!secret) throw new Error("ERA_SESSION_SECRET is required for auth rate limiting");
+  return createHmac("sha256", secret).update(value).digest("hex");
+}
+
+export async function reserveAuthDelivery(
+  pool: Pool,
+  input: {
+    identity: string;
+    ipAddress: string;
+    purpose: string;
+    cooldownSeconds?: number;
+    maxRequests?: number;
+  }
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  const configuredCooldown = input.cooldownSeconds ??
+    Number(process.env.ERA_AUTH_DELIVERY_COOLDOWN_SECONDS ?? 60);
+  const cooldownSeconds = Number.isFinite(configuredCooldown)
+    ? Math.max(0, configuredCooldown)
+    : 60;
+  const windowMinutes = 60;
+  const buckets = [
+    hashAuthRateLimitBucket(`identity:${input.identity}`),
+    hashAuthRateLimitBucket(`ip:${input.ipAddress}`),
+  ].sort();
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    if (randomInt(100) === 0) {
+      await client.query(
+        `DELETE FROM portal_auth_rate_limits
+         WHERE window_started_at < NOW() - INTERVAL '24 hours'`
+      );
+    }
+    for (const bucket of buckets) {
+      await client.query(
+        `INSERT INTO portal_auth_rate_limits (bucket_hash, purpose)
+         VALUES ($1, $2)
+         ON CONFLICT (bucket_hash, purpose) DO NOTHING`,
+        [bucket, input.purpose]
+      );
+    }
+
+    const result = await client.query<{
+      bucket_hash: string;
+      window_started_at: Date;
+      request_count: number;
+      last_requested_at: Date | null;
+    }>(
+      `SELECT bucket_hash, window_started_at, request_count, last_requested_at
+       FROM portal_auth_rate_limits
+       WHERE bucket_hash = ANY($1::text[]) AND purpose = $2
+       ORDER BY bucket_hash
+       FOR UPDATE`,
+      [buckets, input.purpose]
+    );
+    const now = Date.now();
+    const maximumRequests = input.maxRequests ?? 5;
+    const rejected = result.rows.find((row) => {
+      const windowStartedAt = new Date(row.window_started_at).getTime();
+      const lastRequestedAt = row.last_requested_at
+        ? new Date(row.last_requested_at).getTime()
+        : 0;
+      return (
+        now - windowStartedAt < windowMinutes * 60_000 &&
+        Number(row.request_count) >= maximumRequests
+      ) || (
+        cooldownSeconds > 0 &&
+        lastRequestedAt > 0 &&
+        now - lastRequestedAt < cooldownSeconds * 1000
+      );
+    });
+
+    if (rejected) {
+      const windowStartedAt = new Date(rejected.window_started_at).getTime();
+      const lastRequestedAt = rejected.last_requested_at
+        ? new Date(rejected.last_requested_at).getTime()
+        : 0;
+      const waitForCooldown = Math.max(
+        0,
+        Math.ceil((lastRequestedAt + cooldownSeconds * 1000 - now) / 1000)
+      );
+      const waitForWindow = Math.max(
+        0,
+        Math.ceil((windowStartedAt + windowMinutes * 60_000 - now) / 1000)
+      );
+      const retryAfterSeconds = Number(rejected.request_count) >= maximumRequests
+        ? Math.max(waitForWindow, waitForCooldown)
+        : waitForCooldown;
+      await client.query("ROLLBACK");
+      return { allowed: false, retryAfterSeconds };
+    }
+
+    for (const row of result.rows) {
+      const resetWindow =
+        now - new Date(row.window_started_at).getTime() >= windowMinutes * 60_000;
+      await client.query(
+        `UPDATE portal_auth_rate_limits
+         SET window_started_at = CASE WHEN $3 THEN NOW() ELSE window_started_at END,
+             request_count = CASE WHEN $3 THEN 1 ELSE request_count + 1 END,
+             last_requested_at = NOW()
+         WHERE bucket_hash = $1 AND purpose = $2`,
+        [row.bucket_hash, input.purpose, resetWindow]
+      );
+    }
+    await client.query("COMMIT");
+    return { allowed: true, retryAfterSeconds: 0 };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export function normalizeEmail(email: string): string {
@@ -96,11 +212,26 @@ export async function createOtpToken(
   const id = randomUUID();
   const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
 
-  await pool.query(
-    `INSERT INTO otp_tokens (id, email, token_hash, purpose, expires_at, attempts, max_attempts)
-     VALUES ($1, $2, $3, $4, $5, 0, $6)`,
-    [id, normalizeEmail(email), tokenHash, purpose, expiresAt, MAX_LOGIN_ATTEMPTS]
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `UPDATE otp_tokens SET used_at = NOW()
+       WHERE email = $1 AND purpose = $2 AND used_at IS NULL`,
+      [normalizeEmail(email), purpose]
+    );
+    await client.query(
+      `INSERT INTO otp_tokens (id, email, token_hash, purpose, expires_at, attempts, max_attempts)
+       VALUES ($1, $2, $3, $4, $5, 0, $6)`,
+      [id, normalizeEmail(email), tokenHash, purpose, expiresAt, MAX_LOGIN_ATTEMPTS]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 
   return { token, tokenHash, expiresAt };
 }
@@ -121,9 +252,11 @@ export async function consumeOtpToken(
     const result = await client.query<OtpTokenRow>(
       `SELECT id, email, token_hash, purpose, expires_at, used_at, attempts, max_attempts
        FROM otp_tokens
-       WHERE email = $1 AND token_hash = $2 AND purpose = $3 AND used_at IS NULL AND expires_at > NOW()
+       WHERE email = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()
+       ORDER BY created_at DESC
+       LIMIT 1
        FOR UPDATE`,
-      [normalizedEmail, tokenHash, purpose]
+      [normalizedEmail, purpose]
     );
 
     const row = result.rows[0];
@@ -132,8 +265,19 @@ export async function consumeOtpToken(
       return null;
     }
 
-    if (row.attempts >= row.max_attempts) {
-      await client.query("ROLLBACK");
+    const expectedHash = Buffer.from(row.token_hash, "hex");
+    const suppliedHash = Buffer.from(tokenHash, "hex");
+    const matches = expectedHash.length === suppliedHash.length &&
+      timingSafeEqual(expectedHash, suppliedHash);
+    if (row.attempts >= row.max_attempts || !matches) {
+      await client.query(
+        `UPDATE otp_tokens
+         SET attempts = attempts + 1,
+             used_at = CASE WHEN attempts + 1 >= max_attempts THEN NOW() ELSE used_at END
+         WHERE id = $1 AND used_at IS NULL`,
+        [row.id]
+      );
+      await client.query("COMMIT");
       return null;
     }
 
@@ -179,11 +323,28 @@ export async function createEmailVerificationToken(
   const id = randomUUID();
   const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
 
-  await pool.query(
-    `INSERT INTO email_verification_tokens (id, email, email_hash, token_hash, expires_at)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [id, normalizeEmail(email), emailHash(email, process.env.ERA_SESSION_SECRET ?? ""), tokenHash, expiresAt]
-  );
+  const normalizedEmail = normalizeEmail(email);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `UPDATE email_verification_tokens
+       SET used_at = NOW()
+       WHERE email = $1 AND used_at IS NULL`,
+      [normalizedEmail]
+    );
+    await client.query(
+      `INSERT INTO email_verification_tokens (id, email, email_hash, token_hash, expires_at)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [id, normalizedEmail, emailHash(normalizedEmail, process.env.ERA_SESSION_SECRET ?? ""), tokenHash, expiresAt]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 
   return { token, tokenHash, expiresAt };
 }
@@ -275,16 +436,36 @@ export async function createCredentials(
   pool: Pool,
   email: string,
   passwordHash: string,
-  passwordSalt: string
+  passwordSalt: string,
+  profile: {
+    displayName: string;
+    countryCode: string;
+    termsPolicyVersion: string;
+    privacyPolicyVersion: string;
+  }
 ): Promise<PasswordCredentials> {
   const id = randomUUID();
   const normalizedEmail = normalizeEmail(email);
   const secret = process.env.ERA_SESSION_SECRET ?? "";
   const result = await pool.query(
-    `INSERT INTO portal_user_credentials (id, email, email_hash, password_hash, password_salt, email_verified, status)
-     VALUES ($1, $2, $3, $4, $5, FALSE, 'active')
+    `INSERT INTO portal_user_credentials (
+       id, email, email_hash, password_hash, password_salt, display_name, country_code,
+       terms_accepted_at, terms_policy_version, privacy_accepted_at, privacy_policy_version,
+       email_verified, status
+     )
+     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8, NOW(), $9, FALSE, 'active')
      RETURNING id, email, email_hash, password_hash, password_salt, email_verified, status, failed_login_attempts, locked_until`,
-    [id, normalizedEmail, emailHash(normalizedEmail, secret), passwordHash, passwordSalt]
+    [
+      id,
+      normalizedEmail,
+      emailHash(normalizedEmail, secret),
+      passwordHash,
+      passwordSalt,
+      profile.displayName,
+      profile.countryCode,
+      profile.termsPolicyVersion,
+      profile.privacyPolicyVersion,
+    ]
   );
   const row = result.rows[0];
   return {
@@ -342,7 +523,14 @@ export async function findOrCreatePortalUser(
   displayName?: string
 ): Promise<PortalUserRow> {
   const normalizedEmail = normalizeEmail(email);
-  const display = displayName ?? normalizedEmail.split("@")[0];
+  const credentialsProfile = await pool.query(
+    `SELECT display_name FROM portal_user_credentials WHERE email = $1`,
+    [normalizedEmail]
+  );
+  const display =
+    displayName ??
+    credentialsProfile.rows[0]?.display_name ??
+    normalizedEmail.split("@")[0];
 
   // Try to find existing user by email via credentials join
   const result = await pool.query(
@@ -402,7 +590,19 @@ export async function createPasswordPortalSession(
   pool: Pool,
   userId: string,
   merchantId: string,
-  res: Response
+  res: Response,
+  metadata?: { ipAddress?: string; userAgent?: string }
+): Promise<string> {
+  return createPortalSession(pool, userId, merchantId, "password", res, metadata);
+}
+
+export async function createPortalSession(
+  pool: Pool,
+  userId: string,
+  merchantId: string,
+  authProvider: OidcProvider,
+  res: Response,
+  metadata?: { ipAddress?: string; userAgent?: string }
 ): Promise<string> {
   const settings = getPortalSettings();
   if (!settings) throw new Error("Portal session not configured");
@@ -410,13 +610,38 @@ export async function createPasswordPortalSession(
   const sessionToken = randomBytes(32).toString("base64url");
   await pool.query(
     `INSERT INTO merchant_portal_sessions
-       (id, token_hash, user_id, selected_merchant_id, auth_provider, expires_at)
-     VALUES ($1, $2, $3, $4, 'password', NOW() + INTERVAL '8 hours')`,
-    [randomUUID(), createHash("sha256").update(sessionToken).digest("hex"), userId, merchantId]
+       (id, token_hash, user_id, selected_merchant_id, auth_provider, expires_at, ip_address, user_agent)
+     VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '8 hours', $6, $7)`,
+    [
+      randomUUID(),
+      createHash("sha256").update(sessionToken).digest("hex"),
+      userId,
+      merchantId,
+      authProvider,
+      metadata?.ipAddress ?? null,
+      metadata?.userAgent?.slice(0, 512) ?? null,
+    ]
   );
 
   setAuthCookie(res, PORTAL_SESSION_COOKIE, sessionToken, PORTAL_SESSION_DURATION_SECONDS);
   return sessionToken;
+}
+
+export async function createPortalMfaChallenge(
+  pool: Pool,
+  userId: string,
+  selectedMerchantId: string | null,
+  authProvider: OidcProvider
+): Promise<string> {
+  const token = randomBytes(32).toString("base64url");
+  await pool.query(`DELETE FROM portal_mfa_challenges WHERE expires_at <= NOW()`, []);
+  await pool.query(
+    `INSERT INTO portal_mfa_challenges
+       (id, token_hash, user_id, selected_merchant_id, auth_provider, expires_at)
+     VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '5 minutes')`,
+    [randomUUID(), hashOtpToken(token), userId, selectedMerchantId, authProvider]
+  );
+  return token;
 }
 
 export async function recordPasswordAuthEvent(
@@ -484,11 +709,26 @@ export async function createRecoveryToken(
   const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
   const secret = process.env.ERA_SESSION_SECRET ?? "";
 
-  await pool.query(
-    `INSERT INTO portal_recovery_tokens (id, user_id, token_hash, email, email_hash, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6)`,
-    [id, userId, tokenHash, normalizedEmail, emailHash(normalizedEmail, secret), expiresAt]
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `UPDATE portal_recovery_tokens SET used_at = NOW()
+       WHERE user_id = $1 AND used_at IS NULL`,
+      [userId]
+    );
+    await client.query(
+      `INSERT INTO portal_recovery_tokens (id, user_id, token_hash, email, email_hash, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [id, userId, tokenHash, normalizedEmail, emailHash(normalizedEmail, secret), expiresAt]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 
   return { token, tokenHash, expiresAt };
 }
@@ -571,6 +811,48 @@ export function hashTotpSecret(secret: string): string {
   return createHash("sha256").update(secret).digest("hex");
 }
 
+function getTotpEncryptionKey(): Buffer {
+  const configured = process.env.ERA_MFA_ENCRYPTION_KEY?.trim();
+  if (!configured) {
+    throw new Error("ERA_MFA_ENCRYPTION_KEY must be configured to use TOTP");
+  }
+  const key = /^[a-f0-9]{64}$/i.test(configured)
+    ? Buffer.from(configured, "hex")
+    : Buffer.from(configured, "base64");
+  if (key.length !== 32) {
+    throw new Error("ERA_MFA_ENCRYPTION_KEY must be 32 bytes encoded as base64 or 64 hex characters");
+  }
+  return key;
+}
+
+export function encryptTotpSecret(secret: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", getTotpEncryptionKey(), iv);
+  const ciphertext = Buffer.concat([cipher.update(secret, "utf8"), cipher.final()]);
+  return [
+    "v1",
+    iv.toString("base64"),
+    cipher.getAuthTag().toString("base64"),
+    ciphertext.toString("base64"),
+  ].join(".");
+}
+
+export function decryptTotpSecret(encrypted: string): string {
+  const [version, ivText, tagText, ciphertextText, extra] = encrypted.split(".");
+  if (version !== "v1" || !ivText || !tagText || !ciphertextText || extra !== undefined) {
+    throw new Error("Invalid encrypted TOTP secret format");
+  }
+  const iv = Buffer.from(ivText, "base64");
+  const tag = Buffer.from(tagText, "base64");
+  const ciphertext = Buffer.from(ciphertextText, "base64");
+  if (iv.length !== 12 || tag.length !== 16 || ciphertext.length === 0) {
+    throw new Error("Invalid encrypted TOTP secret data");
+  }
+  const decipher = createDecipheriv("aes-256-gcm", getTotpEncryptionKey(), iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+}
+
 function decodeBase32Secret(secret: string): Buffer {
   const normalized = secret.replace(/[^A-Z2-7]/g, "").toUpperCase();
   let buffer = Buffer.alloc(0);
@@ -640,6 +922,7 @@ export interface MfaMethodRow {
   method_type: string;
   name: string;
   secret_hash: string | null;
+  secret_ciphertext: string | null;
   credential_id: string | null;
   public_key: string | null;
   is_verified: boolean;
@@ -649,7 +932,7 @@ export interface MfaMethodRow {
 
 export async function findMfaMethods(pool: Pool, userId: string): Promise<MfaMethodRow[]> {
   const result = await pool.query(
-    `SELECT id, user_id, method_type, name, secret_hash, credential_id, public_key,
+    `SELECT id, user_id, method_type, name, secret_hash, secret_ciphertext, credential_id, public_key,
             is_verified, is_primary, last_used_at
      FROM portal_mfa_methods
      WHERE user_id = $1
@@ -662,6 +945,7 @@ export async function findMfaMethods(pool: Pool, userId: string): Promise<MfaMet
     method_type: row.method_type,
     name: row.name,
     secret_hash: row.secret_hash,
+    secret_ciphertext: row.secret_ciphertext,
     credential_id: row.credential_id,
     public_key: row.public_key,
     is_verified: row.is_verified,
@@ -675,7 +959,7 @@ export async function createMfaMethod(
   userId: string,
   methodType: "totp" | "webauthn" | "sms",
   name: string,
-  secretHash: string | null = null,
+  secretCiphertext: string | null = null,
   credentialId: string | null = null,
   publicKey: string | null = null,
   isPrimary: boolean = false
@@ -691,11 +975,11 @@ export async function createMfaMethod(
 
   const result = await pool.query(
     `INSERT INTO portal_mfa_methods
-       (id, user_id, method_type, name, secret_hash, credential_id, public_key, is_primary)
+       (id, user_id, method_type, name, secret_ciphertext, credential_id, public_key, is_primary)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-     RETURNING id, user_id, method_type, name, secret_hash, credential_id, public_key,
+     RETURNING id, user_id, method_type, name, secret_hash, secret_ciphertext, credential_id, public_key,
                is_verified, is_primary, last_used_at`,
-    [id, userId, methodType, name, secretHash, credentialId, publicKey, isPrimary]
+    [id, userId, methodType, name, secretCiphertext, credentialId, publicKey, isPrimary]
   );
 
   return {
@@ -704,6 +988,7 @@ export async function createMfaMethod(
     method_type: result.rows[0].method_type,
     name: result.rows[0].name,
     secret_hash: result.rows[0].secret_hash,
+    secret_ciphertext: result.rows[0].secret_ciphertext,
     credential_id: result.rows[0].credential_id,
     public_key: result.rows[0].public_key,
     is_verified: result.rows[0].is_verified,
@@ -732,7 +1017,7 @@ export async function deleteMfaMethod(pool: Pool, methodId: string): Promise<boo
 
 export async function findPrimaryMfaMethod(pool: Pool, userId: string): Promise<MfaMethodRow | null> {
   const result = await pool.query(
-    `SELECT id, user_id, method_type, name, secret_hash, credential_id, public_key,
+    `SELECT id, user_id, method_type, name, secret_hash, secret_ciphertext, credential_id, public_key,
             is_verified, is_primary, last_used_at
      FROM portal_mfa_methods
      WHERE user_id = $1 AND is_primary = TRUE AND is_verified = TRUE
@@ -747,6 +1032,7 @@ export async function findPrimaryMfaMethod(pool: Pool, userId: string): Promise<
     method_type: row.method_type,
     name: row.name,
     secret_hash: row.secret_hash,
+    secret_ciphertext: row.secret_ciphertext,
     credential_id: row.credential_id,
     public_key: row.public_key,
     is_verified: row.is_verified,
@@ -798,7 +1084,7 @@ export async function consumeRecoveryCode(
   try {
     await client.query("BEGIN");
 
-    const result = await pool.query(
+    const result = await client.query(
       `SELECT id FROM portal_recovery_codes
        WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL
        FOR UPDATE`,
@@ -984,9 +1270,11 @@ export async function consumePhoneVerificationToken(
     const result = await client.query<PhoneVerificationTokenRow>(
       `SELECT id, phone, token_hash, purpose, expires_at, used_at, attempts, max_attempts
        FROM phone_verification_tokens
-       WHERE phone = $1 AND token_hash = $2 AND purpose = $3 AND used_at IS NULL AND expires_at > NOW()
+       WHERE phone = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()
+       ORDER BY created_at DESC
+       LIMIT 1
        FOR UPDATE`,
-      [normalizedPhone, tokenHash, purpose]
+      [normalizedPhone, purpose]
     );
 
     const row = result.rows[0];
@@ -995,8 +1283,19 @@ export async function consumePhoneVerificationToken(
       return null;
     }
 
-    if (row.attempts >= row.max_attempts) {
-      await client.query("ROLLBACK");
+    const expectedHash = Buffer.from(row.token_hash, "hex");
+    const suppliedHash = Buffer.from(tokenHash, "hex");
+    const matches = expectedHash.length === suppliedHash.length &&
+      timingSafeEqual(expectedHash, suppliedHash);
+    if (Number(row.attempts) >= Number(row.max_attempts) || !matches) {
+      await client.query(
+        `UPDATE phone_verification_tokens
+         SET attempts = attempts + 1,
+             used_at = CASE WHEN attempts + 1 >= max_attempts THEN NOW() ELSE used_at END
+         WHERE id = $1 AND used_at IS NULL`,
+        [row.id]
+      );
+      await client.query("COMMIT");
       return null;
     }
 
@@ -1036,11 +1335,26 @@ export async function createOtpTokenForPhone(
   const normalizedPhone = phone.trim();
   const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
 
-  await pool.query(
-    `INSERT INTO otp_tokens (id, phone, phone_hash, token_hash, purpose, expires_at, attempts, max_attempts)
-     VALUES ($1, $2, $3, $4, $5, $6, 0, $7)`,
-    [id, normalizedPhone, hashPhone(normalizedPhone), tokenHash, purpose, expiresAt, MAX_LOGIN_ATTEMPTS]
-  );
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `UPDATE otp_tokens SET used_at = NOW()
+       WHERE phone = $1 AND purpose = $2 AND used_at IS NULL`,
+      [normalizedPhone, purpose]
+    );
+    await client.query(
+      `INSERT INTO otp_tokens (id, phone, phone_hash, token_hash, purpose, expires_at, attempts, max_attempts)
+       VALUES ($1, $2, $3, $4, $5, $6, 0, $7)`,
+      [id, normalizedPhone, hashPhone(normalizedPhone), tokenHash, purpose, expiresAt, MAX_LOGIN_ATTEMPTS]
+    );
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 
   return { token, tokenHash, expiresAt };
 }
@@ -1061,9 +1375,11 @@ export async function consumeOtpTokenForPhone(
     const result = await client.query(
       `SELECT id, phone, token_hash, purpose, expires_at, used_at, attempts, max_attempts
        FROM otp_tokens
-       WHERE phone = $1 AND token_hash = $2 AND purpose = $3 AND used_at IS NULL AND expires_at > NOW()
+        WHERE phone = $1 AND purpose = $2 AND used_at IS NULL AND expires_at > NOW()
+       ORDER BY created_at DESC
+       LIMIT 1
        FOR UPDATE`,
-      [normalizedPhone, tokenHash, purpose]
+       [normalizedPhone, purpose]
     );
 
     const row = result.rows[0];
@@ -1072,8 +1388,19 @@ export async function consumeOtpTokenForPhone(
       return null;
     }
 
-    if (Number(row.attempts) >= Number(row.max_attempts)) {
-      await client.query("ROLLBACK");
+    const expectedHash = Buffer.from(row.token_hash, "hex");
+    const suppliedHash = Buffer.from(tokenHash, "hex");
+    const matches = expectedHash.length === suppliedHash.length &&
+      timingSafeEqual(expectedHash, suppliedHash);
+    if (Number(row.attempts) >= Number(row.max_attempts) || !matches) {
+      await client.query(
+        `UPDATE otp_tokens
+         SET attempts = attempts + 1,
+             used_at = CASE WHEN attempts + 1 >= max_attempts THEN NOW() ELSE used_at END
+         WHERE id = $1 AND used_at IS NULL`,
+        [row.id]
+      );
+      await client.query("COMMIT");
       return null;
     }
 

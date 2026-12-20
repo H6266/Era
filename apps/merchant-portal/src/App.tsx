@@ -32,6 +32,10 @@ import LoginPage from "./features/auth/LoginPage";
 import SignupPage from "./features/auth/SignupPage";
 import OtpVerifyPage from "./features/auth/OtpVerifyPage";
 import EmailVerifyPage from "./features/auth/EmailVerifyPage";
+import ForgotPasswordPage from "./features/auth/ForgotPasswordPage";
+import ResetPasswordPage from "./features/auth/ResetPasswordPage";
+import OnboardingPage from "./features/auth/OnboardingPage";
+import MfaChallengePage from "./features/auth/MfaChallengePage";
 import "./features/auth/auth.css";
 import DemoPortal from "./DemoPortal";
 import AdminDemoPortal from "./AdminDemoPortal";
@@ -99,6 +103,17 @@ function App() {
     );
   }
 
+  if (sessionQuery.data?.onboardingRequired) {
+    return (
+      <SessionContext.Provider value={sessionQuery.data}>
+        <Routes>
+          <Route path="/onboarding" element={<OnboardingPage />} />
+          <Route path="*" element={<Navigate to="/onboarding" replace />} />
+        </Routes>
+      </SessionContext.Provider>
+    );
+  }
+
   function DeveloperPage() {
     const developerSession = usePortalSession();
     return (
@@ -132,10 +147,14 @@ function App() {
     if (sessionQuery.error instanceof ApiError && sessionQuery.error.status === 401) {
       return (
         <Routes>
+          <Route path="/onboarding" element={<Navigate to="/" replace />} />
           <Route path="/login" element={<LoginPage onSignup={() => navigate("/signup")} />} />
           <Route path="/signup" element={<SignupPage onLogin={() => navigate("/login")} />} />
           <Route path="/verify-otp" element={<OtpVerifyPage />} />
+          <Route path="/mfa-challenge" element={<MfaChallengePage />} />
           <Route path="/verify-email" element={<EmailVerifyPage />} />
+          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="*" element={<Navigate to="/login" replace />} />
         </Routes>
       );

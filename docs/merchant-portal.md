@@ -12,6 +12,9 @@ merchant application.
 | Area | API support | Portal status |
 | --- | --- | --- |
 | Human sign-in and merchant membership | OIDC start/callback, session, logout, and merchant selection are implemented | Foundation implemented; requires provider configuration and provisioned memberships |
+| Identity linking | Google, Apple, and Microsoft account linking/unlinking with recent-session and CSRF checks | Implemented; provider callback testing and credentials are still required |
+| MFA and session security | Encrypted TOTP, recovery codes, WebAuthn passkeys, login challenges, session metadata and revocation | Implemented in code; requires schema migration, configured encryption key, and database-backed verification |
+| Business KYB | Profiles, KYB states, invitations, and document metadata | Existing onboarding foundation; Ghana is the initial ownership scope, but required fields await legal/product confirmation; production file storage is not configured |
 | Merchant overview | `GET /merchant/summary` returns transaction counts and ledger-derived captured/refunded totals grouped by currency | Connected; no available-balance or external-payout claims |
 | Transactions | `GET /payments` provides merchant-scoped pagination and status, currency, date, amount, and text filters; `GET /payments/:id` provides the current record and refund capacity | Connected; full provider-attempt and event history is unavailable |
 | Refunds | `GET /refunds` lists tracked requests and legacy ledger aggregates; `POST /payments/:id/refund` reserves capacity and uses idempotency | Connected for authorized roles; ambiguous outcomes are not retried and block new refunds until verified |
@@ -61,15 +64,70 @@ known operational prerequisite, not a self-service workflow.
 
 ## Authentication and Auth0 setup
 
-Auth0 is the recommended identity provider for the portal. ERA uses its existing
-generic OIDC Authorization Code flow; Auth0 Universal Login can present Google,
-Apple, and other connections without putting provider credentials in the
-browser or adding a second authentication system. Google and Apple may also be
-configured directly, but that is optional.
+The portal supports email/password registration as well as configured OIDC
+sign-in. Registration collects a name, country, password confirmation, and
+affirmative consent to the current Terms of Service and Privacy Policy. The
+API persists the name, country, consent timestamps, and policy version labels
+with the credential. It refuses registration unless both policy URLs are HTTPS
+and both policy versions are configured. ERA does not provide legal policy
+text; operators must publish the approved documents and set `ERA_TERMS_URL`,
+`ERA_TERMS_VERSION`, `ERA_PRIVACY_URL`, and `ERA_PRIVACY_VERSION` in the API
+environment. Set the matching public `VITE_TERMS_URL` and `VITE_PRIVACY_URL`
+for the portal build. The Vite configuration loads the root `.env`; only
+variables prefixed with `VITE_` are exposed to browser code.
+Optionally set `VITE_SUPPORT_URL` to an HTTPS support page or a `mailto:` help
+address to expose support access on the public auth screens.
+The development server defaults to port 5173 and proxies API requests to
+`http://localhost:8080`. If the portal must use port 8080, run the API on a
+different port and set `VITE_API_PROXY_TARGET` to that API origin; the portal
+and API cannot listen on the same host port.
 
-The flow is:
+Email signup requires OTP verification before an ERA user is created. A
+verified account without an active merchant membership receives a short-lived,
+onboarding-only session. It can submit one initial business profile and KYB
+draft through `/v1/auth/onboarding/business`; this creates a suspended
+merchant and grants no membership, financial scopes, or payment access.
+Onboarding mutations require the session CSRF token and the configured portal
+origin. The `/auth/session` endpoint marks this session with
+`onboardingRequired: true`, and the portal confines it to the onboarding page.
+Accounts with an active merchant membership continue to receive a regular
+merchant session. Password login requires a verified email; users without an
+active membership continue into the same restricted onboarding flow. Password recovery uses the existing
+`/v1/auth/password-reset-request` and `/v1/auth/password-reset-confirm`
+endpoints, returns a generic request confirmation, and revokes existing
+sessions after a successful reset. Signup mail includes both the one-time code
+and a short-lived email-verification link; password recovery sends a separate
+short-lived single-use reset link. Tokens are hashed in PostgreSQL, previous
+unused tokens are invalidated when a new one is issued, and OTP guesses are
+counted against each active code. Delivery requests are limited by an
+HMAC-protected account/IP bucket and a resend cooldown. SMTP connections have
+bounded network timeouts. When SMTP is missing or rejects a recipient, auth
+flows report that delivery failed; development never writes codes or reset
+links to console logs.
 
-1. A user chooses **Sign in** or **Request access** in ERA.
+Configure `ERA_SMTP_HOST`, `ERA_SMTP_PORT`, `ERA_SMTP_SECURE`,
+`ERA_SMTP_USER`, `ERA_SMTP_PASS`, `ERA_EMAIL_FROM`, and `ERA_PORTAL_ORIGIN`
+before enabling production email auth. Use TLS as required by the SMTP provider,
+verify the sender domain, and publish SPF, DKIM, and DMARC records. ERA does not
+currently process provider bounce webhooks or queue/retry email asynchronously;
+monitor provider delivery status and do not claim delivery from an API request
+alone. Password-reset responses intentionally do not confirm account existence
+or guarantee delivery.
+
+Phone OTP uses the Twilio SDK and validates international E.164 numbers
+(including Ghana `+233`). Configure `ERA_SMS_ACCOUNT_SID`,
+`ERA_SMS_AUTH_TOKEN`, and `ERA_SMS_FROM_NUMBER`, then test with an authorized
+Twilio test destination before enabling it. Missing credentials or provider
+rejection are reported as unavailable; phone verification is not considered
+operational until a real sandbox delivery succeeds.
+
+ERA supports its generic OIDC Authorization Code flow (including Auth0
+Universal Login) and direct Google, Apple, and single-tenant Microsoft Entra ID
+providers. All provider credentials remain server-side.
+
+The OIDC sign-in flow is:
+
+1. A user chooses a configured identity provider on the sign-in page.
 2. ERA starts a server-side OIDC Authorization Code flow with PKCE, state, and
    nonce. Auth0 Universal Login presents the enabled connections.
 3. ERA validates the callback and signed ID token, including issuer, audience,
@@ -77,8 +135,12 @@ The flow is:
 4. Sign-in requires an active ERA user, merchant, and membership. A request
    access callback records a pending request and creates no user, membership,
    session, or access to merchant data.
-5. After administrator provisioning, the user signs in again and ERA creates
-   its own eight-hour session.
+5. After administrator provisioning, the user signs in again. If a verified
+   TOTP or passkey factor is enrolled, ERA requires it before issuing its own
+   eight-hour session.
+6. Users can link or unlink an identity from an active, recently created ERA
+   session. Linking completes a fresh provider authorization; unlinking
+   preserves at least one sign-in/recovery method.
 
 ### Configure Auth0
 
@@ -147,16 +209,103 @@ ERA_PORTAL_ORIGIN=http://localhost:5173
 ERA_ENVIRONMENT=sandbox
 ```
 
+Publish approved policy documents over HTTPS and configure the corresponding
+API variables and portal build-time links:
+
+```dotenv
+ERA_TERMS_URL=https://YOUR_PUBLIC_DOMAIN/terms
+ERA_TERMS_VERSION=2026-01
+ERA_PRIVACY_URL=https://YOUR_PUBLIC_DOMAIN/privacy
+ERA_PRIVACY_VERSION=2026-01
+VITE_TERMS_URL=https://YOUR_PUBLIC_DOMAIN/terms
+VITE_PRIVACY_URL=https://YOUR_PUBLIC_DOMAIN/privacy
+VITE_SUPPORT_URL=https://YOUR_PUBLIC_DOMAIN/support
+```
+
+The version labels must identify the exact documents users accepted. Restart
+the API after changing server variables and rebuild the portal after changing
+`VITE_` variables. Registration remains disabled when the legal documents are
+not configured; do not use placeholder legal documents or URLs in production.
+
 Generate a session secret locally with `openssl rand -base64 48`. In
 production, use HTTPS and a deployment secret manager, set
 `NODE_ENV=production`, and use the exact production callback and portal origin
 registered in Auth0. Restart the API after changing `.env`. Auth0 client
 secrets and tokens are used only by the API.
 
-The direct Google and Apple flows are optional alternatives. They use
-`ERA_GOOGLE_CLIENT_ID`, `ERA_GOOGLE_CLIENT_SECRET`,
-`ERA_GOOGLE_REDIRECT_URI` and the corresponding `ERA_APPLE_*` settings. Do not
-set these when Auth0 is the sole identity provider.
+Direct provider configuration is optional when Auth0 is the sole OIDC provider.
+Register the exact portal callback URL with each provider and keep all client
+secrets in a deployment secret manager:
+
+- Google: OAuth web client ID, client secret, and callback URI in
+  `ERA_GOOGLE_CLIENT_ID`, `ERA_GOOGLE_CLIENT_SECRET`, and
+  `ERA_GOOGLE_REDIRECT_URI`.
+- Apple: Sign in with Apple Services ID (client ID), Team ID, Key ID, and
+  `.p8` private key are needed to create Apple's client-secret JWT. Store the
+  Services ID in `ERA_APPLE_CLIENT_ID`, the generated JWT in
+  `ERA_APPLE_CLIENT_SECRET`, and the callback in `ERA_APPLE_REDIRECT_URI`.
+  Rotate the JWT before its Apple-defined expiry.
+- Microsoft Entra ID: app registration client ID, client secret, tenant GUID,
+  and callback URI in `ERA_MICROSOFT_CLIENT_ID`,
+  `ERA_MICROSOFT_CLIENT_SECRET`, `ERA_MICROSOFT_TENANT_ID`, and
+  `ERA_MICROSOFT_REDIRECT_URI`. The current implementation is single-tenant;
+  the tenant ID must be a GUID.
+
+The callback URI is the API callback path served through the portal origin,
+for example `https://portal.example.com/auth/oidc/microsoft/callback`.
+Provider configuration status only checks that settings exist. Validate each
+real provider sign-in and identity-link/unlink flow before enabling it for
+users.
+
+### MFA and sensitive authentication settings
+
+Set `ERA_SESSION_SECRET` to at least 32 random bytes and
+`ERA_MFA_ENCRYPTION_KEY` to a stable, secret 32-byte key (base64 or 64 hex
+characters). The encryption key protects TOTP secrets at rest; rotating it
+without first decrypting and re-encrypting enrolled secrets makes those
+authenticator factors unusable. Use separate values in local, staging, and
+production secret stores. Do not send secrets in chat or commit them to source
+control.
+
+MFA enrollment, recovery-code regeneration, passkey enrollment, identity
+linking/unlinking, and MFA removal require a session created within five
+minutes. TOTP and WebAuthn login challenges are short-lived and attempt-limited.
+Recovery codes are shown once, stored hashed, and single-use. WebAuthn requires
+a secure browser origin in production; localhost is suitable only for local
+development. SMS remains phone verification only and is not advertised as an
+MFA factor. Existing TOTP rows that contain only one-way hashes cannot be
+converted to encrypted secrets; applying the schema removes those unusable
+factors, so affected users must enroll an authenticator again.
+
+### Configuration and credentials checklist
+
+Supply these values to the deployment operator through the secret manager or
+deployment configuration, not in this repository or chat:
+
+| Purpose | Required values |
+| --- | --- |
+| ERA session/security | `ERA_SESSION_SECRET`, `ERA_MFA_ENCRYPTION_KEY`, `ERA_PORTAL_ORIGIN`; production HTTPS origins and secure-cookie configuration |
+| Core services | PostgreSQL `DATABASE_URL`, Redis `REDIS_URL`, Kafka `KAFKA_BROKERS` |
+| Microsoft sign-in | Entra app client ID, client secret, tenant GUID, exact callback URI |
+| Google sign-in (if enabled) | OAuth client ID, client secret, exact callback URI |
+| Apple sign-in (if enabled) | Services ID, Team ID, Key ID, `.p8` private key to create a client-secret JWT, exact callback URI |
+| Email OTP and recovery | SMTP host, port, TLS mode, username/password, sender address/name, verified sending domain, SPF/DKIM/DMARC; test recipient |
+| SMS phone verification (if enabled) | Twilio Account SID, Auth Token, E.164 sender number, permitted test recipient |
+| Registration consent | Public HTTPS Terms and Privacy URLs plus immutable version labels (`ERA_TERMS_*`, `ERA_PRIVACY_*`); matching `VITE_*` URLs for portal build |
+| Production KYB documents | Metadata-only is the temporary choice; no object-storage credentials are needed yet. Before storing file contents, choose the provider, bucket/container, region, encryption/KMS, retention, and access policy |
+
+Auth0 can be used instead of direct Google/Apple/Microsoft configuration via
+`ERA_OIDC_ISSUER`, `ERA_OIDC_CLIENT_ID`, `ERA_OIDC_CLIENT_SECRET`, and
+`ERA_OIDC_REDIRECT_URI`. The Auth0 app must be configured with the provider
+connections and policies you expect; ERA cannot verify those settings from
+environment-variable presence alone.
+
+Phase 3/4 are not certified complete until the schema is applied to an
+approved environment, focused and database-backed tests pass, and each enabled
+external provider/delivery service is tested with real credentials. Production
+KYB file storage remains open. Ghana is the initial beneficial-ownership
+jurisdiction, but field requirements await legal/product confirmation. No
+production-readiness or live-payment-processing claim is implied.
 
 The API status endpoint reports which providers are configured and the names of
 missing environment variables, never their values:
@@ -261,13 +410,14 @@ in browser local storage so both screens can share it; other sample actions stay
 in memory. Reset the admin demo to clear shared requests. Neither demo makes API
 requests or grants real access. Both routes are disabled in production builds.
 
-### Signup, approval, and first-user provisioning
+### Account registration, approval, and first-user provisioning
 
+Email/password registration creates a credential only after consent and
+successful OTP verification; it does not create a merchant membership.
 **Sign in** is for a user whose verified email already has an active ERA
-membership. **Request access** authenticates the person and records a pending
-request only. Pending users do not receive a portal user, membership, session,
-or access to financial APIs. ERA does not create an administrator from a
-Google, Apple, or Auth0 login.
+membership. An OIDC access request records a pending request only. Pending
+users do not receive merchant access or a session. ERA does not create an
+administrator from a Google, Apple, or Auth0 login.
 
 For a local first user:
 
@@ -305,7 +455,10 @@ creates merchants. Use only a trusted operator shell and turn the provisioning
 gate back off immediately afterward. Production provisioning requires
 `ERA_ENVIRONMENT=live`, matching `--environment live`, and the same explicit
 operator gate. The audit table is `portal_membership_provisioning_audit`.
-Supported roles are `owner`, `admin`, `developer`, `finance`, and `viewer`.
+Supported merchant membership roles are `owner`, `admin`, `developer`,
+`finance`, `viewer`, `operator`, and `auditor`. The new `operator` and
+`auditor` scopes are intentionally limited; a role assignment does not bypass
+merchant membership or tenant checks.
 
 The API checks active user, membership, and merchant status on each request and
 on merchant selection. Suspended or removed memberships cannot access

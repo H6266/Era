@@ -8,20 +8,26 @@ export default function EmailVerifyPage() {
   const [email, setEmail] = useState("");
   const [token, setToken] = useState("");
   const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isResending, setIsResending] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
 
   useEffect(() => {
     const state = location.state as { email?: string } | null;
-    setEmail(state?.email ?? searchParams.get("email") ?? "");
-    setToken(searchParams.get("t") ?? "");
-  }, [location, searchParams]);
+    const emailFromLink = state?.email ?? searchParams.get("email") ?? "";
+    const tokenFromLink = searchParams.get("t") ?? "";
+    setEmail(emailFromLink);
+    setToken(tokenFromLink);
+    if (tokenFromLink) window.history.replaceState(window.history.state, "", "/verify-email");
+  }, [location.state, navigate, searchParams]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    setStatus("");
     if (!email || !token) {
       setError("Email and verification token are required.");
       return;
@@ -30,7 +36,7 @@ export default function EmailVerifyPage() {
     try {
       const body: AuthVerifyEmailRequest = { email, token };
       await portalApi.verifyEmail(body);
-      navigate("/login");
+      navigate("/login", { state: { emailVerified: true } });
     } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : "Verification failed. Please try again.";
@@ -42,11 +48,16 @@ export default function EmailVerifyPage() {
 
   const handleResend = async () => {
     setError("");
+    setStatus("");
     if (!email) return;
+    setIsResending(true);
     try {
-      await portalApi.resendOtp({ email, purpose: "email_change" });
-    } catch {
-      // Ignore resend errors
+      await portalApi.resendOtp({ email, purpose: "signup" });
+      navigate("/verify-otp", { state: { email, purpose: "signup" } });
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "The verification message could not be resent.");
+    } finally {
+      setIsResending(false);
     }
   };
 
@@ -67,6 +78,11 @@ export default function EmailVerifyPage() {
         {error && (
           <div className="auth-notice auth-notice-error" role="alert">
             {error}
+          </div>
+        )}
+        {status && (
+          <div className="auth-notice auth-notice-success" role="status">
+            {status}
           </div>
         )}
 
@@ -107,8 +123,8 @@ export default function EmailVerifyPage() {
 
         <p className="auth-footer">
           Didn't receive the email?{" "}
-          <button className="auth-link" type="button" onClick={handleResend} disabled={!email}>
-            Resend
+          <button className="auth-link" type="button" onClick={handleResend} disabled={!email || isResending}>
+            {isResending ? "Resending…" : "Resend"}
           </button>
         </p>
         <p className="auth-footer">

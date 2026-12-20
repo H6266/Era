@@ -1,3 +1,5 @@
+import twilio from "twilio";
+
 export interface SMSProviderConfig {
   accountSid: string;
   authToken: string;
@@ -28,29 +30,22 @@ class SmsService {
     to: string;
     body: string;
   }): Promise<SMSDeliveryResult> {
+    if (process.env.NODE_ENV !== "production" && process.env.ERA_SMS_TEST_MODE === "true") {
+      return { accepted: true, messageId: "test-captured", error: null };
+    }
     if (!this.configured) {
-      if (process.env.NODE_ENV === "production") {
-        return {
-          accepted: false,
-          messageId: null,
-          error: "sms_service_not_configured",
-        };
-      }
-      // Development: log instead of sending
-      // eslint-disable-next-line no-console
-      console.log(`[ERA SMS] To: ${options.to} | Body: ${options.body}`);
       return {
-        accepted: true,
-        messageId: "dev-logged",
-        error: null,
+        accepted: false,
+        messageId: null,
+        error: "sms_service_not_configured",
       };
     }
 
     try {
-      // Twilio integration — lazy import so the package is optional
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const twilio = require("twilio");
-      const client = twilio(this.getAccountSid(), this.getAuthToken());
+      const client = twilio(this.getAccountSid(), this.getAuthToken(), {
+        timeout: 15_000,
+        autoRetry: false,
+      });
       const message = await client.messages.create({
         body: options.body,
         from: this.getFromNumber(),
@@ -65,7 +60,7 @@ class SmsService {
       return {
         accepted: false,
         messageId: null,
-        error: _err instanceof Error ? _err.message : "sms_send_failed",
+        error: "sms_delivery_failed",
       };
     }
   }

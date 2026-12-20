@@ -1,8 +1,10 @@
 import { useState, useEffect } from "react";
 import { Mail, ArrowRight, Loader2 } from "lucide-react";
 import { useNavigate, useLocation, useSearchParams } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { portalApi, type AuthVerifyOtpRequest } from "../../api";
 import "../../features/auth/auth.css";
+import { getPublicAuthLinks } from "./auth-links";
 
 const OTP_LENGTH = 6;
 
@@ -16,12 +18,17 @@ export default function OtpVerifyPage() {
   const [email, setEmail] = useState("");
   const [purpose, setPurpose] = useState<"login" | "signup">("login");
   const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const [signupHasMembership, setSignupHasMembership] = useState<boolean | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isResending, setIsResending] = useState(false);
   const [resendEnabled, setResendEnabled] = useState(false);
   const [resendCountdown, setResendCountdown] = useState(0);
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const location = useLocation();
   const [searchParams] = useSearchParams();
+  const supportUrl = getPublicAuthLinks().supportUrl;
 
   useEffect(() => {
     const state = location.state as OtpState;
@@ -51,6 +58,7 @@ export default function OtpVerifyPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
+    setStatus("");
     if (code.length !== OTP_LENGTH) {
       setError("Please enter a complete 6-digit code.");
       return;
@@ -60,17 +68,23 @@ export default function OtpVerifyPage() {
       const body: AuthVerifyOtpRequest = { email, otp: code, purpose };
       const result = await portalApi.verifyOtp(body);
 
-      if (purpose === "signup") {
-        if (result.emailVerified && !result.hasMembership) {
-          navigate("/login");
-          return;
-        }
-        navigate("/login");
+      if (purpose === "login" && result.requiresMfa) {
+        navigate("/mfa-challenge");
         return;
       }
 
+      if (purpose === "signup") {
+        if (result.emailVerified && result.sessionCreated) {
+          setSignupHasMembership(result.hasMembership ?? false);
+          await queryClient.invalidateQueries({ queryKey: ["portal-session"] });
+          navigate(result.onboardingRequired ? "/onboarding" : "/");
+          return;
+        }
+      }
+
       if (purpose === "login" && result.sessionCreated) {
-        navigate("/");
+        await queryClient.invalidateQueries({ queryKey: ["portal-session"] });
+        navigate(result.onboardingRequired ? "/onboarding" : "/");
         return;
       }
 
@@ -86,12 +100,17 @@ export default function OtpVerifyPage() {
 
   const handleResend = async () => {
     setError("");
+    setStatus("");
     setResendEnabled(false);
     setResendCountdown(60);
+    setIsResending(true);
     try {
       await portalApi.resendOtp({ email, purpose });
-    } catch {
-      // Ignore resend errors; the user can retry later
+      setStatus("A new verification code was requested. Check your inbox.");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "The code could not be resent. Please try again.");
+    } finally {
+      setIsResending(false);
     }
   };
 
@@ -129,6 +148,11 @@ export default function OtpVerifyPage() {
         {error && (
           <div className="auth-notice auth-notice-error" role="alert">
             {error}
+          </div>
+        )}
+        {status && (
+          <div className="auth-notice auth-notice-success" role="status">
+            {status}
           </div>
         )}
 
@@ -177,15 +201,25 @@ export default function OtpVerifyPage() {
           type="button"
           className="auth-link"
           onClick={handleResend}
-          disabled={!resendEnabled}
+          disabled={!resendEnabled || isResending}
         >
-          {resendEnabled ? "Resend code" : `Resend code in ${resendCountdown}s`}
+          {isResending ? "Resending…" : resendEnabled ? "Resend code" : `Resend code in ${resendCountdown}s`}
         </button>
 
         <p className="auth-footer">
-          <button className="auth-link" type="button" onClick={handleBack}>
-            ← Back
-          </button>
+          {purpose === "signup" && status && signupHasMembership ? (
+            <button className="auth-link" type="button" onClick={() => navigate("/login")}>
+              Continue to sign in
+            </button>
+          ) : purpose === "signup" && status && supportUrl ? (
+            <a className="auth-link" href={supportUrl} target="_blank" rel="noreferrer">
+              Contact ERA support
+            </a>
+          ) : (
+            <button className="auth-link" type="button" onClick={handleBack}>
+              ← Back
+            </button>
+          )}
         </p>
       </div>
     </main>
