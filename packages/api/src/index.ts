@@ -59,6 +59,7 @@ import { router as developerPlatformRouter, closeEngine as closeDevEngine } from
 import { router as missingModulesRouter, closeEngine as closeMissingModulesEngine } from "./routes/missing-modules.js";
 import { router as securityRouter } from "./routes/security.js";
 import { authRouter } from "./routes/auth.js";
+import { businessRouter } from "./routes/business-onboarding.js";
 import {
   initTracing,
   shutdownTracing,
@@ -166,6 +167,7 @@ app.use("/v1", developerPlatformRouter);
 app.use("/v1", missingModulesRouter);
 app.use("/v1", securityRouter);
 app.use("/v1", authRouter);
+app.use("/v1", businessRouter);
 
 // Backward-compatible root mount for existing portals and SDK clients.
 // New integrations should use the /v1 namespace.
@@ -203,6 +205,7 @@ app.use("/", developerPlatformRouter);
 app.use("/", missingModulesRouter);
 app.use("/", securityRouter);
 app.use("/", authRouter);
+app.use("/", businessRouter);
 
 const close = async () => {
   await Promise.all([closeEngine(), closeV1Engine(), closeDevEngine(), closeMissingModulesEngine(), platformAdmin.close()]);

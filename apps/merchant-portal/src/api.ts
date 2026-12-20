@@ -216,6 +216,96 @@ export interface AuthMfaRemoveMethodResponse {
   message: string;
 }
 
+export interface BusinessProfile {
+  id: string;
+  merchantId: string;
+  legalName: string;
+  tradingName: string | null;
+  country: string;
+  businessType: string;
+  industry: string | null;
+  registrationNumber: string | null;
+  taxIdentificationNumber: string | null;
+  registeredAddressLine1: string | null;
+  registeredAddressLine2: string | null;
+  registeredAddressCity: string | null;
+  registeredAddressState: string | null;
+  registeredAddressPostalCode: string | null;
+  registeredAddressCountry: string | null;
+  operatingAddressLine1: string | null;
+  operatingAddressLine2: string | null;
+  operatingAddressCity: string | null;
+  operatingAddressState: string | null;
+  operatingAddressPostalCode: string | null;
+  operatingAddressCountry: string | null;
+  website: string | null;
+  contactEmail: string | null;
+  contactPhone: string | null;
+  registrationDate: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KybApplication {
+  id: string;
+  merchantId: string;
+  userId: string | null;
+  status: string;
+  submittedAt: string | null;
+  reviewedAt: string | null;
+  reviewedBy: string | null;
+  rejectionReason: string | null;
+  additionalInfoRequestedAt: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KybDocument {
+  id: string;
+  kybApplicationId: string;
+  merchantId: string;
+  documentType: string;
+  documentName: string;
+  storageKey: string;
+  contentType: string;
+  sizeBytes: number;
+  sha256: string;
+  status: string;
+  reviewedBy: string | null;
+  rejectionReason: string | null;
+  reviewedAt: string | null;
+  expiresAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Invitation {
+  id: string;
+  merchantId: string;
+  invitedByUserId: string;
+  invitedEmail: string;
+  role: string;
+  status: string;
+  tokenHash: string;
+  expiresAt: string;
+  acceptedAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OnboardingStatus {
+  emailVerified: boolean;
+  phoneVerified: boolean;
+  mfaEnrolled: boolean;
+  businessProfileComplete: boolean;
+  kybStatus: string | null;
+  kybApplication: KybApplication | null;
+  hasMembership: boolean;
+  nextAction: string;
+}
+
 export type ApiScope =
   | "payments:write"
   | "payments:read"
@@ -809,5 +899,112 @@ export const portalApi = {
     }),
   startLogin: (provider: PortalAuthProvider, intent: PortalAuthIntent) => {
     window.location.assign(`/auth/oidc/${provider}/start?intent=${intent}`);
-  }
+  },
+  registerBusiness: (body: {
+    legalName: string;
+    tradingName?: string;
+    country: string;
+    businessType: string;
+    industry?: string;
+    registrationNumber?: string;
+    taxIdentificationNumber?: string;
+    registeredAddressLine1?: string;
+    registeredAddressLine2?: string;
+    registeredAddressCity?: string;
+    registeredAddressState?: string;
+    registeredAddressPostalCode?: string;
+    registeredAddressCountry?: string;
+    operatingAddressLine1?: string;
+    operatingAddressLine2?: string;
+    operatingAddressCity?: string;
+    operatingAddressState?: string;
+    operatingAddressPostalCode?: string;
+    operatingAddressCountry?: string;
+    website?: string;
+    contactEmail?: string;
+    contactPhone?: string;
+    registrationDate?: string;
+  }) =>
+    request<{ business: BusinessProfile; message: string }>("/v1/businesses/register", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getBusinessProfile: () =>
+    request<{ business: BusinessProfile }>("/v1/businesses/profile"),
+  updateBusinessProfile: (body: Partial<{
+    legalName: string;
+    tradingName: string;
+    country: string;
+    businessType: string;
+    industry: string;
+    registrationNumber: string;
+    taxIdentificationNumber: string;
+    registeredAddressLine1: string;
+    registeredAddressLine2: string;
+    registeredAddressCity: string;
+    registeredAddressState: string;
+    registeredAddressPostalCode: string;
+    registeredAddressCountry: string;
+    operatingAddressLine1: string;
+    operatingAddressLine2: string;
+    operatingAddressCity: string;
+    operatingAddressState: string;
+    operatingAddressPostalCode: string;
+    operatingAddressCountry: string;
+    website: string;
+    contactEmail: string;
+    contactPhone: string;
+    registrationDate: string;
+  }>) =>
+    request<{ business: BusinessProfile; message: string }>("/v1/businesses/profile", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  getKybApplication: () =>
+    request<{ kybApplication: KybApplication | null }>("/v1/businesses/kyb"),
+  startKyb: () =>
+    request<{ kybApplication: KybApplication; message: string }>("/v1/businesses/kyb/start", {
+      method: "POST",
+    }),
+  transitionKyb: (body: {
+    status: string;
+    rejectionReason?: string;
+  }) =>
+    request<{ kybApplication: KybApplication; message: string }>("/v1/businesses/kyb/transition", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  uploadKybDocument: (body: {
+    documentType: string;
+    documentName: string;
+    storageKey: string;
+    contentType: string;
+    sizeBytes: number;
+    sha256: string;
+    expiryDate?: string;
+  }) =>
+    request<{ document: KybDocument; message: string }>("/v1/businesses/kyb/documents", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  listKybDocuments: () =>
+    request<{ documents: KybDocument[] }>("/v1/businesses/kyb/documents"),
+  createInvitation: (body: { invitedEmail: string; role: string }) =>
+    request<{ invitation: Invitation; token: string; message: string }>("/v1/businesses/invitations", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getInvitations: () =>
+    request<{ invitations: Invitation[] }>("/v1/businesses/invitations"),
+  revokeInvitation: (invitationId: string) =>
+    request<void>(`/v1/businesses/invitations/${encodeURIComponent(invitationId)}`, {
+      method: "DELETE",
+    }),
+  acceptInvitation: (token: string) =>
+    request<{ merchantId: string; role: string; message: string }>("/v1/businesses/invitations/accept", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+  getOnboardingStatus: () =>
+    request<{ onboarding: OnboardingStatus }>("/v1/auth/onboarding-status"),
 };

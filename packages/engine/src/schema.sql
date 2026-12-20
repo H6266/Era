@@ -1052,3 +1052,111 @@ CREATE INDEX IF NOT EXISTS idx_otp_tokens_email ON otp_tokens(email);
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_token ON otp_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_expires ON otp_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS idx_otp_tokens_phone ON otp_tokens(phone);
+
+-- Business profiles — extended merchant information for KYB/onboarding
+CREATE TABLE IF NOT EXISTS business_profiles (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  legal_name TEXT NOT NULL,
+  trading_name TEXT,
+  country TEXT NOT NULL,
+  business_type TEXT NOT NULL CHECK (business_type IN (
+    'registered_company', 'sole_proprietor', 'freelancer', 'partnership', 'other'
+  )),
+  industry TEXT,
+  registration_number TEXT,
+  tax_identification_number TEXT,
+  registered_address_line1 TEXT,
+  registered_address_line2 TEXT,
+  registered_address_city TEXT,
+  registered_address_state TEXT,
+  registered_address_postal_code TEXT,
+  registered_address_country TEXT,
+  operating_address_line1 TEXT,
+  operating_address_line2 TEXT,
+  operating_address_city TEXT,
+  operating_address_state TEXT,
+  operating_address_postal_code TEXT,
+  operating_address_country TEXT,
+  website TEXT,
+  contact_email TEXT,
+  contact_phone TEXT,
+  registration_date DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_profiles_merchant ON business_profiles(merchant_id);
+CREATE INDEX IF NOT EXISTS idx_business_profiles_country ON business_profiles(country);
+CREATE INDEX IF NOT EXISTS idx_business_profiles_type ON business_profiles(business_type);
+
+-- KYB (Know Your Business) applications — verification state machine
+CREATE TABLE IF NOT EXISTS kyb_applications (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
+  status TEXT NOT NULL CHECK (status IN (
+    'NOT_STARTED', 'IN_PROGRESS', 'SUBMITTED', 'UNDER_REVIEW',
+    'ADDITIONAL_INFORMATION_REQUIRED', 'APPROVED', 'REJECTED', 'EXPIRED', 'SUSPENDED'
+  )) DEFAULT 'NOT_STARTED',
+  submitted_at TIMESTAMPTZ,
+  reviewed_at TIMESTAMPTZ,
+  reviewed_by TEXT,
+  rejection_reason TEXT,
+  additional_info_requested_at TIMESTAMPTZ,
+  expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_kyb_applications_merchant ON kyb_applications(merchant_id);
+CREATE INDEX IF NOT EXISTS idx_kyb_applications_status ON kyb_applications(status);
+CREATE INDEX IF NOT EXISTS idx_kyb_applications_updated ON kyb_applications(updated_at DESC);
+
+-- KYB documents — references to securely stored verification documents
+CREATE TABLE IF NOT EXISTS kyb_documents (
+  id TEXT PRIMARY KEY,
+  kyb_application_id TEXT NOT NULL REFERENCES kyb_applications(id) ON DELETE CASCADE,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  document_type TEXT NOT NULL CHECK (document_type IN (
+    'certificate_of_incorporation', 'business_registration', 'tax_identification',
+    'proof_of_address', 'government_id', 'beneficial_ownership', 'authorization_letter', 'other'
+  )),
+  document_name TEXT NOT NULL,
+  storage_key TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL,
+  sha256 TEXT NOT NULL,
+  expiry_date DATE,
+  status TEXT NOT NULL CHECK (status IN ('uploaded', 'under_review', 'accepted', 'rejected')) DEFAULT 'uploaded',
+  review_notes TEXT,
+  uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  reviewed_at TIMESTAMPTZ,
+  reviewed_by TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_kyb_documents_application ON kyb_documents(kyb_application_id);
+CREATE INDEX IF NOT EXISTS idx_kyb_documents_merchant ON kyb_documents(merchant_id);
+CREATE INDEX IF NOT EXISTS idx_kyb_documents_status ON kyb_documents(status);
+
+-- Portal invitations — secure single-use invitation tokens for team members
+CREATE TABLE IF NOT EXISTS portal_invitations (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  invited_by UUID REFERENCES portal_users(id) ON DELETE SET NULL,
+  invited_email TEXT NOT NULL,
+  invited_email_hash TEXT NOT NULL,
+  role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'developer', 'finance', 'viewer')),
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  accepted_at TIMESTAMPTZ,
+  accepted_by UUID REFERENCES portal_users(id) ON DELETE SET NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending', 'accepted', 'revoked', 'expired')) DEFAULT 'pending',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_invitations_merchant ON portal_invitations(merchant_id, status);
+CREATE INDEX IF NOT EXISTS idx_portal_invitations_email ON portal_invitations(invited_email_hash);
+CREATE INDEX IF NOT EXISTS idx_portal_invitations_token ON portal_invitations(token_hash);
+CREATE INDEX IF NOT EXISTS idx_portal_invitations_expires ON portal_invitations(expires_at);
