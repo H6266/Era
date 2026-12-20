@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS merchant_portal_sessions (
   user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
   selected_merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   auth_provider TEXT NOT NULL DEFAULT 'custom'
-    CHECK (auth_provider IN ('google', 'apple', 'custom')),
+    CHECK (auth_provider IN ('google', 'apple', 'custom', 'password')),
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS portal_auth_events (
   id UUID PRIMARY KEY,
   user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
   email_hash TEXT,
-  provider TEXT NOT NULL CHECK (provider IN ('google', 'apple', 'custom')),
+  provider TEXT NOT NULL CHECK (provider IN ('google', 'apple', 'custom', 'password')),
   event TEXT NOT NULL CHECK (event IN (
     'login_started', 'login_succeeded', 'login_denied', 'signup_requested', 'logout'
   )),
@@ -138,6 +138,81 @@ CREATE INDEX IF NOT EXISTS idx_portal_auth_events_user_created
   ON portal_auth_events (user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_portal_auth_events_email_created
   ON portal_auth_events (email_hash, created_at DESC);
+
+-- Password recovery tokens (single-use, time-limited)
+CREATE TABLE IF NOT EXISTS portal_recovery_tokens (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL,
+  email_hash TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_portal_recovery_tokens_active
+  ON portal_recovery_tokens (user_id) WHERE used_at IS NULL AND expires_at > NOW();
+CREATE INDEX IF NOT EXISTS idx_portal_recovery_tokens_token
+  ON portal_recovery_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS idx_portal_recovery_tokens_expires
+  ON portal_recovery_tokens (expires_at);
+
+-- Multi-factor authentication methods
+CREATE TABLE IF NOT EXISTS portal_mfa_methods (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  method_type TEXT NOT NULL CHECK (method_type IN ('totp', 'webauthn', 'sms')),
+  name TEXT NOT NULL,
+  secret_hash TEXT,
+  credential_id TEXT,
+  public_key TEXT,
+  is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  is_primary BOOLEAN NOT NULL DEFAULT FALSE,
+  last_used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_mfa_methods_user
+  ON portal_mfa_methods (user_id, is_verified);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_portal_mfa_methods_primary
+  ON portal_mfa_methods (user_id) WHERE is_primary = TRUE;
+
+-- Recovery codes (hashed, single-use)
+CREATE TABLE IF NOT EXISTS portal_recovery_codes (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES portal_users(id) ON DELETE CASCADE,
+  code_hash TEXT NOT NULL,
+  used_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_recovery_codes_user
+  ON portal_recovery_codes (user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_portal_recovery_codes_hash
+  ON portal_recovery_codes (code_hash);
+
+-- Login history for security monitoring
+CREATE TABLE IF NOT EXISTS portal_login_history (
+  id UUID PRIMARY KEY,
+  user_id UUID REFERENCES portal_users(id) ON DELETE SET NULL,
+  email TEXT,
+  ip_address TEXT,
+  user_agent TEXT,
+  success BOOLEAN NOT NULL,
+  failure_reason TEXT,
+  mfa_required BOOLEAN NOT NULL DEFAULT FALSE,
+  mfa_completed BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_portal_login_history_user_created
+  ON portal_login_history (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_portal_login_history_email_created
+  ON portal_login_history (email, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_portal_login_history_created
+  ON portal_login_history (created_at DESC);
 
 CREATE TABLE IF NOT EXISTS platform_admin_oidc_requests (
   state_hash TEXT PRIMARY KEY,

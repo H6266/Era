@@ -202,6 +202,7 @@ app.use("/", v1Router);
 app.use("/", developerPlatformRouter);
 app.use("/", missingModulesRouter);
 app.use("/", securityRouter);
+app.use("/", authRouter);
 
 const close = async () => {
   await Promise.all([closeEngine(), closeV1Engine(), closeDevEngine(), closeMissingModulesEngine(), platformAdmin.close()]);

@@ -2,6 +2,7 @@ import { Pool, type PoolClient } from "pg";
 import type { Response } from "express";
 import {
   createHash,
+  createHmac,
   randomBytes,
   randomUUID,
   scrypt,
@@ -453,4 +454,421 @@ export async function recordPasswordAuthEvent(
   } finally {
     client.release();
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Password recovery tokens                                           */
+/* ------------------------------------------------------------------ */
+
+const RECOVERY_TTL_MINUTES = 30;
+
+export interface RecoveryTokenRow {
+  id: string;
+  user_id: string;
+  token_hash: string;
+  email: string;
+  expires_at: Date;
+  used_at: Date | null;
+}
+
+export async function createRecoveryToken(
+  pool: Pool,
+  userId: string,
+  email: string,
+  ttlMinutes: number = RECOVERY_TTL_MINUTES
+): Promise<{ token: string; tokenHash: string; expiresAt: Date }> {
+  const token = randomBytes(32).toString("hex");
+  const tokenHash = hashOtpToken(token);
+  const id = randomUUID();
+  const normalizedEmail = normalizeEmail(email);
+  const expiresAt = new Date(Date.now() + ttlMinutes * 60 * 1000);
+  const secret = process.env.ERA_SESSION_SECRET ?? "";
+
+  await pool.query(
+    `INSERT INTO portal_recovery_tokens (id, user_id, token_hash, email, email_hash, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [id, userId, tokenHash, normalizedEmail, emailHash(normalizedEmail, secret), expiresAt]
+  );
+
+  return { token, tokenHash, expiresAt };
+}
+
+export async function consumeRecoveryToken(
+  pool: Pool,
+  token: string
+): Promise<{ userId: string; email: string } | null> {
+  const tokenHash = hashOtpToken(token);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const result = await client.query<RecoveryTokenRow>(
+      `SELECT id, user_id, token_hash, email, expires_at, used_at
+       FROM portal_recovery_tokens
+       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > NOW()
+       FOR UPDATE`,
+      [tokenHash]
+    );
+
+    const row = result.rows[0];
+    if (!row) {
+      await client.query("ROLLBACK");
+      return null;
+    }
+
+    await client.query(
+      `UPDATE portal_recovery_tokens SET used_at = NOW() WHERE id = $1`,
+      [row.id]
+    );
+
+    await client.query("COMMIT");
+
+    return { userId: row.user_id, email: row.email };
+  } catch (_err) {
+    await client.query("ROLLBACK");
+    throw _err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function cleanupExpiredRecoveryTokens(pool: Pool): Promise<void> {
+  await pool.query(`DELETE FROM portal_recovery_tokens WHERE expires_at <= NOW() OR used_at IS NOT NULL`);
+}
+
+/* ------------------------------------------------------------------ */
+/* MFA — TOTP                                                         */
+/* ------------------------------------------------------------------ */
+
+const TOTP_PERIOD_SECONDS = 30;
+const TOTP_CODE_DIGITS = 6;
+const TOTP_SECRET_BYTES = 20;
+
+const BASE32_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+export function generateTotpSecret(): string {
+  const bytes = randomBytes(TOTP_SECRET_BYTES);
+  let result = "";
+  let bits = 0;
+  let value = 0;
+
+  for (let i = 0; i < bytes.length; i++) {
+    value = (value << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 5) {
+      result += BASE32_CHARS[(value >> (bits - 5)) & 0x1f];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    result += BASE32_CHARS[(value << (5 - bits)) & 0x1f];
+  }
+  return result;
+}
+
+export function hashTotpSecret(secret: string): string {
+  return createHash("sha256").update(secret).digest("hex");
+}
+
+function decodeBase32Secret(secret: string): Buffer {
+  const normalized = secret.replace(/[^A-Z2-7]/g, "").toUpperCase();
+  let buffer = Buffer.alloc(0);
+  let bits = 0;
+  let value = 0;
+  const output: number[] = [];
+
+  for (let i = 0; i < normalized.length; i++) {
+    const char = normalized[i];
+    const digit = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(char);
+    if (digit < 0) continue;
+    value = (value << 5) | digit;
+    bits += 5;
+    if (bits >= 8) {
+      output.push((value >> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(output);
+}
+
+export function generateTotpCode(secret: string, time: number = Math.floor(Date.now() / 1000)): string {
+  const key = decodeBase32Secret(secret);
+  const counter = Buffer.alloc(8);
+  counter.writeBigInt64BE(BigInt(Math.floor(time / TOTP_PERIOD_SECONDS)), 0);
+
+  const hmac = createHmac("sha1", key).update(counter).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const binary =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+
+  const code = (binary % 10 ** TOTP_CODE_DIGITS).toString().padStart(TOTP_CODE_DIGITS, "0");
+  return code;
+}
+
+export function verifyTotpCode(secret: string, code: string): boolean {
+  const now = Math.floor(Date.now() / 1000);
+  for (let i = -1; i <= 1; i++) {
+    const candidate = generateTotpCode(secret, now + i * TOTP_PERIOD_SECONDS);
+    if (candidate === code) return true;
+  }
+  return false;
+}
+
+export function generateRecoveryCodes(count: number = 10): string[] {
+  const codes: string[] = [];
+  for (let i = 0; i < count; i++) {
+    codes.push(randomBytes(4).toString("hex").toUpperCase().match(/.{1,4}/g)!.join("-"));
+  }
+  return codes;
+}
+
+export function hashRecoveryCode(code: string): string {
+  return createHash("sha256").update(code).digest("hex");
+}
+
+/* ------------------------------------------------------------------ */
+/* MFA methods                                                        */
+/* ------------------------------------------------------------------ */
+
+export interface MfaMethodRow {
+  id: string;
+  user_id: string;
+  method_type: string;
+  name: string;
+  secret_hash: string | null;
+  credential_id: string | null;
+  public_key: string | null;
+  is_verified: boolean;
+  is_primary: boolean;
+  last_used_at: Date | null;
+}
+
+export async function findMfaMethods(pool: Pool, userId: string): Promise<MfaMethodRow[]> {
+  const result = await pool.query(
+    `SELECT id, user_id, method_type, name, secret_hash, credential_id, public_key,
+            is_verified, is_primary, last_used_at
+     FROM portal_mfa_methods
+     WHERE user_id = $1
+     ORDER BY is_primary DESC, created_at ASC`,
+    [userId]
+  );
+  return result.rows.map((row) => ({
+    id: row.id,
+    user_id: row.user_id,
+    method_type: row.method_type,
+    name: row.name,
+    secret_hash: row.secret_hash,
+    credential_id: row.credential_id,
+    public_key: row.public_key,
+    is_verified: row.is_verified,
+    is_primary: row.is_primary,
+    last_used_at: row.last_used_at,
+  }));
+}
+
+export async function createMfaMethod(
+  pool: Pool,
+  userId: string,
+  methodType: "totp" | "webauthn" | "sms",
+  name: string,
+  secretHash: string | null = null,
+  credentialId: string | null = null,
+  publicKey: string | null = null,
+  isPrimary: boolean = false
+): Promise<MfaMethodRow> {
+  const id = randomUUID();
+
+  if (isPrimary) {
+    await pool.query(
+      `UPDATE portal_mfa_methods SET is_primary = FALSE WHERE user_id = $1`,
+      [userId]
+    );
+  }
+
+  const result = await pool.query(
+    `INSERT INTO portal_mfa_methods
+       (id, user_id, method_type, name, secret_hash, credential_id, public_key, is_primary)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     RETURNING id, user_id, method_type, name, secret_hash, credential_id, public_key,
+               is_verified, is_primary, last_used_at`,
+    [id, userId, methodType, name, secretHash, credentialId, publicKey, isPrimary]
+  );
+
+  return {
+    id: result.rows[0].id,
+    user_id: result.rows[0].user_id,
+    method_type: result.rows[0].method_type,
+    name: result.rows[0].name,
+    secret_hash: result.rows[0].secret_hash,
+    credential_id: result.rows[0].credential_id,
+    public_key: result.rows[0].public_key,
+    is_verified: result.rows[0].is_verified,
+    is_primary: result.rows[0].is_primary,
+    last_used_at: result.rows[0].last_used_at,
+  };
+}
+
+export async function verifyMfaMethod(
+  pool: Pool,
+  methodId: string
+): Promise<void> {
+  await pool.query(
+    `UPDATE portal_mfa_methods SET is_verified = TRUE, updated_at = NOW() WHERE id = $1`,
+    [methodId]
+  );
+}
+
+export async function deleteMfaMethod(pool: Pool, methodId: string): Promise<boolean> {
+  const result = await pool.query(
+    `DELETE FROM portal_mfa_methods WHERE id = $1 RETURNING id`,
+    [methodId]
+  );
+  return result.rows.length > 0;
+}
+
+export async function findPrimaryMfaMethod(pool: Pool, userId: string): Promise<MfaMethodRow | null> {
+  const result = await pool.query(
+    `SELECT id, user_id, method_type, name, secret_hash, credential_id, public_key,
+            is_verified, is_primary, last_used_at
+     FROM portal_mfa_methods
+     WHERE user_id = $1 AND is_primary = TRUE AND is_verified = TRUE
+     LIMIT 1`,
+    [userId]
+  );
+  if (!result.rows[0]) return null;
+  const row = result.rows[0];
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    method_type: row.method_type,
+    name: row.name,
+    secret_hash: row.secret_hash,
+    credential_id: row.credential_id,
+    public_key: row.public_key,
+    is_verified: row.is_verified,
+    is_primary: row.is_primary,
+    last_used_at: row.last_used_at,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Recovery codes                                                     */
+/* ------------------------------------------------------------------ */
+
+export async function createRecoveryCodes(
+  pool: Pool,
+  userId: string,
+  codes: string[]
+): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`DELETE FROM portal_recovery_codes WHERE user_id = $1`, [userId]);
+
+    for (const code of codes) {
+      const codeHash = hashRecoveryCode(code);
+      await client.query(
+        `INSERT INTO portal_recovery_codes (id, user_id, code_hash)
+         VALUES ($1, $2, $3)`,
+        [randomUUID(), userId, codeHash]
+      );
+    }
+
+    await client.query("COMMIT");
+  } catch (_err) {
+    await client.query("ROLLBACK");
+    throw _err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function consumeRecoveryCode(
+  pool: Pool,
+  userId: string,
+  code: string
+): Promise<boolean> {
+  const codeHash = hashRecoveryCode(code);
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const result = await pool.query(
+      `SELECT id FROM portal_recovery_codes
+       WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL
+       FOR UPDATE`,
+      [userId, codeHash]
+    );
+
+    if (!result.rows[0]) {
+      await client.query("ROLLBACK");
+      return false;
+    }
+
+    await client.query(
+      `UPDATE portal_recovery_codes SET used_at = NOW() WHERE id = $1`,
+      [result.rows[0].id]
+    );
+
+    await client.query("COMMIT");
+    return true;
+  } catch (_err) {
+    await client.query("ROLLBACK");
+    throw _err;
+  } finally {
+    client.release();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Login history                                                      */
+/* ------------------------------------------------------------------ */
+
+export interface LoginHistoryRow {
+  id: string;
+  user_id: string | null;
+  email: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  success: boolean;
+  failure_reason: string | null;
+  mfa_required: boolean;
+  mfa_completed: boolean;
+  created_at: Date;
+}
+
+export async function recordLoginHistory(
+  pool: Pool,
+  data: {
+    userId?: string | null;
+    email?: string | null;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    success: boolean;
+    failureReason?: string | null;
+    mfaRequired?: boolean;
+    mfaCompleted?: boolean;
+  }
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO portal_login_history
+       (id, user_id, email, ip_address, user_agent, success, failure_reason, mfa_required, mfa_completed)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    [
+      randomUUID(),
+      data.userId ?? null,
+      data.email ?? null,
+      data.ipAddress ?? null,
+      data.userAgent ?? null,
+      data.success,
+      data.failureReason ?? null,
+      data.mfaRequired ?? false,
+      data.mfaCompleted ?? false,
+    ]
+  );
 }

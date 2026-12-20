@@ -109,6 +109,77 @@ export interface AuthResendOtpResponse {
   message: string;
 }
 
+export interface AuthPasswordResetRequest {
+  email: string;
+}
+
+export interface AuthPasswordResetResponse {
+  message: string;
+}
+
+export interface AuthPasswordResetConfirm {
+  token: string;
+  password: string;
+}
+
+export interface AuthPasswordResetConfirmResponse {
+  message: string;
+}
+
+export interface AuthSessionRecord {
+  id: string;
+  merchantId: string;
+  authProvider: string;
+  expiresAt: string;
+  createdAt: string;
+  lastSeenAt: string;
+  isCurrent: boolean;
+}
+
+export interface AuthSessionsResponse {
+  sessions: AuthSessionRecord[];
+}
+
+export interface MfaMethod {
+  id: string;
+  methodType: "totp" | "webauthn" | "sms";
+  name: string;
+  isVerified: boolean;
+  isPrimary: boolean;
+  lastUsedAt: string | null;
+}
+
+export interface AuthMfaMethodsResponse {
+  methods: MfaMethod[];
+  primaryMethod: string | null;
+}
+
+export interface AuthMfaTotpEnrollRequest {
+  name: string;
+}
+
+export interface AuthMfaTotpEnrollResponse {
+  methodId: string;
+  secret: string;
+  provisioningUri: string;
+  isPrimary: boolean;
+  message: string;
+}
+
+export interface AuthMfaTotpVerifyRequest {
+  methodId: string;
+  code: string;
+  secret: string;
+}
+
+export interface AuthMfaTotpVerifyResponse {
+  message: string;
+}
+
+export interface AuthMfaRemoveMethodResponse {
+  message: string;
+}
+
 export type ApiScope =
   | "payments:write"
   | "payments:read"
@@ -653,6 +724,38 @@ export const portalApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  passwordResetRequest: (body: AuthPasswordResetRequest) =>
+    request<AuthPasswordResetResponse>("/v1/auth/password-reset-request", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  passwordResetConfirm: (body: AuthPasswordResetConfirm) =>
+    request<AuthPasswordResetConfirmResponse>("/v1/auth/password-reset-confirm", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  getSessions: () => request<AuthSessionsResponse>("/v1/auth/sessions"),
+  revokeSession: (csrfToken: string) =>
+    request<void>("/v1/auth/sessions/revoke", { method: "POST" }, csrfToken),
+  revokeAllSessions: (csrfToken: string) =>
+    request<void>("/v1/auth/sessions/revoke-all", { method: "POST" }, csrfToken),
+  getMfaMethods: () => request<AuthMfaMethodsResponse>("/v1/auth/mfa/methods"),
+  enrollMfaTotp: (body: AuthMfaTotpEnrollRequest, csrfToken: string) =>
+    request<AuthMfaTotpEnrollResponse>("/v1/auth/mfa/totp/enroll", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }, csrfToken),
+  verifyMfaTotp: (body: AuthMfaTotpVerifyRequest, csrfToken: string) =>
+    request<AuthMfaTotpVerifyResponse>("/v1/auth/mfa/totp/verify", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }, csrfToken),
+  removeMfaMethod: (methodId: string, csrfToken: string) =>
+    request<AuthMfaRemoveMethodResponse>(
+      `/v1/auth/mfa/methods/${encodeURIComponent(methodId)}`,
+      { method: "DELETE" },
+      csrfToken
+    ),
   startLogin: (provider: PortalAuthProvider, intent: PortalAuthIntent) => {
     window.location.assign(`/auth/oidc/${provider}/start?intent=${intent}`);
   }
