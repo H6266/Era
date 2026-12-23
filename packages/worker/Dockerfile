@@ -3,6 +3,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY turbo.json ./
 COPY tsconfig.json ./
+COPY tsconfig.base.json ./
 COPY packages ./packages
 RUN npm ci --no-audit --no-fund
 RUN npm run build -- --filter=@era/worker
