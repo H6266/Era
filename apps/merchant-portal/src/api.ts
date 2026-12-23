@@ -69,8 +69,9 @@ export interface AuthRegisterRequest {
   email: string;
   countryCode: string;
   password: string;
-  acceptedTerms: true;
-  acceptedPrivacy: true;
+  acceptedTerms: boolean;
+  acceptedPrivacy: boolean;
+  testSignupAcknowledged?: true;
 }
 
 export interface AuthRegisterResponse {

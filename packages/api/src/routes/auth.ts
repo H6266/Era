@@ -91,6 +91,7 @@ import {
   type OidcProvider,
   validPortalCsrf,
 } from "../lib/auth.js";
+import { getRegistrationPolicySettings } from "../lib/registration-policy.js";
 
 const router = Router();
 
@@ -103,6 +104,7 @@ const RegisterSchema = z.object({
   password: z.string().min(PASSWORD_MIN_LENGTH, `Password must be at least ${PASSWORD_MIN_LENGTH} characters`).max(128),
   acceptedTerms: z.boolean(),
   acceptedPrivacy: z.boolean(),
+  testSignupAcknowledged: z.literal(true).optional(),
 });
 
 const LoginSchema = z.object({
@@ -198,22 +200,11 @@ router.post("/register", async (req: Request, res: Response, next: NextFunction)
       password,
       acceptedTerms,
       acceptedPrivacy,
+      testSignupAcknowledged,
     } = RegisterSchema.parse(req.body);
     const normalizedEmail = normalizeEmail(email);
-    const termsPolicyVersion = process.env.ERA_TERMS_VERSION?.trim();
-    const privacyPolicyVersion = process.env.ERA_PRIVACY_VERSION?.trim();
-    const termsUrl = process.env.ERA_TERMS_URL?.trim();
-    const privacyUrl = process.env.ERA_PRIVACY_URL?.trim();
-    const validPolicyUrl = (value: string | undefined) => {
-      if (!value) return false;
-      try {
-        return new URL(value).protocol === "https:";
-      } catch {
-        return false;
-      }
-    };
-
-    if (!termsPolicyVersion || !privacyPolicyVersion || !validPolicyUrl(termsUrl) || !validPolicyUrl(privacyUrl)) {
+    const policySettings = getRegistrationPolicySettings();
+    if (policySettings.mode === "unavailable") {
       res.status(503).json({
         error: "registration_policy_not_configured",
         message: "Registration is unavailable until the Terms of Service and Privacy Policy are configured.",
@@ -221,10 +212,18 @@ router.post("/register", async (req: Request, res: Response, next: NextFunction)
       return;
     }
 
-    if (!acceptedTerms || !acceptedPrivacy) {
+    if (
+      (policySettings.mode === "configured" && (!acceptedTerms || !acceptedPrivacy)) ||
+      (policySettings.mode === "test" &&
+        (!testSignupAcknowledged || acceptedTerms || acceptedPrivacy))
+    ) {
       res.status(400).json({
-        error: "policy_consent_required",
-        message: "You must accept the Terms of Service and Privacy Policy.",
+        error: policySettings.mode === "test"
+          ? "test_signup_consent_must_be_unset"
+          : "policy_consent_required",
+        message: policySettings.mode === "test"
+          ? "Test signup cannot record legal policy consent."
+          : "You must accept the Terms of Service and Privacy Policy.",
       });
       return;
     }
@@ -248,8 +247,8 @@ router.post("/register", async (req: Request, res: Response, next: NextFunction)
       await createCredentials(pool, normalizedEmail, passwordHash, passwordSalt, {
         displayName: fullName,
         countryCode,
-        termsPolicyVersion,
-        privacyPolicyVersion,
+        termsPolicyVersion: policySettings.termsPolicyVersion,
+        privacyPolicyVersion: policySettings.privacyPolicyVersion,
       });
     }
 

@@ -440,8 +440,8 @@ export async function createCredentials(
   profile: {
     displayName: string;
     countryCode: string;
-    termsPolicyVersion: string;
-    privacyPolicyVersion: string;
+    termsPolicyVersion: string | null;
+    privacyPolicyVersion: string | null;
   }
 ): Promise<PasswordCredentials> {
   const id = randomUUID();
@@ -453,7 +453,12 @@ export async function createCredentials(
        terms_accepted_at, terms_policy_version, privacy_accepted_at, privacy_policy_version,
        email_verified, status
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), $8, NOW(), $9, FALSE, 'active')
+     VALUES (
+       $1, $2, $3, $4, $5, $6, $7,
+       CASE WHEN $8::text IS NULL THEN NULL ELSE NOW() END, $8,
+       CASE WHEN $9::text IS NULL THEN NULL ELSE NOW() END, $9,
+       FALSE, 'active'
+     )
      RETURNING id, email, email_hash, password_hash, password_salt, email_verified, status, failed_login_attempts, locked_until`,
     [
       id,

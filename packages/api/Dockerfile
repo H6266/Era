@@ -1,11 +1,18 @@
+# syntax=docker/dockerfile:1.7
 FROM node:20-alpine AS builder
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY turbo.json ./
 COPY tsconfig.json ./
 COPY tsconfig.base.json ./
+COPY apps/merchant-portal/package.json ./apps/merchant-portal/package.json
+COPY packages/api/package.json ./packages/api/package.json
+COPY packages/engine/package.json ./packages/engine/package.json
+COPY packages/sdk/package.json ./packages/sdk/package.json
+COPY packages/worker/package.json ./packages/worker/package.json
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY apps ./apps
 COPY packages ./packages
-RUN npm ci --no-audit --no-fund
 RUN npm run build -- --filter=@era/api
 RUN npm prune --omit=dev
 

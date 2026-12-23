@@ -69,8 +69,10 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
 
   const { termsUrl, privacyUrl, supportUrl } = getPublicAuthLinks();
   const policiesConfigured = Boolean(termsUrl && privacyUrl);
+  const policyTestMode =
+    !policiesConfigured && import.meta.env.VITE_AUTH_TEST_MODE === "true";
   const canSubmit =
-    policiesConfigured &&
+    (policiesConfigured || policyTestMode) &&
     acceptedPolicies &&
     fullName.trim().length > 0 &&
     EMAIL_REGEX.test(email.trim()) &&
@@ -84,7 +86,7 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
     event.preventDefault();
     setError("");
 
-    if (!policiesConfigured) {
+    if (!policiesConfigured && !policyTestMode) {
       setError("Account registration is unavailable until ERA configures its Terms of Service and Privacy Policy.");
       return;
     }
@@ -101,8 +103,9 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
         email: email.trim().toLowerCase(),
         countryCode,
         password,
-        acceptedTerms: true,
-        acceptedPrivacy: true,
+        acceptedTerms: policiesConfigured,
+        acceptedPrivacy: policiesConfigured,
+        ...(policyTestMode ? { testSignupAcknowledged: true } : {}),
       });
       if (result.requiresOtp) {
         navigate("/verify-otp", { state: { email: email.trim().toLowerCase(), purpose: "signup" } });
@@ -127,9 +130,14 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
         <h1>Create an account</h1>
         <p className="subtitle">Start securely managing payments for your business.</p>
 
-        {!policiesConfigured && (
+        {!policiesConfigured && !policyTestMode && (
           <div className="auth-notice auth-notice-info" role="status">
             Registration is temporarily unavailable while ERA configures its legal policy links.
+          </div>
+        )}
+        {policyTestMode && (
+          <div className="auth-notice auth-notice-info" role="status">
+            Test mode: legal policies are not configured. This creates a test account without recording legal consent.
           </div>
         )}
         {error && <div className="auth-notice auth-notice-error" role="alert">{error}</div>}
@@ -237,15 +245,21 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
             <input
               type="checkbox"
               checked={acceptedPolicies}
-              disabled={!policiesConfigured}
+              disabled={!policiesConfigured && !policyTestMode}
               onChange={(event) => setAcceptedPolicies(event.target.checked)}
               required
             />
             <span>
-              I agree to the{" "}
-              {termsUrl ? <a href={termsUrl} target="_blank" rel="noreferrer">Terms of Service</a> : "Terms of Service"}
-              {" "}and{" "}
-              {privacyUrl ? <a href={privacyUrl} target="_blank" rel="noreferrer">Privacy Policy</a> : "Privacy Policy"}.
+              {policyTestMode ? (
+                "I understand this is a test signup and no Terms or Privacy consent will be recorded."
+              ) : (
+                <>
+                  I agree to the{" "}
+                  {termsUrl ? <a href={termsUrl} target="_blank" rel="noreferrer">Terms of Service</a> : "Terms of Service"}
+                  {" "}and{" "}
+                  {privacyUrl ? <a href={privacyUrl} target="_blank" rel="noreferrer">Privacy Policy</a> : "Privacy Policy"}.
+                </>
+              )}
             </span>
           </label>
 

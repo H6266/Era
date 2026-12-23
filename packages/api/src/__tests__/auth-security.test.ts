@@ -6,8 +6,51 @@ import {
   generateTotpSecret,
   verifyTotpCode,
 } from "../lib/auth-password.js";
+import { portalCsrfToken, validPortalCsrf } from "../lib/auth.js";
+import { getRegistrationPolicySettings } from "../lib/registration-policy.js";
 
 async function main(): Promise<void> {
+  const originalNodeEnv = process.env.NODE_ENV;
+  const csrfSecret = "csrf-session-secret-that-is-long-enough";
+  const sessionToken = "onboarding-session-token";
+  const portalOrigin = "https://portal.example.test";
+  const csrfToken = portalCsrfToken(sessionToken, csrfSecret);
+  const proxiedRequest = {
+    headers: {
+      origin: "https://localhost:5173",
+      host: "localhost:5173",
+      "x-forwarded-host": "portal.example.test",
+      "x-forwarded-proto": "https",
+      "x-csrf-token": csrfToken,
+    },
+  };
+  try {
+    process.env.NODE_ENV = "development";
+    assert.equal(validPortalCsrf(proxiedRequest, sessionToken, {
+      portalOrigin,
+      sessionSecret: csrfSecret,
+    }), true);
+    assert.equal(validPortalCsrf({
+      ...proxiedRequest,
+      headers: {
+        ...proxiedRequest.headers,
+        "x-forwarded-host": "attacker.example",
+      },
+    }, sessionToken, {
+      portalOrigin,
+      sessionSecret: csrfSecret,
+    }), false);
+    process.env.NODE_ENV = "production";
+    assert.equal(validPortalCsrf(proxiedRequest, sessionToken, {
+      portalOrigin,
+      sessionSecret: csrfSecret,
+    }), false);
+    console.log("PASS: CSRF validation accepts the configured development proxy origin only");
+  } finally {
+    if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = originalNodeEnv;
+  }
+
   const originalKey = process.env.ERA_MFA_ENCRYPTION_KEY;
   process.env.ERA_MFA_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString("base64");
   try {
@@ -27,6 +70,44 @@ async function main(): Promise<void> {
     delete process.env.ERA_MFA_ENCRYPTION_KEY;
     assert.throws(() => encryptTotpSecret(secret), /must be configured/);
     console.log("PASS: TOTP secret encryption, authentication, and key requirements");
+
+    assert.deepEqual(
+      getRegistrationPolicySettings({
+        NODE_ENV: "development",
+        ERA_TERMS_URL: "https://era.example.test/terms",
+        ERA_TERMS_VERSION: "terms-v1",
+        ERA_PRIVACY_URL: "https://era.example.test/privacy",
+        ERA_PRIVACY_VERSION: "privacy-v1",
+      }),
+      {
+        mode: "configured",
+        termsPolicyVersion: "terms-v1",
+        privacyPolicyVersion: "privacy-v1",
+      }
+    );
+    assert.equal(
+      getRegistrationPolicySettings({
+        NODE_ENV: "development",
+        ERA_ALLOW_UNCONFIGURED_POLICIES: "true",
+      }).mode,
+      "test"
+    );
+    assert.equal(
+      getRegistrationPolicySettings({
+        NODE_ENV: "production",
+        ERA_ALLOW_UNCONFIGURED_POLICIES: "true",
+      }).mode,
+      "unavailable"
+    );
+    assert.equal(
+      getRegistrationPolicySettings({
+        NODE_ENV: "development",
+        ERA_ALLOW_UNCONFIGURED_POLICIES: "true",
+        ERA_TERMS_VERSION: "partial",
+      }).mode,
+      "unavailable"
+    );
+    console.log("PASS: registration policy config and test-mode production guard");
   } finally {
     if (originalKey === undefined) delete process.env.ERA_MFA_ENCRYPTION_KEY;
     else process.env.ERA_MFA_ENCRYPTION_KEY = originalKey;

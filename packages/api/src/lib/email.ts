@@ -29,13 +29,17 @@ class EmailService {
     const user = process.env.ERA_SMTP_USER;
     const pass = process.env.ERA_SMTP_PASS;
     const secure = process.env.ERA_SMTP_SECURE === "true";
+    const allowUnauthenticated =
+      process.env.NODE_ENV !== "production" &&
+      process.env.ERA_SMTP_ALLOW_UNAUTHENTICATED === "true";
+    const smtpAuth = user && pass ? { user, pass } : undefined;
 
-    if (host && user && pass) {
+    if (host && (smtpAuth || allowUnauthenticated)) {
       this.transporter = nodemailer.createTransport({
         host,
         port,
         secure,
-        auth: { user, pass },
+        ...(smtpAuth ? { auth: smtpAuth } : {}),
         connectionTimeout: 10_000,
         greetingTimeout: 10_000,
         socketTimeout: 15_000,

@@ -132,6 +132,7 @@ async function main() {
   );
 
   const testEmail = `stage4_${crypto.randomUUID()}@era.test`;
+  const policyTestEmail = `stage4_policy_test_${crypto.randomUUID()}@era.test`;
   const testPassword = "Str0ngP@ssw0rd!";
   const newPassword = "N3wP@ssw0rd!";
   const testPhone = `+23350${Math.floor(100000000 + Math.random() * 900000000)}`;
@@ -149,6 +150,68 @@ async function main() {
     acceptedPrivacy: true,
   });
   assert.equal(consentRejected.status, 400, "registration requires affirmative policy consent");
+
+  const policyEnvironment = {
+    ERA_TERMS_URL: process.env.ERA_TERMS_URL,
+    ERA_TERMS_VERSION: process.env.ERA_TERMS_VERSION,
+    ERA_PRIVACY_URL: process.env.ERA_PRIVACY_URL,
+    ERA_PRIVACY_VERSION: process.env.ERA_PRIVACY_VERSION,
+    ERA_ALLOW_UNCONFIGURED_POLICIES: process.env.ERA_ALLOW_UNCONFIGURED_POLICIES,
+  };
+  delete process.env.ERA_TERMS_URL;
+  delete process.env.ERA_TERMS_VERSION;
+  delete process.env.ERA_PRIVACY_URL;
+  delete process.env.ERA_PRIVACY_VERSION;
+  try {
+    process.env.ERA_ALLOW_UNCONFIGURED_POLICIES = "false";
+    const disabledTestSignup = await post("/v1/auth/register", {
+      fullName: "Policy Test Signup",
+      email: policyTestEmail,
+      countryCode: "GH",
+      password: testPassword,
+      acceptedTerms: false,
+      acceptedPrivacy: false,
+      testSignupAcknowledged: true,
+    });
+    assert.equal(disabledTestSignup.status, 503, "test signup remains disabled without the explicit flag");
+
+    process.env.ERA_ALLOW_UNCONFIGURED_POLICIES = "true";
+    const unacknowledgedTestSignup = await post("/v1/auth/register", {
+      fullName: "Policy Test Signup",
+      email: policyTestEmail,
+      countryCode: "GH",
+      password: testPassword,
+      acceptedTerms: false,
+      acceptedPrivacy: false,
+    });
+    assert.equal(unacknowledgedTestSignup.status, 400, "test signup requires explicit acknowledgement");
+
+    const testSignup = await post("/v1/auth/register", {
+      fullName: "Policy Test Signup",
+      email: policyTestEmail,
+      countryCode: "GH",
+      password: testPassword,
+      acceptedTerms: false,
+      acceptedPrivacy: false,
+      testSignupAcknowledged: true,
+    });
+    assert.equal(testSignup.status, 200, `test signup: ${JSON.stringify(testSignup.json)}`);
+    const testConsent = await testDatabase.query(
+      `SELECT terms_accepted_at, terms_policy_version, privacy_accepted_at, privacy_policy_version
+       FROM portal_user_credentials WHERE email = $1`,
+      [policyTestEmail]
+    );
+    assert.deepEqual(
+      Object.values(testConsent.rows[0] ?? {}),
+      [null, null, null, null],
+      "test signup must not record unprovided legal consent"
+    );
+  } finally {
+    for (const [key, value] of Object.entries(policyEnvironment)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 
   const reg = await post("/v1/auth/register", {
     fullName: "Stage Four Test",
@@ -554,6 +617,9 @@ async function main() {
   await testDatabase.query(`DELETE FROM merchant_portal_memberships WHERE user_id = $1`, [userId]);
   await testDatabase.query(`DELETE FROM merchants WHERE id = $1`, [merchantId]);
   await testDatabase.query(`DELETE FROM portal_user_credentials WHERE email = $1`, [testEmail]);
+  await testDatabase.query(`DELETE FROM portal_user_credentials WHERE email = $1`, [policyTestEmail]);
+  await testDatabase.query(`DELETE FROM otp_tokens WHERE email = $1`, [policyTestEmail]);
+  await testDatabase.query(`DELETE FROM email_verification_tokens WHERE email = $1`, [policyTestEmail]);
   await testDatabase.query(`DELETE FROM portal_users WHERE email = $1`, [testEmail]);
   await testDatabase.query(`DELETE FROM portal_mfa_methods WHERE user_id = $1`, [userId]);
   await testDatabase.query(`DELETE FROM merchant_portal_sessions WHERE user_id = $1`, [userId]);

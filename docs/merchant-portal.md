@@ -75,6 +75,15 @@ text; operators must publish the approved documents and set `ERA_TERMS_URL`,
 environment. Set the matching public `VITE_TERMS_URL` and `VITE_PRIVACY_URL`
 for the portal build. The Vite configuration loads the root `.env`; only
 variables prefixed with `VITE_` are exposed to browser code.
+For Codespaces development, set `ERA_PORTAL_ORIGIN` to the forwarded portal
+origin on port 5173. The API accepts the matching local Vite proxy origin only
+in development and still validates the session-bound CSRF token.
+For local authentication testing only, set `ERA_ALLOW_UNCONFIGURED_POLICIES=true`
+for the API and `VITE_AUTH_TEST_MODE=true` for Vite. This mode is ignored in
+production, requires an explicit test-account acknowledgement, and stores no
+policy consent timestamps or versions. The Compose stack captures test email
+in Mailpit at `http://localhost:8025`; do not enable this mode in a deployed
+environment.
 Optionally set `VITE_SUPPORT_URL` to an HTTPS support page or a `mailto:` help
 address to expose support access on the public auth screens.
 The development server defaults to port 5173 and proxies API requests to
@@ -113,6 +122,14 @@ currently process provider bounce webhooks or queue/retry email asynchronously;
 monitor provider delivery status and do not claim delivery from an API request
 alone. Password-reset responses intentionally do not confirm account existence
 or guarantee delivery.
+
+For Brevo, use `smtp-relay.brevo.com` on port `587` with
+`ERA_SMTP_SECURE=false` (STARTTLS). Set `ERA_SMTP_USER` to the SMTP login,
+`ERA_SMTP_PASS` to the Brevo SMTP key (not the API key), and `ERA_EMAIL_FROM`
+to a sender address verified in Brevo. In local Compose, Mailpit is the default;
+override `ERA_SMTP_HOST` and provide the SMTP credentials to send to real
+mailboxes. Keep credentials in an ignored local env file or a secrets manager,
+never in source control.
 
 Phone OTP uses the Twilio SDK and validates international E.164 numbers
 (including Ghana `+233`). Configure `ERA_SMS_ACCOUNT_SID`,

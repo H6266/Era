@@ -10,6 +10,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      mailpit:
+        condition: service_started
       kafka:
         condition: service_started
       kafka-init:
@@ -31,6 +33,15 @@ services:
       - ERA_BOOTSTRAP_MERCHANT_ID=${ERA_BOOTSTRAP_MERCHANT_ID:-merchant_sandbox_1}
       - ERA_SESSION_SECRET=${ERA_SESSION_SECRET:-}
       - ERA_PORTAL_ORIGIN=${ERA_PORTAL_ORIGIN:-}
+      - ERA_ALLOW_UNCONFIGURED_POLICIES=${ERA_ALLOW_UNCONFIGURED_POLICIES:-false}
+      - ERA_SMTP_HOST=${ERA_SMTP_HOST:-mailpit}
+      - ERA_SMTP_PORT=${ERA_SMTP_PORT:-1025}
+      - ERA_SMTP_USER=${ERA_SMTP_USER:-}
+      - ERA_SMTP_PASS=${ERA_SMTP_PASS:-}
+      - ERA_SMTP_SECURE=${ERA_SMTP_SECURE:-false}
+      - ERA_SMTP_ALLOW_UNAUTHENTICATED=${ERA_SMTP_ALLOW_UNAUTHENTICATED:-true}
+      - ERA_EMAIL_FROM=${ERA_EMAIL_FROM:-no-reply@era.local}
+      - ERA_EMAIL_FROM_NAME=${ERA_EMAIL_FROM_NAME:-ERA}
       - ERA_OIDC_ISSUER=${ERA_OIDC_ISSUER:-}
       - ERA_OIDC_CLIENT_ID=${ERA_OIDC_CLIENT_ID:-}
       - ERA_OIDC_CLIENT_SECRET=${ERA_OIDC_CLIENT_SECRET:-}
@@ -114,6 +125,12 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  mailpit:
+    image: axllent/mailpit:v1.27.8
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
 
   migrate:
     build:

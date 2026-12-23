@@ -359,7 +359,7 @@ describe("merchant portal overview", () => {
       scheduleAt: "2025-01-03T00:00:00.000Z",
       createdAt: "2025-01-02T00:00:00.000Z"
     };
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
       const path = String(input);
       if (path === "/auth/session") {
         return new Response(JSON.stringify({
@@ -639,6 +639,7 @@ describe("merchant portal overview", () => {
   it("supports direct navigation to the signup route", async () => {
     vi.stubEnv("VITE_TERMS_URL", "");
     vi.stubEnv("VITE_PRIVACY_URL", "");
+    vi.stubEnv("VITE_AUTH_TEST_MODE", "false");
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === "/auth/session") {
         return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
@@ -658,6 +659,68 @@ describe("merchant portal overview", () => {
     expect(await screen.findByRole("heading", { name: "Create an account" })).toBeInTheDocument();
     expect(screen.getByRole("checkbox")).toBeDisabled();
     expect(screen.getByText(/legal policy links/)).toBeInTheDocument();
+  });
+
+  it("allows explicit test signup without claiming legal consent", async () => {
+    vi.stubEnv("VITE_TERMS_URL", "");
+    vi.stubEnv("VITE_PRIVACY_URL", "");
+    vi.stubEnv("VITE_AUTH_TEST_MODE", "true");
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/auth/session") {
+        return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      }
+      if (path === "/v1/auth/register") {
+        return new Response(JSON.stringify({
+          requiresOtp: true,
+          email: "test@example.test",
+          expiresAt: "2030-01-01T00:00:00.000Z",
+          message: "A verification code has been sent.",
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } }
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/signup"]}>
+          <App />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByText(/test account without recording legal consent/)).toBeInTheDocument();
+    const consent = screen.getByRole("checkbox");
+    expect(consent).toBeEnabled();
+    expect(screen.getByText(/no Terms or Privacy consent will be recorded/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Full name"), { target: { value: "Test User" } });
+    fireEvent.change(screen.getByLabelText("Email address"), { target: { value: "test@example.test" } });
+    fireEvent.change(screen.getByLabelText("Country"), { target: { value: "GH" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "StrongPassword123!" } });
+    fireEvent.change(screen.getByLabelText("Confirm password"), { target: { value: "StrongPassword123!" } });
+    fireEvent.click(consent);
+    const submit = screen.getByRole("button", { name: /Create account/ });
+    expect(submit).toBeEnabled();
+    fireEvent.click(submit);
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      "/v1/auth/register",
+      expect.objectContaining({ method: "POST" })
+    ));
+    const registerCall = fetchMock.mock.calls.find(([input]) => String(input) === "/v1/auth/register");
+    expect(JSON.parse(String(registerCall?.[1]?.body))).toEqual({
+      fullName: "Test User",
+      email: "test@example.test",
+      countryCode: "GH",
+      password: "StrongPassword123!",
+      acceptedTerms: false,
+      acceptedPrivacy: false,
+      testSignupAcknowledged: true,
+    });
   });
 
   it("keeps email/password login and its OTP handoff functional", async () => {

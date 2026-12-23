@@ -165,13 +165,53 @@ export function portalCsrfToken(sessionToken: string, sessionSecret: string): st
   return createHmac("sha256", sessionSecret).update(sessionToken).digest("base64url");
 }
 
-export function validPortalCsrf(req: Request, sessionToken: string, settings: PortalSettings): boolean {
+export function validPortalCsrf(
+  req: Pick<Request, "headers">,
+  sessionToken: string,
+  settings: PortalSettings
+): boolean {
   const supplied = req.headers["x-csrf-token"];
   const origin = req.headers.origin;
-  if (typeof supplied !== "string" || origin !== settings.portalOrigin) return false;
+  if (typeof supplied !== "string" || typeof origin !== "string") return false;
+  if (origin !== settings.portalOrigin && !isDevelopmentProxyOrigin(req, origin, settings.portalOrigin)) {
+    return false;
+  }
   const expected = Buffer.from(portalCsrfToken(sessionToken, settings.sessionSecret));
   const actual = Buffer.from(supplied);
   return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function isDevelopmentProxyOrigin(
+  req: Pick<Request, "headers">,
+  origin: string,
+  portalOrigin: string
+): boolean {
+  if (process.env.NODE_ENV !== "development") return false;
+  const { host } = req.headers;
+  const forwardedHost = req.headers["x-forwarded-host"];
+  const forwardedProto = req.headers["x-forwarded-proto"];
+  if (
+    typeof host !== "string" ||
+    typeof forwardedHost !== "string" ||
+    forwardedProto !== "https" ||
+    origin !== `https://${host}`
+  ) {
+    return false;
+  }
+
+  try {
+    const requestOrigin = new URL(origin);
+    const forwardedOrigin = new URL(`https://${forwardedHost}`);
+    return (
+      ["localhost", "127.0.0.1", "::1"].includes(requestOrigin.hostname) &&
+      forwardedOrigin.origin === portalOrigin &&
+      forwardedOrigin.pathname === "/" &&
+      !forwardedOrigin.search &&
+      !forwardedOrigin.hash
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function setAuthCookie(
