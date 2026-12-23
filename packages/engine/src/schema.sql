@@ -1017,7 +1017,7 @@ CREATE INDEX IF NOT EXISTS idx_payouts_idempotency ON payouts(idempotency_key);
 
 CREATE TABLE IF NOT EXISTS merchant_balances (
   id TEXT PRIMARY KEY,
-  merchant_id TEXT NOT NULL UNIQUE REFERENCES merchants(id) ON DELETE CASCADE,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   currency TEXT NOT NULL,
   available BIGINT NOT NULL DEFAULT 0,
   pending BIGINT NOT NULL DEFAULT 0,
@@ -1075,6 +1075,55 @@ CREATE TABLE IF NOT EXISTS reports (
 
 CREATE INDEX IF NOT EXISTS idx_reports_merchant ON reports(merchant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status);
+ALTER TABLE reports
+  ADD COLUMN IF NOT EXISTS download_token_hash TEXT,
+  ADD COLUMN IF NOT EXISTS row_count INTEGER,
+  ADD COLUMN IF NOT EXISTS failure_reason TEXT,
+  ADD COLUMN IF NOT EXISTS format TEXT;
+
+CREATE TABLE IF NOT EXISTS reporting_daily (
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  currency TEXT NOT NULL,
+  business_date DATE NOT NULL,
+  transaction_count INTEGER NOT NULL DEFAULT 0,
+  successful_volume BIGINT NOT NULL DEFAULT 0,
+  failed_volume BIGINT NOT NULL DEFAULT 0,
+  pending_volume BIGINT NOT NULL DEFAULT 0,
+  refund_count INTEGER NOT NULL DEFAULT 0,
+  refund_volume BIGINT NOT NULL DEFAULT 0,
+  transfer_count INTEGER NOT NULL DEFAULT 0,
+  transfer_volume BIGINT NOT NULL DEFAULT 0,
+  payout_count INTEGER NOT NULL DEFAULT 0,
+  payout_volume BIGINT NOT NULL DEFAULT 0,
+  fee_volume BIGINT NOT NULL DEFAULT 0,
+  reconciliation_exception_count INTEGER NOT NULL DEFAULT 0,
+  rebuilt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (merchant_id, currency, business_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reporting_daily_merchant_date
+  ON reporting_daily(merchant_id, business_date DESC);
+
+CREATE TABLE IF NOT EXISTS report_download_tokens (
+  id TEXT PRIMARY KEY,
+  report_id TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TIMESTAMPTZ NOT NULL,
+  downloaded_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS reporting_audit_events (
+  id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
+  actor_type TEXT NOT NULL,
+  actor_id TEXT,
+  report_id TEXT,
+  operation TEXT NOT NULL,
+  parameters JSONB NOT NULL DEFAULT '{}'::JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 -- IP allowlist per merchant for restricting API access
 CREATE TABLE IF NOT EXISTS ip_allowlist (
@@ -1332,3 +1381,72 @@ CREATE INDEX IF NOT EXISTS idx_portal_invitations_merchant ON portal_invitations
 CREATE INDEX IF NOT EXISTS idx_portal_invitations_email ON portal_invitations(invited_email_hash);
 CREATE INDEX IF NOT EXISTS idx_portal_invitations_token ON portal_invitations(token_hash);
 CREATE INDEX IF NOT EXISTS idx_portal_invitations_expires ON portal_invitations(expires_at);
+
+-- Phase 2 financial integrity additions.
+ALTER TABLE ledger_entries
+  ADD COLUMN IF NOT EXISTS posting_reference TEXT,
+  ADD COLUMN IF NOT EXISTS merchant_id TEXT,
+  ADD COLUMN IF NOT EXISTS reversal_of TEXT;
+
+UPDATE ledger_entries SET posting_reference = 'ledger:' || id WHERE posting_reference IS NULL;
+ALTER TABLE ledger_entries ALTER COLUMN posting_reference SET NOT NULL;
+DROP INDEX IF EXISTS idx_ledger_entries_posting_reference;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_entries_posting_reference
+  ON ledger_entries(posting_reference);
+
+ALTER TABLE merchant_balances
+  ADD COLUMN IF NOT EXISTS settled BIGINT NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS payable BIGINT NOT NULL DEFAULT 0;
+
+ALTER TABLE settlement_batches
+  ADD COLUMN IF NOT EXISTS payout_provider TEXT,
+  ADD COLUMN IF NOT EXISTS payout_provider_reference TEXT,
+  ADD COLUMN IF NOT EXISTS processing_started_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS reconciliation_required_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE reconciliation_records
+  ADD COLUMN IF NOT EXISTS evidence_source TEXT,
+  ADD COLUMN IF NOT EXISTS evidence_reference TEXT,
+  ADD COLUMN IF NOT EXISTS evidence_ingested_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS currency TEXT,
+  ADD COLUMN IF NOT EXISTS reconciliation_type TEXT,
+  ALTER COLUMN actual_status DROP NOT NULL,
+  ALTER COLUMN actual_amount DROP NOT NULL,
+  ALTER COLUMN expected_status DROP NOT NULL,
+  ALTER COLUMN expected_amount DROP NOT NULL;
+
+ALTER TABLE outbox
+  ADD COLUMN IF NOT EXISTS correlation_id TEXT,
+  ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS claimed_by TEXT,
+  ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE idempotency_records
+  ADD COLUMN IF NOT EXISTS merchant_id TEXT,
+  ADD COLUMN IF NOT EXISTS operation TEXT,
+  ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_outbox_claim
+  ON outbox(status, next_attempt_at, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_outbox_dlq_original
+  ON outbox_dlq(original_outbox_id);
+CREATE INDEX IF NOT EXISTS idx_idempotency_records_merchant_operation
+  ON idempotency_records(merchant_id, operation);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_settlement_items_one_transaction
+  ON settlement_batch_items(transaction_id);
+
+ALTER TABLE settlement_batches DROP CONSTRAINT IF EXISTS settlement_batches_status_check;
+ALTER TABLE settlement_batches ADD CONSTRAINT settlement_batches_status_check
+  CHECK (status IN (
+    'open','processing','settled','payout_initiated','paid',
+    'failed','reconciliation_required'
+  ));
+
+ALTER TABLE reconciliation_records DROP CONSTRAINT IF EXISTS reconciliation_records_status_check;
+ALTER TABLE reconciliation_records ADD CONSTRAINT reconciliation_records_status_check
+  CHECK (status IN ('pending_evidence','matched','mismatched','resolved','ignored'));
+
+ALTER TABLE outbox DROP CONSTRAINT IF EXISTS outbox_status_check;
+ALTER TABLE outbox ADD CONSTRAINT outbox_status_check
+  CHECK (status IN ('pending','processing','published','failed'));

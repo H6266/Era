@@ -1,5 +1,4 @@
 import Redis from "ioredis";
-import { Pool } from "pg";
 import { Kafka, logLevel, type Producer } from "kafkajs";
 import { randomBytes, createHmac, createHash } from "node:crypto";
 import {
@@ -23,6 +22,8 @@ import {
   MtnMomoAdapter,
   NoProviderAvailableError,
   ProviderRouter,
+  createDatabasePool,
+  FinancialUnitOfWork,
   type Channel,
   type ChannelAdapter,
   type Currency,
@@ -54,6 +55,7 @@ import {
   InvoiceRepository,
   InvoiceItemRepository,
   ReportRepository,
+  ReportingRepository,
 } from "./missing-modules.js";
 import {
   hashApiKey,
@@ -72,7 +74,7 @@ import {
 } from "./auth.js";
 
 export interface PlatformDeps {
-  authPool: Pool;
+  authPool: ReturnType<typeof createDatabasePool>;
   rateLimitRedis: Redis;
   orchestrator: PaymentOrchestrator;
   routing: ProviderRouter;
@@ -91,6 +93,7 @@ export interface PlatformDeps {
   invoiceRepo: InvoiceRepository;
   invoiceItemRepo: InvoiceItemRepository;
   reportRepo: ReportRepository;
+  reportingRepo: ReportingRepository;
   stripeAdapter: StripeAdapter | null;
   mtnMomoAdapter: MtnMomoAdapter | null;
   close: () => Promise<void>;
@@ -100,28 +103,28 @@ let cachedDeps: PlatformDeps | null = null;
 
 function buildPlatform(): PlatformDeps {
   if (cachedDeps) return cachedDeps;
-  const databaseUrl = process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era";
+  const databaseUrl = process.env.DATABASE_URL;
   const kafkaBrokers = (process.env.KAFKA_BROKERS ?? "localhost:9092").split(",");
 
-  const authPool = new Pool({ connectionString: databaseUrl, max: 5 });
+  const authPool = createDatabasePool(databaseUrl);
   const rateLimitRedis = new Redis(process.env.REDIS_URL ?? "redis://localhost:6379", {
     lazyConnect: true,
     maxRetriesPerRequest: 1,
     retryStrategy: () => null,
   });
 
-  const txRepo = new PostgresTransactionRepository(databaseUrl);
-  const ledgerRepo = new PostgresLedgerRepository(databaseUrl);
-  const settlementRepo = new PostgresSettlementRepository(databaseUrl);
-  const settlementBatchItemRepo = new PostgresSettlementBatchItemRepository(databaseUrl);
-  const outboxRepo = new PostgresOutboxRepository(databaseUrl);
-  const outboxDLQRepo = new PostgresOutboxDLQRepository(databaseUrl);
-  const webhookEndpointRepo = new PostgresWebhookEndpointRepository(databaseUrl);
-  const webhookDeliveryRepo = new PostgresWebhookDeliveryRepository(databaseUrl);
-  const refundPolicyRepo = new PostgresRefundPolicyRepository(databaseUrl);
-  const reconciliationRepo = new PostgresReconciliationRepository(databaseUrl);
-  const transferRepo = new PostgresTransferRepository(databaseUrl);
-  const chargebackRepo = new PostgresChargebackRepository(databaseUrl);
+  const txRepo = new PostgresTransactionRepository(authPool);
+  const ledgerRepo = new PostgresLedgerRepository(authPool);
+  const settlementRepo = new PostgresSettlementRepository(authPool);
+  const settlementBatchItemRepo = new PostgresSettlementBatchItemRepository(authPool);
+  const outboxRepo = new PostgresOutboxRepository(authPool);
+  const outboxDLQRepo = new PostgresOutboxDLQRepository(authPool);
+  const webhookEndpointRepo = new PostgresWebhookEndpointRepository(authPool);
+  const webhookDeliveryRepo = new PostgresWebhookDeliveryRepository(authPool);
+  const refundPolicyRepo = new PostgresRefundPolicyRepository(authPool);
+  const reconciliationRepo = new PostgresReconciliationRepository(authPool);
+  const transferRepo = new PostgresTransferRepository(authPool);
+  const chargebackRepo = new PostgresChargebackRepository(authPool);
 
   const developerRepo = new DeveloperRepository(authPool);
   const developerProjectRepo = new DeveloperProjectRepository(authPool);
@@ -139,9 +142,11 @@ function buildPlatform(): PlatformDeps {
   const invoiceRepo = new InvoiceRepository(authPool);
   const invoiceItemRepo = new InvoiceItemRepository(authPool);
   const reportRepo = new ReportRepository(authPool);
+  const reportingRepo = new ReportingRepository(authPool);
 
-  const idempotencyStore = new PostgresIdempotencyStore(databaseUrl);
+  const idempotencyStore = new PostgresIdempotencyStore(authPool);
   const idempotency = new IdempotencyManager(idempotencyStore);
+  const financialUow = new FinancialUnitOfWork(authPool);
 
   const productionMode = process.env.NODE_ENV === "production";
   const allowSandboxProviders = !productionMode;
@@ -339,7 +344,8 @@ function buildPlatform(): PlatformDeps {
     fraud,
     [...adapters.values()],
     eventPublisher,
-    idempotency
+    idempotency,
+    financialUow
   );
 
   const close = async () => {
@@ -380,6 +386,7 @@ function buildPlatform(): PlatformDeps {
     invoiceRepo,
     invoiceItemRepo,
     reportRepo,
+    reportingRepo,
     stripeAdapter,
     mtnMomoAdapter: momoAdapter,
     close,

@@ -20,7 +20,7 @@ Compiled output goes to `dist/` in each package. Source is TypeScript in `src/`.
 npm run build        # turbo run build — tsc compile all packages to dist/
 npm run lint         # turbo run lint — tsc --noEmit on all packages
 npm test             # turbo run test — runs compiled dist/__tests__/*.test.js
-npm run db:migrate   # psql $DATABASE_URL -f packages/engine/src/schema.sql
+npm run db:migrate   # Apply checksummed SQL migrations from packages/engine/migrations/
 npm run load-test    # node scripts/load-test.js
 npm run chaos-test   # node scripts/chaos-test.js
 ```
@@ -38,8 +38,8 @@ Tests are **not** a test framework — each `src/__tests__/*.test.ts` is a stand
 
 Tests need live backing services (CI provides them via Docker Compose/GitHub service containers):
 
-- `DATABASE_URL` — PostgreSQL (schema applied via `db:migrate` / CI `schema.sql`)
-- `REDIS_URL` — Redis (rate limiting, idempotency fallback)
+- `DATABASE_URL` — PostgreSQL (schema applied via `db:migrate`)
+- `REDIS_URL` — Redis (rate limiting and idempotency)
 - `KAFKA_BROKERS` — Kafka (outbox, webhook delivery)
 - `ERA_ALLOW_SANDBOX_AUTH=true` — allows sandbox auth in tests
 - `ERA_SESSION_SECRET` (32+ chars) + `ERA_PORTAL_ORIGIN` — required for portal session creation (auth stages 3-5)
@@ -47,9 +47,11 @@ Tests need live backing services (CI provides them via Docker Compose/GitHub ser
 
 No Docker/Postgres/Redis/Kafka is available in this environment, so integration tests cannot be run locally. They run in CI.
 
+Database migrations are numbered SQL files in `packages/engine/migrations/` and are applied transactionally by `packages/engine/scripts/migrate.mjs`. Each service process uses one configured PostgreSQL pool. `ERA_DB_POOL_MAX`, `ERA_DB_IDLE_TIMEOUT_MS`, and `ERA_DB_CONNECTION_TIMEOUT_MS` control pool limits and timeouts. Do not edit applied migration files.
+
 ## CI (`.github/workflows/ci.yml`)
 
-Jobs: `lint` (tsc --noEmit + OpenAPI validate), `security` (npm audit), `test` (postgres:16 + redis:7 + kafka services, runs schema.sql, build, tests, backup/restore), `build` (Docker images for api + worker).
+Jobs: `lint` (tsc --noEmit + OpenAPI validate), `security` (npm audit), `test` (postgres:16 + redis:7 + kafka services, migration upgrade, build, tests, backup/restore), `build` (Docker images for api + worker).
 
 Test env: `DATABASE_URL=postgres://era:era@localhost:5432/era`, `REDIS_URL=redis://localhost:6379`, `KAFKA_BROKERS=localhost:9092`, `ERA_ALLOW_SANDBOX_AUTH=true`.
 
@@ -70,7 +72,6 @@ Test env: `DATABASE_URL=postgres://era:era@localhost:5432/era`, `REDIS_URL=redis
 
 ## Notes
 
-- `npm install --legacy-peer-deps` required (opentelemetry peer conflict)
-- No AGENTS.md existed before this file; keep it updated when structure/commands change
+- `npm ci` installs the locked dependency tree without legacy peer-dependency overrides
 - All 6 packages pass `tsc --noEmit` and `turbo run lint`
-- Working tree clean on `main`; last commit `6b97b2e` (Stage 5 business onboarding)
+- Keep this file updated when structure or commands change

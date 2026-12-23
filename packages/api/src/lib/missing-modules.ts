@@ -80,7 +80,7 @@ export interface Payout {
   destinationType: string;
   amount: number;
   currency: Currency;
-  status: "pending" | "authorized" | "completed" | "failed" | "canceled";
+  status: "pending" | "authorized" | "processing" | "payout_initiated" | "completed" | "paid" | "failed" | "canceled" | "cancelled";
   provider: string | null;
   providerReference: string | null;
   failureReason: string | null;
@@ -97,6 +97,8 @@ export interface MerchantBalance {
   available: number;
   pending: number;
   reserved: number;
+  settled: number;
+  payable: number;
   updatedAt: string;
 }
 
@@ -137,6 +139,41 @@ export interface Report {
   expiresAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface MerchantDashboard {
+  currency: string | null;
+  dateFrom: string | null;
+  dateTo: string | null;
+  totals: {
+    transactionCount: number;
+    successfulVolume: number;
+    failedVolume: number;
+    pendingVolume: number;
+    refundCount: number;
+    refundVolume: number;
+    transferCount: number;
+    transferVolume: number;
+    payoutCount: number;
+    payoutVolume: number;
+    feeVolume: number;
+    reconciliationExceptionCount: number;
+  };
+  balances: Array<{
+    currency: string;
+    available: number;
+    pending: number;
+    reserved: number;
+    settled: number;
+    payable: number;
+  }>;
+  trends: Array<{
+    businessDate: string;
+    currency: string;
+    transactionCount: number;
+    successfulVolume: number;
+    failedVolume: number;
+  }>;
 }
 
 /* ------------------------------------------------------------------ */
@@ -219,7 +256,12 @@ export const InvoiceItemCreateSchema = z.object({
 
 export const ReportCreateSchema = z.object({
   type: z.enum(["settlement", "transaction", "refund", "payout", "balance"]),
-  parameters: z.record(z.string(), z.unknown()).optional(),
+  parameters: z.object({
+    currency: z.enum(["USD","NGN","GHS","KES","UGX","ZAR","EUR","GBP"]).optional(),
+    dateFrom: z.string().datetime().optional(),
+    dateTo: z.string().datetime().optional(),
+    format: z.enum(["csv"]).default("csv"),
+  }).passthrough().optional(),
 }).strict();
 
 /* ------------------------------------------------------------------ */
@@ -228,6 +270,13 @@ export const ReportCreateSchema = z.object({
 
 function hashPayoutIdempotencyKey(key: string): string {
   return createHash("sha256").update(key).digest("hex");
+}
+
+function csvCell(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  const text = typeof value === "object" ? JSON.stringify(value) : String(value);
+  if (/[",\n\r]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
+  return text;
 }
 
 /* ------------------------------------------------------------------ */
@@ -589,17 +638,66 @@ export class PayoutRepository {
   async create(merchantId: string, data: z.infer<typeof PayoutCreateSchema>): Promise<Payout> {
     const id = randomUUID();
     const idempotencyHash = hashPayoutIdempotencyKey(data.idempotencyKey);
-    const result = await this.pool.query(
-      `INSERT INTO payouts (id, merchant_id, destination_account, destination_type, amount, currency,
-               status, metadata, idempotency_key)
-       VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
-       RETURNING id, merchant_id, destination_account, destination_type, amount, currency,
-                 status, provider, provider_reference, failure_reason, metadata, idempotency_key,
-                 created_at, updated_at`,
-      [id, merchantId, data.destinationAccount, data.destinationType, data.amount, data.currency,
-       JSON.stringify(data.metadata ?? {}), idempotencyHash]
-    );
-    return this.mapPayout(result.rows[0]);
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const existing = await client.query(
+        `SELECT id, merchant_id, destination_account, destination_type, amount, currency,
+                status, provider, provider_reference, failure_reason, metadata, idempotency_key,
+                created_at, updated_at
+         FROM payouts WHERE merchant_id = $1 AND idempotency_key = $2`,
+        [merchantId, idempotencyHash]
+      );
+      if (existing.rows[0]) {
+        await client.query("COMMIT");
+        return this.mapPayout(existing.rows[0]);
+      }
+
+      const balance = await client.query(
+        `SELECT available FROM merchant_balances
+         WHERE merchant_id = $1 AND currency = $2
+         FOR UPDATE`,
+        [merchantId, data.currency]
+      );
+      if (!balance.rows[0] || Number(balance.rows[0].available) < data.amount) {
+        throw new Error("Insufficient available funds");
+      }
+      await client.query(
+        `UPDATE merchant_balances
+         SET available = available - $3, reserved = reserved + $3, updated_at = NOW()
+         WHERE merchant_id = $1 AND currency = $2`,
+        [merchantId, data.currency, data.amount]
+      );
+      const result = await client.query(
+        `INSERT INTO payouts (id, merchant_id, destination_account, destination_type, amount, currency,
+                 status, metadata, idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
+         RETURNING id, merchant_id, destination_account, destination_type, amount, currency,
+                   status, provider, provider_reference, failure_reason, metadata, idempotency_key,
+                   created_at, updated_at`,
+        [id, merchantId, data.destinationAccount, data.destinationType, data.amount, data.currency,
+         JSON.stringify(data.metadata ?? {}), idempotencyHash]
+      );
+      await client.query(
+        `INSERT INTO financial_audit_events
+           (id, merchant_id, actor_type, actor_id, operation, reference_id,
+            before_state, after_state, created_at)
+         VALUES ($1,$2,'merchant',NULL,'payout.create',$3,NULL,$4,NOW())`,
+        [
+          randomUUID(),
+          merchantId,
+          id,
+          JSON.stringify({ status: "pending", amount: data.amount, currency: data.currency }),
+        ]
+      );
+      await client.query("COMMIT");
+      return this.mapPayout(result.rows[0]);
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   async list(merchantId: string, limit: number, offset: number): Promise<{ payouts: Payout[]; total: number }> {
@@ -634,16 +732,91 @@ export class PayoutRepository {
   }
 
   async updateStatus(id: string, merchantId: string, status: Payout["status"], providerReference?: string, failureReason?: string): Promise<Payout | null> {
-    const result = await this.pool.query(
-      `UPDATE payouts SET status = $3, provider_reference = $4, failure_reason = $5, updated_at = NOW()
-       WHERE id = $1 AND merchant_id = $2
-       RETURNING id, merchant_id, destination_account, destination_type, amount, currency,
-                 status, provider, provider_reference, failure_reason, metadata, idempotency_key,
-                 created_at, updated_at`,
-      [id, merchantId, status, providerReference ?? null, failureReason ?? null]
-    );
-    if (!result.rows[0]) return null;
-    return this.mapPayout(result.rows[0]);
+    if (["completed", "paid", "payout_initiated"].includes(status) && !providerReference) {
+      throw new Error("A payout provider reference is required");
+    }
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const existing = await client.query(
+        `SELECT status, amount, currency
+         FROM payouts WHERE id = $1 AND merchant_id = $2
+         FOR UPDATE`,
+        [id, merchantId]
+      );
+      if (!existing.rows[0]) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      const allowed: Record<string, string[]> = {
+        pending: ["authorized", "failed", "canceled", "cancelled"],
+        authorized: ["processing", "payout_initiated", "failed", "canceled", "cancelled"],
+        processing: ["payout_initiated", "failed", "canceled", "cancelled"],
+        payout_initiated: ["completed", "paid", "failed", "canceled", "cancelled"],
+        completed: ["paid", "failed"],
+        paid: [],
+        failed: [],
+        canceled: [],
+        cancelled: [],
+      };
+      if (!allowed[existing.rows[0].status]?.includes(status)) {
+        throw new Error(`Invalid payout state transition: ${existing.rows[0].status} -> ${status}`);
+      }
+      const result = await client.query(
+        `UPDATE payouts SET status = $3, provider_reference = COALESCE($4, provider_reference),
+                 failure_reason = $5,
+                 confirmed_at = CASE WHEN $3 IN ('paid','completed') THEN NOW() ELSE confirmed_at END,
+                 payout_provider = CASE WHEN $3 IN ('paid','completed','payout_initiated') THEN 'era_provider'
+                                      ELSE payout_provider END,
+                 updated_at = NOW()
+         WHERE id = $1 AND merchant_id = $2
+         RETURNING id, merchant_id, destination_account, destination_type, amount, currency,
+                   status, provider, provider_reference, failure_reason, metadata, idempotency_key,
+                   created_at, updated_at`,
+        [id, merchantId, status, providerReference ?? null, failureReason ?? null]
+      );
+      if (["paid", "completed", "failed", "canceled", "cancelled"].includes(status)) {
+        if (["failed", "canceled", "cancelled"].includes(status)) {
+          await client.query(
+            `UPDATE merchant_balances
+             SET available = available + $3,
+                 reserved = GREATEST(0, reserved - $3),
+                 updated_at = NOW()
+             WHERE merchant_id = $1 AND currency = $2`,
+            [merchantId, existing.rows[0].currency, Number(existing.rows[0].amount)]
+          );
+        } else {
+          await client.query(
+            `UPDATE merchant_balances
+             SET reserved = GREATEST(0, reserved - $3),
+                 settled = settled + $3,
+                 updated_at = NOW()
+             WHERE merchant_id = $1 AND currency = $2`,
+            [merchantId, existing.rows[0].currency, Number(existing.rows[0].amount)]
+          );
+        }
+      }
+      await client.query(
+        `INSERT INTO financial_audit_events
+           (id, merchant_id, actor_type, actor_id, operation, reference_id,
+            before_state, after_state, created_at)
+         VALUES ($1,$2,'merchant',NULL,'payout.status_change',$3,$4,$5,NOW())`,
+        [
+          randomUUID(),
+          merchantId,
+          id,
+          JSON.stringify({ status: existing.rows[0].status }),
+          JSON.stringify({ status, providerReference: providerReference ?? null }),
+        ]
+      );
+      await client.query("COMMIT");
+      return this.mapPayout(result.rows[0]);
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 
   private mapPayout(row: {
@@ -676,16 +849,16 @@ export class MerchantBalanceRepository {
 
   async getOrCreate(merchantId: string, currency: Currency): Promise<MerchantBalance> {
     let result = await this.pool.query(
-      `SELECT id, merchant_id, currency, available, pending, reserved, updated_at
+      `SELECT id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at
        FROM merchant_balances WHERE merchant_id = $1 AND currency = $2`,
       [merchantId, currency]
     );
     if (result.rows[0]) return this.mapBalance(result.rows[0]);
 
     result = await this.pool.query(
-      `INSERT INTO merchant_balances (id, merchant_id, currency, available, pending, reserved)
-       VALUES ($1, $2, $3, 0, 0, 0)
-       RETURNING id, merchant_id, currency, available, pending, reserved, updated_at`,
+      `INSERT INTO merchant_balances (id, merchant_id, currency, available, pending, reserved, settled, payable)
+       VALUES ($1, $2, $3, 0, 0, 0, 0, 0)
+       RETURNING id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at`,
       [randomUUID(), merchantId, currency]
     );
     return this.mapBalance(result.rows[0]);
@@ -693,7 +866,7 @@ export class MerchantBalanceRepository {
 
   async list(merchantId: string): Promise<MerchantBalance[]> {
     const result = await this.pool.query(
-      `SELECT id, merchant_id, currency, available, pending, reserved, updated_at
+      `SELECT id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at
        FROM merchant_balances WHERE merchant_id = $1
        ORDER BY currency`,
       [merchantId]
@@ -706,15 +879,15 @@ export class MerchantBalanceRepository {
     try {
       await client.query("BEGIN");
       await client.query(
-        `INSERT INTO merchant_balances (id, merchant_id, currency, available, pending, reserved)
-         VALUES ($1, $2, $3, $4, 0, 0)
+        `INSERT INTO merchant_balances (id, merchant_id, currency, available, pending, reserved, settled, payable)
+         VALUES ($1, $2, $3, $4, 0, 0, 0, 0)
          ON CONFLICT (merchant_id, currency) DO UPDATE SET
            available = merchant_balances.available + $4,
            updated_at = NOW()`,
         [randomUUID(), merchantId, currency, amount]
       );
       const result = await client.query(
-        `SELECT id, merchant_id, currency, available, pending, reserved, updated_at
+        `SELECT id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at
          FROM merchant_balances WHERE merchant_id = $1 AND currency = $2`,
         [merchantId, currency]
       );
@@ -746,7 +919,7 @@ export class MerchantBalanceRepository {
         [merchantId, currency, amount]
       );
       const updated = await client.query(
-        `SELECT id, merchant_id, currency, available, pending, reserved, updated_at
+        `SELECT id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at
          FROM merchant_balances WHERE merchant_id = $1 AND currency = $2`,
         [merchantId, currency]
       );
@@ -761,7 +934,8 @@ export class MerchantBalanceRepository {
   }
 
   private mapBalance(row: {
-    id: string; merchant_id: string; currency: string; available: number; pending: number; reserved: number; updated_at: Date;
+    id: string; merchant_id: string; currency: string; available: number; pending: number;
+    reserved: number; settled: number; payable: number; updated_at: Date;
   }): MerchantBalance {
     return {
       id: row.id,
@@ -770,6 +944,8 @@ export class MerchantBalanceRepository {
       available: row.available,
       pending: row.pending,
       reserved: row.reserved,
+      settled: Number(row.settled ?? 0),
+      payable: Number(row.payable ?? 0),
       updatedAt: row.updated_at.toISOString(),
     };
   }
@@ -901,6 +1077,113 @@ export class InvoiceItemRepository {
   }
 }
 
+export class ReportingRepository {
+  constructor(private readonly pool: Pool) {}
+
+  async getDashboard(
+    merchantId: string,
+    currency?: Currency,
+    dateFrom?: string,
+    dateTo?: string
+  ): Promise<MerchantDashboard> {
+    await this.pool.query(
+      `SELECT refresh_reporting_daily($1, $2, NULL)`,
+      [merchantId, currency ?? null]
+    );
+
+    const conditions = ["merchant_id = $1"];
+    const values: unknown[] = [merchantId];
+    let index = 2;
+    if (currency) {
+      conditions.push(`currency = $${index++}`);
+      values.push(currency);
+    }
+    if (dateFrom) {
+      conditions.push(`business_date >= $${index++}::DATE`);
+      values.push(dateFrom.slice(0, 10));
+    }
+    if (dateTo) {
+      conditions.push(`business_date <= $${index++}::DATE`);
+      values.push(dateTo.slice(0, 10));
+    }
+    const where = conditions.join(" AND ");
+
+    const [aggregate, balances, trends] = await Promise.all([
+      this.pool.query(
+        `SELECT
+           COALESCE(SUM(transaction_count),0)::INTEGER AS transaction_count,
+           COALESCE(SUM(successful_volume),0)::TEXT AS successful_volume,
+           COALESCE(SUM(failed_volume),0)::TEXT AS failed_volume,
+           COALESCE(SUM(pending_volume),0)::TEXT AS pending_volume,
+           COALESCE(SUM(refund_count),0)::INTEGER AS refund_count,
+           COALESCE(SUM(refund_volume),0)::TEXT AS refund_volume,
+           COALESCE(SUM(transfer_count),0)::INTEGER AS transfer_count,
+           COALESCE(SUM(transfer_volume),0)::TEXT AS transfer_volume,
+           COALESCE(SUM(payout_count),0)::INTEGER AS payout_count,
+           COALESCE(SUM(payout_volume),0)::TEXT AS payout_volume,
+           COALESCE(SUM(fee_volume),0)::TEXT AS fee_volume,
+           COALESCE(SUM(reconciliation_exception_count),0)::INTEGER AS reconciliation_exception_count
+         FROM reporting_daily WHERE ${where}`,
+        values
+      ),
+      this.pool.query(
+        `SELECT currency, available, pending, reserved, settled, payable
+         FROM merchant_balances
+         WHERE merchant_id = $1 ${currency ? "AND currency = $2" : ""}
+         ORDER BY currency`,
+        currency ? [merchantId, currency] : [merchantId]
+      ),
+      this.pool.query(
+        `SELECT business_date, currency, transaction_count,
+                successful_volume, failed_volume
+         FROM reporting_daily
+         WHERE ${where}
+         ORDER BY business_date ASC, currency ASC
+         LIMIT 366`,
+        values
+      ),
+    ]);
+
+    const row = aggregate.rows[0];
+    return {
+      currency: currency ?? null,
+      dateFrom: dateFrom ?? null,
+      dateTo: dateTo ?? null,
+      totals: {
+        transactionCount: Number(row.transaction_count ?? 0),
+        successfulVolume: Number(row.successful_volume ?? 0),
+        failedVolume: Number(row.failed_volume ?? 0),
+        pendingVolume: Number(row.pending_volume ?? 0),
+        refundCount: Number(row.refund_count ?? 0),
+        refundVolume: Number(row.refund_volume ?? 0),
+        transferCount: Number(row.transfer_count ?? 0),
+        transferVolume: Number(row.transfer_volume ?? 0),
+        payoutCount: Number(row.payout_count ?? 0),
+        payoutVolume: Number(row.payout_volume ?? 0),
+        feeVolume: Number(row.fee_volume ?? 0),
+        reconciliationExceptionCount: Number(row.reconciliation_exception_count ?? 0),
+      },
+      balances: balances.rows.map((balance) => ({
+        currency: balance.currency,
+        available: Number(balance.available),
+        pending: Number(balance.pending),
+        reserved: Number(balance.reserved),
+        settled: Number(balance.settled ?? 0),
+        payable: Number(balance.payable ?? 0),
+      })),
+      trends: trends.rows.map((trend) => ({
+        businessDate: trend.business_date instanceof Date
+          ? trend.business_date.toISOString().slice(0, 10)
+          : String(trend.business_date),
+        currency: trend.currency,
+        transactionCount: Number(trend.transaction_count),
+        successfulVolume: Number(trend.successful_volume),
+        failedVolume: Number(trend.failed_volume),
+      })),
+    };
+  }
+}
+
 export class ReportRepository {
   constructor(private readonly pool: Pool) {}
 
@@ -952,6 +1235,262 @@ export class ReportRepository {
     );
     if (!result.rows[0]) return null;
     return this.mapReport(result.rows[0]);
+  }
+
+  async generate(id: string, merchantId: string): Promise<Report | null> {
+    const report = await this.findById(id, merchantId);
+    if (!report || report.status !== "pending") return report;
+    const parameters = report.parameters as {
+      currency?: Currency;
+      dateFrom?: string;
+      dateTo?: string;
+      format?: "csv";
+    };
+    if (parameters.format && parameters.format !== "csv") {
+      throw new Error("Only CSV report format is supported");
+    }
+
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const currency = parameters.currency ?? null;
+      const dateFrom = parameters.dateFrom ? new Date(parameters.dateFrom) : null;
+      const dateTo = parameters.dateTo ? new Date(parameters.dateTo) : null;
+      if (dateFrom && dateTo && dateFrom > dateTo) {
+        throw new Error("dateFrom must be before or equal to dateTo");
+      }
+
+      const conditions = ["merchant_id = $1"];
+      const values: unknown[] = [merchantId];
+      let index = 2;
+      if (currency) {
+        conditions.push(`currency = $${index++}`);
+        values.push(currency);
+      }
+      if (dateFrom) {
+        conditions.push(`created_at >= $${index++}`);
+        values.push(dateFrom.toISOString());
+      }
+      if (dateTo) {
+        conditions.push(`created_at <= $${index++}`);
+        values.push(dateTo.toISOString());
+      }
+      const tableByType: Record<Report["type"], string> = {
+        transaction: "transactions",
+        refund: "refunds",
+        payout: "payouts",
+        settlement: "settlement_batch_items",
+        balance: "merchant_balances",
+      };
+      let query: string;
+      if (report.type === "settlement") {
+        query = `
+          SELECT sbi.id, sbi.batch_id, sbi.transaction_id, sbi.merchant_id,
+                 sbi.amount, sbi.currency, sbi.net_amount, sbi.fee_amount,
+                 sbi.created_at, sb.status AS batch_status
+          FROM settlement_batch_items sbi
+          JOIN settlement_batches sb ON sb.id = sbi.batch_id
+          WHERE sbi.merchant_id = $1
+            ${currency ? `AND sbi.currency = $2` : ""}
+            ${dateFrom ? `AND sbi.created_at >= $${currency ? 3 : 2}` : ""}
+            ${dateTo ? `AND sbi.created_at <= $${currency ? (dateFrom ? 4 : 3) : (dateFrom ? 3 : 2)}` : ""}
+          ORDER BY sbi.created_at ASC`;
+      } else if (report.type === "balance") {
+        query = `
+          SELECT merchant_id, currency, available, pending, reserved, settled, payable, updated_at
+          FROM merchant_balances
+          WHERE ${conditions.join(" AND ")}
+          ORDER BY currency`;
+      } else {
+        query = `
+          SELECT *
+          FROM ${tableByType[report.type]}
+          WHERE ${conditions.join(" AND ")}
+          ORDER BY created_at ASC`;
+      }
+
+      let rows;
+      if (report.type === "settlement") {
+        const settlementValues: unknown[] = [merchantId];
+        let settlementIndex = 2;
+        if (currency) settlementValues.push(currency);
+        if (dateFrom) settlementValues.push(dateFrom.toISOString());
+        if (dateTo) settlementValues.push(dateTo.toISOString());
+        rows = await client.query(query, settlementValues);
+      } else {
+        rows = await client.query(query, values);
+      }
+
+      const columns = rows.rows.length
+        ? Object.keys(rows.rows[0])
+        : this.reportColumns(report.type);
+      const csvRows = [columns.join(","), ...rows.rows.map((row) =>
+        columns.map((column) => csvCell(row[column])).join(",")
+      )];
+      const csv = csvRows.join("\n");
+      const token = randomBytes(32).toString("base64url");
+      const tokenHash = createHash("sha256").update(token).digest("hex");
+      const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+      await client.query(
+        `UPDATE reports
+         SET status = 'completed', url = $3, expires_at = $4,
+             download_token_hash = $5, row_count = $6,
+             format = 'csv', updated_at = NOW()
+         WHERE id = $1 AND merchant_id = $2`,
+        [id, merchantId, `/v1/reports/${id}/download?token=${token}`, expiresAt, tokenHash, rows.rows.length]
+      );
+      await client.query(
+        `INSERT INTO report_download_tokens
+           (id, report_id, merchant_id, token_hash, expires_at)
+         VALUES ($1,$2,$3,$4,$5)`,
+        [randomUUID(), id, merchantId, tokenHash, expiresAt]
+      );
+      await client.query(
+        `INSERT INTO reporting_audit_events
+           (id, merchant_id, actor_type, actor_id, report_id, operation, parameters)
+         VALUES ($1,$2,'merchant',NULL,$3,'generated',$4)`,
+        [randomUUID(), merchantId, id, JSON.stringify(parameters)]
+      );
+      await client.query("COMMIT");
+
+      const completed = await this.findById(id, merchantId);
+      return completed;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      await this.pool.query(
+        `UPDATE reports SET status = 'failed', failure_reason = $3, updated_at = NOW()
+         WHERE id = $1 AND merchant_id = $2`,
+        [id, merchantId, error instanceof Error ? error.message : String(error)]
+      ).catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async download(id: string, merchantId: string, token: string): Promise<{ csv: string; expiresAt: string } | null> {
+    const report = await this.findById(id, merchantId);
+    if (!report || report.status !== "completed") return null;
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const result = await this.pool.query(
+      `SELECT r.url, r.expires_at, r.parameters, r.type, r.download_token_hash
+       FROM reports r
+       JOIN report_download_tokens t
+         ON t.report_id = r.id AND t.merchant_id = r.merchant_id
+       WHERE r.id = $1 AND r.merchant_id = $2
+         AND r.download_token_hash = $3
+         AND t.token_hash = $3
+         AND t.expires_at > NOW()
+         AND r.expires_at > NOW()
+       LIMIT 1`,
+      [id, merchantId, tokenHash]
+    );
+    if (!result.rows[0]) return null;
+    await this.pool.query(
+      `UPDATE report_download_tokens SET downloaded_at = COALESCE(downloaded_at, NOW())
+       WHERE report_id = $1 AND merchant_id = $2 AND token_hash = $3`,
+      [id, merchantId, tokenHash]
+    );
+    await this.pool.query(
+      `INSERT INTO reporting_audit_events
+         (id, merchant_id, actor_type, actor_id, report_id, operation, parameters)
+       VALUES ($1,$2,'merchant',NULL,$3,'downloaded','{}'::jsonb)`,
+      [randomUUID(), merchantId, id]
+    );
+    const generated = await this.generateCompletedCsv(id, merchantId, result.rows[0].parameters, result.rows[0].type);
+    return generated
+      ? { csv: generated, expiresAt: result.rows[0].expires_at.toISOString() }
+      : null;
+  }
+
+  private async queryReportRows(
+    _id: string,
+    merchantId: string,
+    parameters: unknown,
+    type: Report["type"]
+  ): Promise<{ rows: Array<Record<string, unknown>> } | null> {
+    const params = (parameters ?? {}) as {
+      currency?: Currency;
+      dateFrom?: string;
+      dateTo?: string;
+    };
+    const values: unknown[] = [merchantId];
+    let index = 2;
+    const conditions = ["merchant_id = $1"];
+    if (params.currency) {
+      conditions.push(`currency = $${index++}`);
+      values.push(params.currency);
+    }
+    if (params.dateFrom) {
+      conditions.push(`created_at >= $${index++}`);
+      values.push(new Date(params.dateFrom).toISOString());
+    }
+    if (params.dateTo) {
+      conditions.push(`created_at <= $${index++}`);
+      values.push(new Date(params.dateTo).toISOString());
+    }
+
+    let query: string;
+    if (type === "settlement") {
+      query = `
+        SELECT sbi.id, sbi.batch_id, sbi.transaction_id, sbi.merchant_id,
+               sbi.amount, sbi.currency, sbi.net_amount, sbi.fee_amount,
+               sbi.created_at, sb.status AS batch_status
+        FROM settlement_batch_items sbi
+        JOIN settlement_batches sb ON sb.id = sbi.batch_id
+        WHERE sbi.merchant_id = $1
+          ${params.currency ? `AND sbi.currency = $2` : ""}
+          ${params.dateFrom ? `AND sbi.created_at >= $${params.currency ? 3 : 2}` : ""}
+          ${params.dateTo ? `AND sbi.created_at <= $${params.currency ? (params.dateFrom ? 4 : 3) : (params.dateFrom ? 3 : 2)}` : ""}
+        ORDER BY sbi.created_at ASC`;
+      const settlementValues: unknown[] = [merchantId];
+      if (params.currency) settlementValues.push(params.currency);
+      if (params.dateFrom) settlementValues.push(new Date(params.dateFrom).toISOString());
+      if (params.dateTo) settlementValues.push(new Date(params.dateTo).toISOString());
+      return this.pool.query(query, settlementValues);
+    }
+    if (type === "balance") {
+      query = `
+        SELECT merchant_id, currency, available, pending, reserved, settled, payable, updated_at
+        FROM merchant_balances
+        WHERE ${conditions.join(" AND ").replace(/created_at/g, "updated_at")}
+        ORDER BY currency`;
+    } else {
+      const table = type === "transaction" ? "transactions"
+        : type === "refund" ? "refunds"
+        : "payouts";
+      query = `
+        SELECT * FROM ${table}
+        WHERE ${conditions.join(" AND ")}
+        ORDER BY created_at ASC`;
+    }
+    return this.pool.query(query, values);
+  }
+
+  private reportColumns(type: Report["type"]): string[] {
+    const columns: Record<Report["type"], string[]> = {
+      transaction: ["id","merchant_id","status","amount","currency","provider_reference","created_at"],
+      refund: ["id","merchant_id","transaction_id","amount","currency","status","provider_reference","created_at"],
+      payout: ["id","merchant_id","destination_account","amount","currency","status","provider_reference","created_at"],
+      settlement: ["id","batch_id","transaction_id","merchant_id","amount","currency","net_amount","fee_amount","batch_status","created_at"],
+      balance: ["merchant_id","currency","available","pending","reserved","settled","payable","updated_at"],
+    };
+    return columns[type];
+  }
+
+  private async generateCompletedCsv(
+    id: string,
+    merchantId: string,
+    parameters: unknown,
+    type: Report["type"]
+  ): Promise<string | null> {
+    const data = await this.queryReportRows(id, merchantId, parameters, type);
+    if (!data) return null;
+    const columns = data.rows.length ? Object.keys(data.rows[0]) : this.reportColumns(type);
+    return [columns.join(","), ...data.rows.map((row) =>
+      columns.map((column) => csvCell(row[column])).join(",")
+    )].join("\n");
   }
 
   private mapReport(row: {

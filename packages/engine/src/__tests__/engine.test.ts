@@ -7,6 +7,7 @@
 import assert from "node:assert";
 import { createHmac } from "node:crypto";
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
 import {
   canTransition,
   transition,
@@ -211,6 +212,14 @@ async function testStripeAdapterContract() {
 }
 
 async function main() {
+  const reportingMigration = readFileSync(
+    "migrations/0004_reporting_read_models.sql",
+    "utf8"
+  );
+  assert.match(reportingMigration, /CREATE TABLE IF NOT EXISTS reporting_daily/);
+  assert.match(reportingMigration, /CREATE TABLE IF NOT EXISTS report_download_tokens/);
+  assert.match(reportingMigration, /refresh_reporting_daily/);
+  console.log("PASS: reporting migration structure");
   let callCount = 0;
   const result = await idem.execute("idem-key-1", async () => {
     callCount++;
@@ -273,14 +282,19 @@ async function main() {
   try {
     await assert.rejects(
       repository.findById("missing"),
-      /refusing volatile in-memory repository fallback/
+      /ECONNREFUSED/
+    );
+    process.env.NODE_ENV = "development";
+    await assert.rejects(
+      repository.findById("missing"),
+      /ECONNREFUSED/
     );
   } finally {
     await repository.end();
     if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = originalNodeEnv;
   }
-  console.log("PASS: production repository fallback fails closed");
+  console.log("PASS: database errors propagate without switching repository stores");
 }
 
 main().then(() => {

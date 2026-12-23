@@ -168,7 +168,10 @@ const {
   routing,
 } = deps;
 
-const platformAdmin = createPlatformAdminRouter({ getProviderHealth: () => routing.getProviderHealth() });
+const platformAdmin = createPlatformAdminRouter({
+  getProviderHealth: () => routing.getProviderHealth(),
+  pool: deps.authPool,
+});
 app.use("/admin", platformAdmin.router);
 
 // Mount versioned API routes

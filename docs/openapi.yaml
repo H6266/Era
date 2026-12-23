@@ -3222,6 +3222,69 @@ paths:
           $ref: '#/components/responses/NotFound'
 
   # Reports
+  /v1/dashboard:
+    get:
+      tags: [reports]
+      summary: Get merchant dashboard aggregates
+      operationId: getMerchantDashboard
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: query
+          name: currency
+          schema:
+            type: string
+            enum: [USD, NGN, GHS, KES, UGX, ZAR, EUR, GBP]
+        - in: query
+          name: dateFrom
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: dateTo
+          schema:
+            type: string
+            format: date-time
+      responses:
+        '200':
+          description: Merchant-scoped dashboard data
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /v1/reports/{id}/download:
+    get:
+      tags: [reports]
+      summary: Download a completed CSV report
+      operationId: downloadReport
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: token
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: CSV report
+          content:
+            text/csv:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   /v1/reports:
     get:
       tags: [reports]

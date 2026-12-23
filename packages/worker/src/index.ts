@@ -9,7 +9,8 @@
  *   - outbox publishing with DLQ
  */
 
-import { Pool } from "pg";
+import { createDatabasePool } from "@era/engine";
+import type { Pool } from "pg";
 import { Kafka, logLevel, Consumer, EachMessagePayload, Producer } from "kafkajs";
 import Redis from "ioredis";
 import pino from "pino";
@@ -25,7 +26,6 @@ const logger = pino({ name: "era-worker" });
 /* Services (module scope so handlers can reach them)                 */
 /* ------------------------------------------------------------------ */
 
-let databaseUrl = process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era";
 let redisUrl = process.env.REDIS_URL ?? "redis://localhost:6379";
 let redis: Redis;
 let kafkaProducer: Producer | null = null;
@@ -176,12 +176,15 @@ async function handleReconciliationDue(payload: any) {
     `INSERT INTO reconciliation_records (
        id, transaction_id, expected_status, actual_status,
        expected_amount, actual_amount, expected_provider_ref,
-       actual_provider_ref, status, created_at
+       actual_provider_ref, status, evidence_source,
+       evidence_reference, evidence_ingested_at, currency,
+       reconciliation_type, created_at
      )
-     SELECT $1,$2,$3,$3,$4,$4,$5,$5,'matched',NOW()
+     SELECT $1,$2,$3,NULL,$4,NULL,$5,NULL,'pending_evidence',
+            'era_internal','$6',NULL,$7,'provider_status',NOW()
      WHERE NOT EXISTS (
        SELECT 1 FROM reconciliation_records
-       WHERE transaction_id = $2 AND status IN ('matched','resolved')
+       WHERE transaction_id = $2 AND status IN ('pending_evidence','matched','resolved')
      )`,
     [
       randomUUID(),
@@ -189,9 +192,11 @@ async function handleReconciliationDue(payload: any) {
       transaction.status,
       Number(transaction.amount),
       transaction.provider_reference ?? null,
+      `reconciliation-request:${transactionId}`,
+      transaction.currency,
     ]
   );
-  logger.info({ transactionId }, "reconciliation record created or already resolved");
+  logger.info({ transactionId }, "reconciliation record awaiting independent provider evidence");
 }
 
 /* ------------------------------------------------------------------ */
@@ -201,7 +206,10 @@ async function handleReconciliationDue(payload: any) {
 async function processSettlementBatch(batchId: string): Promise<void> {
   await withRetry(async () => {
     const batchResult = await outboxPool.query(
-      `SELECT * FROM settlement_batches WHERE id = $1 AND status = 'open'`,
+      `UPDATE settlement_batches
+       SET status = 'processing', processing_started_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND status = 'open'
+       RETURNING *`,
       [batchId]
     );
     const batch = batchResult.rows[0];
@@ -217,28 +225,54 @@ async function processSettlementBatch(batchId: string): Promise<void> {
     );
     const items = itemsResult.rows;
 
+    if (items.length === 0) {
+      await outboxPool.query(
+        `UPDATE settlement_batches SET status = 'reconciliation_required',
+         reconciliation_required_at = NOW(), updated_at = NOW() WHERE id = $1`,
+        [batchId]
+      );
+      logger.error({ batchId }, "settlement batch has no valid items");
+      return;
+    }
+
+    const invalidItem = items.find((item) =>
+      item.merchant_id !== batch.merchant_id ||
+      item.currency !== batch.currency ||
+      Number(item.net_amount) < 0 ||
+      Number(item.amount) < 0 ||
+      Number(item.fee_amount) < 0 ||
+      Number(item.amount) !== Number(item.net_amount) + Number(item.fee_amount)
+    );
+    if (invalidItem) {
+      await outboxPool.query(
+        `UPDATE settlement_batches SET status = 'reconciliation_required',
+         reconciliation_required_at = NOW(), updated_at = NOW() WHERE id = $1`,
+        [batchId]
+      );
+      logger.error({ batchId }, "settlement batch item mismatch");
+      return;
+    }
+
     // Calculate total and verify
     const totalAmount = items.reduce((sum, item) => sum + Number(item.net_amount), 0);
     if (totalAmount !== Number(batch.total_amount)) {
       logger.error({ batchId, expected: batch.total_amount, actual: totalAmount }, "settlement amount mismatch");
       await outboxPool.query(
-        `UPDATE settlement_batches SET status = 'settled' WHERE id = $1`,
+        `UPDATE settlement_batches SET status = 'reconciliation_required',
+         reconciliation_required_at = NOW(), updated_at = NOW() WHERE id = $1`,
         [batchId]
       );
       return;
     }
 
-    // In production: initiate payout to merchant bank account
-    // For now, just mark as settled
+    // The batch is ready for payout, but it is not proof that money was paid.
     await outboxPool.query(
-      `UPDATE settlement_batches SET status = 'settled' WHERE id = $1`,
+      `UPDATE settlement_batches SET status = 'settled', updated_at = NOW() WHERE id = $1`,
       [batchId]
     );
 
-    logger.info({ batchId, totalAmount }, "settlement batch processed");
-
-    // Emit event for payment
-    await publishToKafka("settlement.completed", { batchId, merchantId: batch.merchant_id, totalAmount });
+    logger.info({ batchId, totalAmount }, "settlement batch validated and ready for payout");
+    await publishToKafka("settlement.ready", { batchId, merchantId: batch.merchant_id, totalAmount });
   }, 3, `settlement:${batchId}`);
 }
 
@@ -343,7 +377,12 @@ async function deliverWebhook(deliveryId: string): Promise<void> {
 
 async function publishOutboxEntry(entryId: string): Promise<void> {
   const result = await outboxPool.query(
-    `SELECT * FROM outbox WHERE id = $1 AND (status = 'pending' OR (status = 'failed' AND attempts < 5))`,
+    `SELECT * FROM outbox
+     WHERE id = $1
+       AND (
+         status IN ('pending','processing')
+         OR (status = 'failed' AND attempts < 5)
+       )`,
     [entryId]
   );
 
@@ -378,12 +417,13 @@ async function publishOutboxEntry(entryId: string): Promise<void> {
       logger.error({ entryId, topic: entry.topic, error: errorMessage }, "outbox entry moved to DLQ after max retries");
     } else {
       await outboxPool.query(
-        `UPDATE outbox SET attempts = $2, error = $3 WHERE id = $1`,
+        `UPDATE outbox
+         SET attempts = $2, error = $3, status = 'failed',
+             next_attempt_at = NOW() + (POWER(2, $2) * INTERVAL '1 second')
+         WHERE id = $1`,
         [entryId, newAttempts, errorMessage]
       );
       logger.warn({ entryId, topic: entry.topic, attempt: newAttempts, error: errorMessage }, "outbox publish failed, will retry");
-      // Re-queue
-      await publishToKafka("outbox.publish", { entryId });
     }
   }
 }
@@ -394,11 +434,39 @@ async function publishOutboxEntry(entryId: string): Promise<void> {
 
 async function runOutboxPublisher(): Promise<void> {
   try {
-    const result = await outboxPool.query(
-      `SELECT id FROM outbox WHERE (status = 'pending' OR (status = 'failed' AND attempts < 5)) ORDER BY created_at ASC LIMIT 100`
-    );
-    for (const row of result.rows) {
-      await publishToKafka("outbox.publish", { entryId: row.id });
+    const client = await outboxPool.connect();
+    let ids: string[] = [];
+    try {
+      await client.query("BEGIN");
+      const result = await client.query(
+        `SELECT id FROM outbox
+         WHERE (
+           status = 'pending'
+           OR (status = 'failed' AND attempts < 5)
+         )
+           AND next_attempt_at <= NOW()
+         ORDER BY created_at ASC
+         FOR UPDATE SKIP LOCKED
+         LIMIT 100`
+      );
+      ids = result.rows.map((row) => row.id);
+      if (ids.length > 0) {
+        await client.query(
+          `UPDATE outbox
+           SET status = 'processing', claimed_at = NOW(), claimed_by = 'era-worker'
+           WHERE id = ANY($1::text[])`,
+          [ids]
+        );
+      }
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+    for (const id of ids) {
+      await publishToKafka("outbox.publish", { entryId: id });
     }
   } catch (err) {
     logger.error({ err }, "outbox publisher job failed");
@@ -472,8 +540,8 @@ async function publishToKafka(topic: string, message: unknown): Promise<void> {
 async function main() {
   const brokers = (process.env.KAFKA_BROKERS ?? "localhost:9092").split(",");
 
-  outboxPool = new Pool({ connectionString: databaseUrl, max: 20 });
-  webhookPool = new Pool({ connectionString: databaseUrl, max: 20 });
+  outboxPool = createDatabasePool();
+  webhookPool = outboxPool;
   redis = new Redis(redisUrl, { lazyConnect: true });
   await redis.connect();
 
@@ -579,6 +647,5 @@ process.on("SIGTERM", async () => {
   await kafkaProducer?.disconnect().catch(() => {});
   await redis.quit().catch(() => {});
   await outboxPool.end().catch(() => {});
-  await webhookPool.end().catch(() => {});
   process.exit(0);
 });

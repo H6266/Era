@@ -4,7 +4,20 @@
  * and settlement primitives. All runtime values are validated at the edges.
  */
 
-export type Currency = "USD" | "NGN" | "GHS" | "KES" | "UGX" | "ZAR";
+export const SUPPORTED_CURRENCIES = ["USD", "EUR", "GBP", "NGN", "GHS", "KES", "UGX", "ZAR"] as const;
+
+export type Currency = (typeof SUPPORTED_CURRENCIES)[number];
+
+export const CURRENCY_METADATA: Record<Currency, { minorUnitPrecision: number }> = {
+  USD: { minorUnitPrecision: 2 },
+  EUR: { minorUnitPrecision: 2 },
+  GBP: { minorUnitPrecision: 2 },
+  NGN: { minorUnitPrecision: 2 },
+  GHS: { minorUnitPrecision: 2 },
+  KES: { minorUnitPrecision: 2 },
+  UGX: { minorUnitPrecision: 0 },
+  ZAR: { minorUnitPrecision: 2 },
+};
 
 export type PaymentMethod = "card" | "bank_transfer" | "mobile_money" | "ussd" | "qr" | "tap";
 
@@ -28,7 +41,7 @@ export type TransactionType = "payment" | "refund" | "transfer" | "chargeback";
 export type SettlementType = "t1" | "instant" | "split";
 
 export interface Money {
-  amount: number; // minor units (cents/kobo)
+  amount: number; // Integer minor units, using the currency's configured precision.
   currency: Currency;
 }
 
@@ -151,13 +164,13 @@ export interface RefundPolicy {
 export interface ReconciliationRecord {
   id: string;
   transactionId: string;
-  expectedStatus: TransactionStatus;
-  actualStatus: TransactionStatus;
-  expectedAmount: number;
-  actualAmount: number;
+  expectedStatus: TransactionStatus | null;
+  actualStatus: TransactionStatus | null;
+  expectedAmount: number | null;
+  actualAmount: number | null;
   expectedProviderRef?: string | null;
   actualProviderRef?: string | null;
-  status: "matched" | "mismatched" | "resolved" | "ignored";
+  status: "pending_evidence" | "matched" | "mismatched" | "resolved" | "ignored";
   resolvedBy?: string | null;
   resolvedAt?: string | null;
   createdAt: string;
@@ -169,7 +182,14 @@ export interface SettlementBatch {
   currency: Currency;
   totalAmount: number;
   transactionCount: number;
-  status: "open" | "settled" | "paid";
+  status:
+    | "open"
+    | "processing"
+    | "settled"
+    | "payout_initiated"
+    | "paid"
+    | "failed"
+    | "reconciliation_required";
   settlementType: SettlementType;
   scheduleAt: string;
   createdAt: string;

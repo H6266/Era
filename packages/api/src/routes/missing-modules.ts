@@ -48,6 +48,7 @@ const {
   invoiceRepo,
   invoiceItemRepo,
   reportRepo,
+  reportingRepo,
 } = deps;
 
 /* ------------------------------------------------------------------ */
@@ -330,7 +331,7 @@ router.patch("/payouts/:id", async (req: Request, res: Response) => {
     return;
   }
   const { status, providerReference, failureReason } = z.object({
-    status: z.enum(["pending", "authorized", "completed", "failed", "canceled"]),
+    status: z.enum(["pending", "authorized", "processing", "payout_initiated", "completed", "paid", "failed", "canceled", "cancelled"]),
     providerReference: z.string().optional(),
     failureReason: z.string().optional(),
   }).strict().parse(req.body);
@@ -494,7 +495,65 @@ router.post("/reports", async (req: Request, res: Response) => {
   }
   const data = ReportCreateSchema.parse(req.body);
   const report = await reportRepo.create(merchantId, data);
-  apiResponse(res, { report }, 201, req);
+  const generated = await reportRepo.generate(report.id, merchantId);
+  apiResponse(res, { report: generated }, 201, req);
+});
+
+router.get("/reporting/dashboard", async (req: Request, res: Response) => {
+  const merchantId = req.headers["x-merchant-id"] as string | undefined;
+  if (!merchantId) {
+    apiError(res, "unauthorized", "Missing merchant context", 401, req);
+    return;
+  }
+  const query = z.object({
+    currency: z.enum(["USD","NGN","GHS","KES","UGX","ZAR","EUR","GBP"]).optional(),
+    dateFrom: z.string().datetime().optional(),
+    dateTo: z.string().datetime().optional(),
+  }).strict().parse(req.query);
+  const dashboard = await reportingRepo.getDashboard(
+    merchantId,
+    query.currency,
+    query.dateFrom,
+    query.dateTo
+  );
+  apiResponse(res, { dashboard }, 200, req);
+});
+
+router.get("/dashboard", async (req: Request, res: Response) => {
+  const merchantId = req.headers["x-merchant-id"] as string | undefined;
+  if (!merchantId) {
+    apiError(res, "unauthorized", "Missing merchant context", 401, req);
+    return;
+  }
+  const query = z.object({
+    currency: z.enum(["USD","NGN","GHS","KES","UGX","ZAR","EUR","GBP"]).optional(),
+    dateFrom: z.string().datetime().optional(),
+    dateTo: z.string().datetime().optional(),
+  }).strict().parse(req.query);
+  const dashboard = await reportingRepo.getDashboard(
+    merchantId,
+    query.currency,
+    query.dateFrom,
+    query.dateTo
+  );
+  apiResponse(res, { dashboard }, 200, req);
+});
+
+router.get("/reports/:id/download", async (req: Request, res: Response) => {
+  const merchantId = req.headers["x-merchant-id"] as string | undefined;
+  if (!merchantId) {
+    apiError(res, "unauthorized", "Missing merchant context", 401, req);
+    return;
+  }
+  const token = typeof req.query.token === "string" ? req.query.token : "";
+  const download = await reportRepo.download(req.params.id, merchantId, token);
+  if (!download) {
+    apiError(res, "not_found", "Report download unavailable or expired", 404, req);
+    return;
+  }
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="era-${req.params.id}.csv"`);
+  res.send(download.csv);
 });
 
 router.get("/reports/:id", async (req: Request, res: Response) => {

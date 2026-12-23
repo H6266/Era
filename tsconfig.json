@@ -1,19 +1,14 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
-    "strict": true,
-    "esModuleInterop": true,
-    "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true,
-    "resolveJsonModule": true,
-    "declaration": true,
-    "declarationMap": true,
-    "sourceMap": true,
-    "outDir": "./dist",
-    "rootDir": "./src",
-    "noEmitOnError": true
+    "rootDir": "."
   },
-  "exclude": ["node_modules", "dist"]
+  "files": [],
+  "include": [],
+  "exclude": ["node_modules", "dist"],
+  "references": [
+    { "path": "./packages/api" },
+    { "path": "./packages/engine" },
+    { "path": "./packages/sdk" },
+    { "path": "./packages/worker" }
+  ]
 }

@@ -15,6 +15,7 @@
 import Redis from "ioredis";
 import pg from "pg";
 import crypto from "node:crypto";
+import { createDatabasePool } from "./database/pool.js";
 import type { PaymentResult, TransactionStatus } from "./types.js";
 
 const DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60; // 7 days
@@ -24,7 +25,12 @@ export interface IdempotencyStore {
   get<T>(key: string): Promise<IdempotencyRecord<T> | null>;
   set<T>(key: string, record: IdempotencyRecord<T>, ttlSeconds?: number): Promise<void>;
   delete(key: string): Promise<void>;
-  claim?: (key: string, ttlSeconds?: number, payloadHash?: string) => Promise<boolean>;
+  claim?: (
+    key: string,
+    ttlSeconds?: number,
+    payloadHash?: string,
+    scope?: { merchantId?: string; operation?: string }
+  ) => Promise<boolean>;
   release?: (key: string) => void;
 }
 
@@ -228,13 +234,15 @@ export class RedisIdempotencyStore implements IdempotencyStore {
 
 export class PostgresIdempotencyStore implements IdempotencyStore {
   private readonly pool: pg.Pool;
+  private readonly ownsPool: boolean;
 
-  constructor(connectionString: string) {
-    this.pool = new pg.Pool({ connectionString, max: 20, connectionTimeoutMillis: 3000, idleTimeoutMillis: 30000 });
+  constructor(source: pg.Pool | string) {
+    this.ownsPool = typeof source === "string";
+    this.pool = typeof source === "string" ? createDatabasePool(source) : source;
   }
 
   async end(): Promise<void> {
-    await this.pool.end();
+    if (this.ownsPool) await this.pool.end();
   }
 
   async get<T>(key: string): Promise<IdempotencyRecord<T> | null> {
@@ -275,22 +283,30 @@ export class PostgresIdempotencyStore implements IdempotencyStore {
     await this.pool.query(`DELETE FROM idempotency_records WHERE key = $1`, [key]);
   }
 
-  async claim(key: string, ttlSeconds = DEFAULT_CLAIM_TTL_SECONDS, payloadHash?: string): Promise<boolean> {
+  async claim(
+    key: string,
+    ttlSeconds = DEFAULT_CLAIM_TTL_SECONDS,
+    payloadHash?: string,
+    scope?: { merchantId?: string; operation?: string }
+  ): Promise<boolean> {
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
     for (let attempt = 0; attempt < 3; attempt++) {
       const inserted = await this.pool.query(
         `INSERT INTO idempotency_records
-           (key, payload_hash, status, result, expires_at)
-         VALUES ($1, $2, 'pending', NULL, $3)
+           (key, payload_hash, status, result, expires_at, merchant_id, operation, claimed_at)
+         VALUES ($1, $2, 'pending', NULL, $3, $4, $5, NOW())
          ON CONFLICT (key) DO UPDATE
          SET payload_hash = EXCLUDED.payload_hash,
              status = 'pending',
              result = NULL,
              created_at = NOW(),
-             expires_at = EXCLUDED.expires_at
+             expires_at = EXCLUDED.expires_at,
+             merchant_id = EXCLUDED.merchant_id,
+             operation = EXCLUDED.operation,
+             claimed_at = NOW()
          WHERE idempotency_records.expires_at <= NOW()
          RETURNING key`,
-        [key, payloadHash ?? null, expiresAt]
+        [key, payloadHash ?? null, expiresAt, scope?.merchantId ?? null, scope?.operation ?? null]
       );
       if (inserted.rowCount === 1) return true;
 
@@ -316,14 +332,15 @@ export class IdempotencyManager {
     key: string,
     action: () => Promise<T>,
     status: TransactionStatus,
-    payload?: unknown
+    payload?: unknown,
+    scope?: { merchantId?: string; operation?: string }
   ): Promise<{ result: T; fromCache: boolean }> {
     const payloadHash = payload === undefined
       ? undefined
       : crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 
     // Atomic claim — concurrent requests for the same key are serialized.
-    if (this.store.claim && !(await this.store.claim(key, undefined, payloadHash))) {
+    if (this.store.claim && !(await this.store.claim(key, undefined, payloadHash, scope))) {
       for (let attempt = 0; attempt < 20; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 50));
         const existing = await this.store.get<T>(key);

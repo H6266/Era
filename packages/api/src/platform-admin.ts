@@ -12,7 +12,10 @@ import {
   randomState,
   type Configuration as OidcConfiguration,
 } from "openid-client";
-import { Pool, type PoolClient } from "pg";
+import { type PoolClient } from "pg";
+import { createDatabasePool } from "@era/engine";
+
+type DatabasePool = ReturnType<typeof createDatabasePool>;
 
 const SESSION_COOKIE = "era_platform_admin_session";
 const STATE_COOKIE = "era_platform_admin_state";
@@ -42,6 +45,7 @@ interface AdminSession {
 
 interface RouterOptions {
   getProviderHealth: () => unknown;
+  pool?: DatabasePool;
 }
 
 function requestId(req: Request): string {
@@ -185,7 +189,7 @@ function validCsrf(req: Request, session: AdminSession, config: AdminConfigurati
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-async function findSession(req: Request, config: AdminConfiguration, pool: Pool): Promise<AdminSession | null> {
+async function findSession(req: Request, config: AdminConfiguration, pool: DatabasePool): Promise<AdminSession | null> {
   const token = cookieValue(req, SESSION_COOKIE);
   if (!token || !/^[A-Za-z0-9_-]{40,}$/.test(token)) return null;
   const result = await pool.query(
@@ -249,10 +253,8 @@ export function createPlatformAdminRouter(options: RouterOptions): {
   close: () => Promise<void>;
 } {
   const router = Router();
-  const pool = new Pool({
-    connectionString: process.env.DATABASE_URL ?? "postgres://era:era@localhost:5432/era",
-    max: 5,
-  });
+  const ownsPool = !options.pool;
+  const pool = options.pool ?? createDatabasePool();
   router.use((_req, res, next) => {
     res.setHeader("Cache-Control", "no-store");
     next();
@@ -881,6 +883,6 @@ export function createPlatformAdminRouter(options: RouterOptions): {
 
   return {
     router,
-    close: () => pool.end(),
+    close: () => ownsPool ? pool.end() : Promise.resolve(),
   };
 }

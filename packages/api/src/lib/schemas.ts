@@ -1,13 +1,13 @@
 import { z } from "zod";
-import type { Currency } from "@era/engine";
+import { SUPPORTED_CURRENCIES } from "@era/engine";
 
-export const CurrencySchema = z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]);
-export const SUPPORTED_CURRENCIES: readonly Currency[] = ["USD", "NGN", "GHS", "KES", "UGX", "ZAR"];
+export { SUPPORTED_CURRENCIES };
+export const CurrencySchema = z.enum(SUPPORTED_CURRENCIES);
 
 export const PaymentRequestSchema = z.object({
   idempotencyKey: z.string().min(1),
   merchantId: z.string().min(1),
-  amount: z.number().positive(),
+  amount: z.number().int().positive().safe(),
   currency: CurrencySchema,
   paymentMethod: z.enum(["card", "bank_transfer", "mobile_money", "ussd", "qr", "tap"]),
   description: z.string().optional(),
@@ -53,7 +53,7 @@ export const PaymentListQuerySchema = MerchantPageQuerySchema.extend({
 );
 
 export const CaptureSchema = z.object({
-  amount: z.number().positive(),
+  amount: z.number().int().positive().safe(),
 });
 
 export const RefundSchema = z.object({
@@ -101,7 +101,7 @@ export const TransferCreateSchema = z.object({
   merchantId: z.string().min(1),
   sourceAccount: z.string().min(1),
   destinationAccount: z.string().min(1),
-  amount: z.number().positive(),
+  amount: z.number().int().positive().safe(),
   currency: CurrencySchema,
   description: z.string().optional(),
   metadata: z.record(z.string(), z.string()).optional(),
@@ -112,7 +112,7 @@ export const TransferVerifySchema = z.object({});
 export const ChargebackCreateSchema = z.object({
   transactionId: z.string().uuid(),
   merchantId: z.string().min(1),
-  amount: z.number().positive(),
+  amount: z.number().int().positive().safe(),
   currency: CurrencySchema,
   reason: z.enum(["fraud", "not_received", "duplicate", "product_not_as_described", "credit_not_processed", "general"]),
   evidence: z.record(z.string(), z.unknown()).optional(),

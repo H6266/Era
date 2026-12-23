@@ -34,6 +34,7 @@ export type {
   ChargebackRequest,
   ChargebackResult,
 } from "./types.js";
+export { CURRENCY_METADATA, SUPPORTED_CURRENCIES } from "./types.js";
 export {
   ChargebackValidationError,
   validateChargebackRequest,
@@ -84,6 +85,9 @@ export {
 export { SandboxCardAdapter } from "./sandbox-adapter.js";
 export { StripeAdapter, StripeRequestError } from "./stripe-adapter.js";
 export { MtnMomoAdapter, MomoRequestError } from "./mtn-momo-adapter.js";
+export { createDatabasePool } from "./database/pool.js";
+export { withPgTransaction } from "./database/transaction.js";
+export { FinancialUnitOfWork } from "./financial-unit-of-work.js";
 
 export {
   PaymentOrchestrator,

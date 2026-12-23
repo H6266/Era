@@ -128,10 +128,24 @@ jobs:
 
       - name: Initialize database
         run: |
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/engine/src/schema.sql
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/engine/src/schema.sql
-        env:
-          DATABASE_URL: ${{ env.DATABASE_URL }}
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f packages/engine/migrations/0001_baseline.sql
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO merchants (id, name) VALUES ('migration-upgrade-check', 'Migration upgrade test')"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO merchant_balances (id, merchant_id, currency, available) VALUES ('migration-upgrade-balance', 'migration-upgrade-check', 'USD', 123)"
+          npm run db:migrate
+          npm run db:migrate
+          test "$(psql "$DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "SELECT available FROM merchant_balances WHERE id = 'migration-upgrade-balance'")" = "123"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO merchant_balances (id, merchant_id, currency, available) VALUES ('migration-upgrade-balance-ghs', 'migration-upgrade-check', 'GHS', 0)"
+          test "$(psql "$DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM merchant_balances WHERE merchant_id = 'migration-upgrade-check'")" = "2"
+          test "$(psql "$DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM information_schema.columns WHERE table_name = 'merchant_balances' AND column_name IN ('settled','payable')")" = "2"
+          test "$(psql "$DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "SELECT to_regclass('public.financial_audit_events')")" = "financial_audit_events"
+          test "$(psql "$DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "SELECT to_regprocedure('rebuild_merchant_balance(text,text)')")" = "rebuild_merchant_balance(text,text)"
+          test "$(psql "$DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "SELECT to_regprocedure('refresh_reporting_daily(text,text,date)')")" = "refresh_reporting_daily(text,text,date)"
+          test "$(psql "$DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "SELECT to_regclass('public.reporting_daily')")" = "reporting_daily"
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "DELETE FROM merchants WHERE id = 'migration-upgrade-check'"
 
       - name: Build all packages
         run: npm run build -- --concurrency=2

@@ -49,7 +49,9 @@ import type {
   TransferRepository,
   ChargebackRepository,
 } from "./repository.js";
+import crypto from "node:crypto";
 import { validateChargebackRequest } from "./chargeback-risk.js";
+import { FinancialUnitOfWork } from "./financial-unit-of-work.js";
 
 /* ------------------------------------------------------------------ */
 /* Ports / Interfaces                                                 */
@@ -124,7 +126,8 @@ export class PaymentOrchestrator {
     private readonly fraud: FraudEngine,
     private readonly adapters: Map<Channel, ChannelAdapter> | readonly ChannelAdapter[],
     private readonly events: EventPublisher,
-    private readonly idempotency: IdempotencyManager
+    private readonly idempotency: IdempotencyManager,
+    private readonly financialUow?: FinancialUnitOfWork
   ) {}
 
   private getAdapter(channel: Channel, provider?: string): ChannelAdapter | undefined {
@@ -173,7 +176,7 @@ export class PaymentOrchestrator {
   /* -------------------------------------------------------------- */
 
   async initiate(request: PaymentRequest): Promise<{ result: PaymentResult; fromCache: boolean }> {
-    return this.idempotency.execute(request.idempotencyKey, async () => {
+    return this.idempotency.execute(`${request.merchantId}:payment:${request.idempotencyKey}`, async () => {
       // Fraud gate
       const decision = await this.fraud.score(request);
       if (decision.action === "reject") {
@@ -262,7 +265,7 @@ export class PaymentOrchestrator {
         });
         throw err;
       }
-    }, "pending", request);
+    }, "pending", request, { merchantId: request.merchantId, operation: "payment.initiate" });
   }
 
   /* -------------------------------------------------------------- */
@@ -333,33 +336,43 @@ export class PaymentOrchestrator {
       () => adapter.capture(transactionId, amount, row.provider_reference)
     );
 
-    await this.txRepo.updateStatus(transactionId, next, {
-      provider_reference: result.providerReference,
-      captured_at: result.capturedAt ?? new Date().toISOString(),
-    } as any);
-
-    // Atomic ledger entries for capture
-    await this.writeLedgerAtomically([
-      {
+    if (this.financialUow) {
+      const scheduleAt = new Date();
+      scheduleAt.setDate(scheduleAt.getDate() + 1);
+      scheduleAt.setHours(0, 0, 0, 0);
+      await this.financialUow.finalizeCapture({
         transactionId,
-        account: `merchant:${row.merchant_id}`,
-        credit: 0,
-        debit: amount,
+        merchantId: row.merchant_id,
+        amount,
         currency: row.currency as Currency,
-        reference: `capture:${transactionId}`,
-      },
-      {
-        transactionId,
-        account: `settlement:${row.currency}`,
-        credit: amount,
-        debit: 0,
-        currency: row.currency as Currency,
-        reference: `capture:${transactionId}`,
-      },
-    ]);
-
-    // Schedule settlement based on merchant policy
-    await this.scheduleSettlement(row, amount);
+        providerReference: result.providerReference,
+        scheduleAt: scheduleAt.toISOString(),
+      });
+    } else {
+      await this.txRepo.updateStatus(transactionId, next, {
+        provider_reference: result.providerReference,
+        captured_at: result.capturedAt ?? new Date().toISOString(),
+      } as any);
+      await this.writeLedgerAtomically([
+        {
+          transactionId,
+          account: `merchant:${row.merchant_id}`,
+          credit: 0,
+          debit: amount,
+          currency: row.currency as Currency,
+          reference: `capture:${transactionId}`,
+        },
+        {
+          transactionId,
+          account: `settlement:${row.currency}`,
+          credit: amount,
+          debit: 0,
+          currency: row.currency as Currency,
+          reference: `capture:${transactionId}`,
+        },
+      ]);
+      await this.scheduleSettlement(row, amount);
+    }
 
     await this.events.publish("payment.captured", { transactionId, amount });
 
@@ -391,29 +404,41 @@ export class PaymentOrchestrator {
     // Trust the adapter's computed status (it knows partial vs full refund)
     const next = result.status as TransactionStatus;
 
-    await this.txRepo.updateStatus(transactionId, next, {
-      provider_reference: result.providerReference,
-    } as any);
-
-    // Atomic ledger reversal
-    await this.writeLedgerAtomically([
-      {
+    if (this.financialUow) {
+      const idempotencyKeyHash = crypto.createHash("sha256")
+        .update(`${transactionId}:${amount}:${row.currency}`)
+        .digest("hex");
+      await this.financialUow.finalizeRefund({
         transactionId,
-        account: `settlement:${row.currency}`,
-        credit: 0,
-        debit: amount,
+        merchantId: row.merchant_id,
+        amount,
         currency: row.currency as Currency,
-        reference: `refund:${transactionId}`,
-      },
-      {
-        transactionId,
-        account: `merchant:${row.merchant_id}`,
-        credit: amount,
-        debit: 0,
-        currency: row.currency as Currency,
-        reference: `refund:${transactionId}`,
-      },
-    ]);
+        providerReference: result.providerReference,
+        idempotencyKeyHash,
+      });
+    } else {
+      await this.txRepo.updateStatus(transactionId, next, {
+        provider_reference: result.providerReference,
+      } as any);
+      await this.writeLedgerAtomically([
+        {
+          transactionId,
+          account: `settlement:${row.currency}`,
+          credit: 0,
+          debit: amount,
+          currency: row.currency as Currency,
+          reference: `refund:${transactionId}`,
+        },
+        {
+          transactionId,
+          account: `merchant:${row.merchant_id}`,
+          credit: amount,
+          debit: 0,
+          currency: row.currency as Currency,
+          reference: `refund:${transactionId}`,
+        },
+      ]);
+    }
 
     // Queue reconciliation
     await this.queueReconciliation(transactionId);
@@ -722,7 +747,7 @@ export class PaymentOrchestrator {
   /* -------------------------------------------------------------- */
 
   async createTransfer(request: TransferRequest): Promise<{ result: TransferResult; fromCache: boolean }> {
-    return this.idempotency.execute(request.idempotencyKey, async () => {
+    return this.idempotency.execute(`${request.merchantId}:transfer:${request.idempotencyKey}`, async () => {
       // Check for existing transfer with same idempotency key
       const existing = await this.transferRepo.findByIdempotencyKey(request.idempotencyKey);
       if (existing) {
@@ -742,19 +767,29 @@ export class PaymentOrchestrator {
         idempotencyKey: request.idempotencyKey,
       });
 
-      // Simulate provider processing (in real impl, call bank transfer adapter)
-      // For now, auto-authorize and complete
+      if (this.financialUow) {
+        await this.financialUow.finalizeTransfer({
+          transferId: transfer.id,
+          merchantId: request.merchantId,
+          sourceAccount: request.sourceAccount,
+          destinationAccount: request.destinationAccount,
+          amount: request.amount,
+          currency: request.currency,
+        });
+        const completed = await this.transferRepo.findById(transfer.id);
+        if (!completed) throw new Error("Transfer finalization failed");
+        await this.events.publish("transfer.completed", { transferId: transfer.id, amount: request.amount });
+        return this.transferToResult(completed);
+      }
+
       const authorized = await this.transferRepo.updateStatus(transfer.id, "authorized", {
         provider: "era_ledger",
         providerReference: `xfer_${transfer.id.slice(0, 8)}`,
       });
-
       const completed = await this.transferRepo.updateStatus(authorized!.id, "completed", {
         provider: "era_ledger",
         providerReference: authorized!.providerReference,
       });
-
-      // Atomic ledger entries for transfer
       await this.writeLedgerAtomically([
         {
           transactionId: transfer.id,
@@ -773,11 +808,9 @@ export class PaymentOrchestrator {
           reference: `transfer:${transfer.id}`,
         },
       ]);
-
       await this.events.publish("transfer.completed", { transferId: transfer.id, amount: request.amount });
-
       return this.transferToResult(completed!);
-    }, "pending", request);
+    }, "pending", request, { merchantId: request.merchantId, operation: "transfer.create" });
   }
 
   async verifyTransfer(transferId: string): Promise<TransferResult> {

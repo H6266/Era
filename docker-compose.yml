@@ -97,7 +97,6 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./packages/engine/src/schema.sql:/docker-entrypoint-initdb.d/01-era-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U era -d era"]
       interval: 5s
@@ -117,15 +116,15 @@ services:
       retries: 20
 
   migrate:
-    image: postgres:16-alpine
+    build:
+      context: .
+      dockerfile: packages/api/Dockerfile
     depends_on:
       postgres:
         condition: service_healthy
     environment:
-      PGPASSWORD: era
-    volumes:
-      - ./packages/engine/src/schema.sql:/schema.sql:ro
-    command: ["psql", "-h", "postgres", "-U", "era", "-d", "era", "-v", "ON_ERROR_STOP=1", "-f", "/schema.sql"]
+      DATABASE_URL: postgres://era:era@postgres:5432/era
+    command: ["node", "packages/engine/scripts/migrate.mjs"]
     restart: "no"
 
   kafka:

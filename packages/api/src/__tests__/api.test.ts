@@ -23,8 +23,37 @@ import {
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { Pool } from "pg";
-import { IdempotencyManager, PostgresIdempotencyStore } from "@era/engine";
+import {
+  CURRENCY_METADATA,
+  IdempotencyManager,
+  PostgresIdempotencyStore,
+} from "@era/engine";
+import { PaymentRequestSchema, TransferCreateSchema } from "../lib/schemas.js";
 import { app, close } from "../index.js";
+
+assert.equal(PaymentRequestSchema.safeParse({
+  idempotencyKey: "currency-validation",
+  merchantId: "merchant-test",
+  amount: 1.5,
+  currency: "USD",
+  paymentMethod: "card",
+}).success, false);
+assert.equal(PaymentRequestSchema.safeParse({
+  idempotencyKey: "currency-validation",
+  merchantId: "merchant-test",
+  amount: 100,
+  currency: "EUR",
+  paymentMethod: "card",
+}).success, true);
+assert.equal(CURRENCY_METADATA.UGX.minorUnitPrecision, 0);
+assert.equal(TransferCreateSchema.safeParse({
+  idempotencyKey: "decimal-transfer",
+  merchantId: "merchant-test",
+  sourceAccount: "source",
+  destinationAccount: "destination",
+  amount: 1.25,
+  currency: "GHS",
+}).success, false);
 
 async function main() {
   const testDatabase = new Pool({

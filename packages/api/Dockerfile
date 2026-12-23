@@ -4,9 +4,9 @@ COPY package.json package-lock.json ./
 COPY turbo.json ./
 COPY tsconfig.json ./
 COPY packages ./packages
-RUN npm ci --legacy-peer-deps --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 RUN npm run build -- --filter=@era/api
-RUN npm prune --omit=dev --legacy-peer-deps
+RUN npm prune --omit=dev
 
 FROM node:20-alpine AS runner
 WORKDIR /app
