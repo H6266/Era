@@ -138,7 +138,8 @@ export class PostgresWalletRepository {
       const existing = await client.query<WalletAccountRow>(
         `${this.accountSelect()}
          WHERE wa.merchant_id = $1 AND wa.owner_type = $2 AND wa.currency = $3
-           AND (($2 = 'merchant' AND wa.customer_id IS NULL) OR wa.customer_id = $4)`,
+           AND (($2 = 'merchant' AND wa.customer_id IS NULL) OR wa.customer_id = $4)
+         GROUP BY wa.id`,
         [input.merchantId, input.ownerType, input.currency, input.customerId ?? null]
       );
       if (!existing.rows[0]) {
