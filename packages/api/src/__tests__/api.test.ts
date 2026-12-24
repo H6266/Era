@@ -600,10 +600,30 @@ async function main() {
   ));
   console.log("PASS: transfer create, merchant list, detail, and isolation");
 
+  const chargebackPayment = await post(
+    "/payments/initiate",
+    {
+      idempotencyKey: `${testRunId}-idem-chargeback`,
+      merchantId: "merchant_sandbox_1",
+      amount: 500,
+      currency: "NGN",
+      paymentMethod: "card",
+    },
+    authHeaders
+  );
+  assert.equal(chargebackPayment.status, 201);
+  const chargebackTxnId = chargebackPayment.json.result.transactionId;
+  const chargebackCapture = await post(
+    `/payments/${chargebackTxnId}/capture`,
+    { amount: 500 },
+    authHeaders
+  );
+  assert.equal(chargebackCapture.status, 200);
+
   const chargebackCreate = await post(
     "/chargebacks/create",
     {
-      transactionId: txnId,
+      transactionId: chargebackTxnId,
       merchantId: "merchant_sandbox_1",
       amount: 500,
       currency: "NGN",
@@ -625,6 +645,13 @@ async function main() {
   const chargebackAccept = await post(`/chargebacks/${chargebackId}/accept`, {}, authHeaders);
   assert.equal(chargebackAccept.status, 200);
   assert.equal(chargebackAccept.json.result.status, "accepted");
+  const blockedChargebackRefund = await post(
+    `/payments/${chargebackTxnId}/refund`,
+    { amount: 100 },
+    authHeaders
+  );
+  assert.equal(blockedChargebackRefund.status, 409);
+  assert.equal(blockedChargebackRefund.json.error, "conflict");
   console.log("PASS: chargeback create, merchant list/detail, and acceptance");
 
   /* Refund (partial) */

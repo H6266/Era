@@ -105,6 +105,13 @@ interface LedgerOperation {
   reference: string;
 }
 
+export class RefundStateError extends Error {
+  constructor(status: TransactionStatus) {
+    super(`Refund is invalid from transaction status ${status}`);
+    this.name = "RefundStateError";
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Orchestrator                                                       */
 /* ------------------------------------------------------------------ */
@@ -391,6 +398,9 @@ export class PaymentOrchestrator {
   async refund(transactionId: string, amount: number): Promise<PaymentResult> {
     const row = await this.txRepo.findById(transactionId);
     if (!row) throw new Error(`Transaction not found: ${transactionId}`);
+    if (!["captured", "settled", "partially_refunded"].includes(row.status)) {
+      throw new RefundStateError(row.status);
+    }
 
     // Validate against refund policy
     const policy = await this.refundPolicyRepo.findByMerchant(row.merchant_id);

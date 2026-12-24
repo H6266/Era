@@ -39,6 +39,7 @@ export {
   ChargebackValidationError,
   validateChargebackRequest,
 } from "./chargeback-risk.js";
+export { RefundStateError } from "./orchestrator.js";
 
 export {
   StateMachineError,

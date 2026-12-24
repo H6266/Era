@@ -25,6 +25,7 @@ import {
   IdempotencyPayloadMismatchError,
   NoProviderAvailableError,
   ChargebackValidationError,
+  RefundStateError,
   type Channel,
   type PaymentResult,
   type TransactionStatus,
@@ -466,7 +467,7 @@ router.post("/payments/:id/refund", requireAuth(authPool), requireScope("refunds
     }
 
     const transaction = await client.query(
-      `SELECT amount::TEXT AS amount_minor, currency
+      `SELECT amount::TEXT AS amount_minor, currency, status
        FROM transactions
        WHERE id = $1 AND merchant_id = $2`,
       [id, context.merchantId]
@@ -474,6 +475,10 @@ router.post("/payments/:id/refund", requireAuth(authPool), requireScope("refunds
     const transactionRow = transaction.rows[0];
     if (!transactionRow) {
       apiError(res, "not_found", "Transaction not found", 404, req);
+      return;
+    }
+    if (!["captured", "settled", "partially_refunded"].includes(transactionRow.status)) {
+      apiError(res, "conflict", `Refund is invalid from transaction status ${transactionRow.status}`, 409, req);
       return;
     }
     const [ledgerRefunds, unresolvedRefunds] = await Promise.all([
@@ -528,6 +533,15 @@ router.post("/payments/:id/refund", requireAuth(authPool), requireScope("refunds
     try {
       result = await orchestrator.refund(id, amount);
     } catch (error) {
+      if (error instanceof RefundStateError) {
+        await client.query(
+          `UPDATE refunds SET status = 'failed', last_error = 'Refund rejected for transaction state', updated_at = NOW()
+           WHERE id = $1`,
+          [reservedRefundId]
+        );
+        apiError(res, "conflict", error.message, 409, req);
+        return;
+      }
       const validationErrors = [
         "Partial refunds not allowed",
         "exceeds maximum percentage",
