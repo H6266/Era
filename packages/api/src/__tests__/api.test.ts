@@ -108,6 +108,15 @@ async function main() {
      ON CONFLICT (id) DO UPDATE SET status = 'active'`
   );
   await testDatabase.query(
+    `INSERT INTO merchant_balances
+       (id, merchant_id, currency, available, pending, reserved, settled, payable)
+     VALUES ($1, 'merchant_sandbox_1', 'NGN', 1500, 0, 0, 0, 0)
+     ON CONFLICT (merchant_id, currency) DO UPDATE
+     SET available = GREATEST(merchant_balances.available, EXCLUDED.available),
+         updated_at = NOW()`,
+    [randomUUID()]
+  );
+  await testDatabase.query(
     `INSERT INTO merchants (id, name, status) VALUES ($1, 'Tenant isolation probe', 'active')`,
     [tenantProbeMerchantId]
   );
