@@ -1209,12 +1209,16 @@ export async function addPhoneToCredentials(
   userId: string,
   phone: string
 ): Promise<void> {
-  await pool.query(
-    `UPDATE portal_user_credentials
+  const result = await pool.query(
+    `UPDATE portal_user_credentials AS credentials
      SET phone = $1, phone_hash = $2, updated_at = NOW()
-     WHERE id = $3`,
+     FROM portal_users AS users
+     WHERE users.id = $3 AND credentials.email = users.email`,
     [phone, hashPhone(phone), userId]
   );
+  if (result.rowCount !== 1) {
+    throw new Error("Portal user credentials not found");
+  }
 }
 
 export async function markPhoneVerified(
