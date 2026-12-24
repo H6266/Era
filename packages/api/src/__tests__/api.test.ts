@@ -521,15 +521,20 @@ async function main() {
     currency: "NGN",
     paymentMethod: "card",
   };
+  const inProgressStorageKey = `merchant_sandbox_1:payment:${inProgressKey}`;
   await testDatabase.query(
-    `INSERT INTO idempotency_records (key, payload_hash, status, result, expires_at)
-     VALUES ($1, $2, 'pending', NULL, NOW() + INTERVAL '5 minutes')`,
-    [inProgressKey, createHash("sha256").update(JSON.stringify(inProgressPayload)).digest("hex")]
+    `INSERT INTO idempotency_records
+       (key, payload_hash, status, result, expires_at, merchant_id, operation)
+     VALUES ($1, $2, 'pending', NULL, NOW() + INTERVAL '5 minutes', 'merchant_sandbox_1', 'payment.initiate')`,
+    [
+      inProgressStorageKey,
+      createHash("sha256").update(JSON.stringify(inProgressPayload)).digest("hex"),
+    ]
   );
   const inProgressReplay = await post("/payments/initiate", inProgressPayload, authHeaders);
   assert.equal(inProgressReplay.status, 409);
   assert.equal(inProgressReplay.json.error, "request_in_progress");
-  await testDatabase.query(`DELETE FROM idempotency_records WHERE key = $1`, [inProgressKey]);
+  await testDatabase.query(`DELETE FROM idempotency_records WHERE key = $1`, [inProgressStorageKey]);
   console.log("PASS: idempotency");
 
   /* Verify */
