@@ -598,6 +598,9 @@ async function main() {
   /* 8. Resend OTP                                                  */
   /* -------------------------------------------------------------- */
 
+  await testDatabase.query(
+    `DELETE FROM portal_auth_rate_limits WHERE purpose = 'email_login'`
+  );
   const resend = await post("/v1/auth/resend-otp", {
     email: testEmail,
     purpose: "login",
