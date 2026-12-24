@@ -6,8 +6,8 @@
  */
 
 import { type Request, type Response, Router } from "express";
-import { SUPPORTED_CURRENCIES } from "@era/engine";
 import { z } from "zod";
+import { CurrencySchema } from "../lib/schemas.js";
 import {
   CustomerRepository,
   CustomerPaymentMethodRepository,
@@ -338,8 +338,12 @@ router.get("/balances", requireAuth(authPool), requireScope("settlements:read"),
 
 router.get("/balances/:currency", requireAuth(authPool), requireScope("settlements:read"), async (req: Request, res: Response) => {
   const { merchantId } = getAuthContext(req);
-  const currency = z.enum(SUPPORTED_CURRENCIES).parse(req.params.currency);
-  const balance = await merchantBalanceRepo.getOrCreate(merchantId, currency);
+  const parsedCurrency = CurrencySchema.safeParse(req.params.currency);
+  if (!parsedCurrency.success) {
+    apiError(res, "validation_error", "Unsupported currency", 400, req);
+    return;
+  }
+  const balance = await merchantBalanceRepo.getOrCreate(merchantId, parsedCurrency.data);
   apiResponse(res, { balance }, 200, req);
 });
 
