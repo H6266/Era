@@ -632,7 +632,7 @@ async function main() {
   await testDatabase.query(`DELETE FROM merchant_portal_sessions WHERE user_id = $1`, [userId]);
   await testDatabase.query(`DELETE FROM otp_tokens WHERE email = $1`, [testEmail]);
   await testDatabase.query(`DELETE FROM phone_verification_tokens WHERE phone = $1`, [testPhone]);
-  await testDatabase.query(`DELETE FROM recovery_tokens WHERE user_id = $1`, [userId]);
+  await testDatabase.query(`DELETE FROM portal_recovery_tokens WHERE user_id = $1`, [userId]);
   await testDatabase.query(`DELETE FROM email_verification_tokens WHERE email = $1`, [testEmail]);
   const testEmailRateLimitBucket = createHmac("sha256", sessionSecret)
     .update(`identity:${testEmail}`)
