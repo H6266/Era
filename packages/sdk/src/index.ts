@@ -6,7 +6,7 @@
  * balances, invoices, reports, and the developer platform.
  */
 
-export type Currency = "USD" | "NGN" | "GHS" | "KES" | "UGX" | "ZAR";
+export type Currency = "USD" | "EUR" | "GBP" | "NGN" | "GHS" | "KES" | "UGX" | "ZAR";
 
 export type PaymentMethod = "card" | "bank_transfer" | "mobile_money" | "ussd" | "qr" | "tap";
 
@@ -182,7 +182,7 @@ export interface CheckoutSession {
   amount: number;
   currency: Currency;
   status: "open" | "completed" | "expired" | "canceled";
-  paymentMethodTypes: string[];
+  paymentMethodTypes?: string[];
   successUrl: string | null;
   cancelUrl: string | null;
   customerEmail: string | null;
@@ -296,6 +296,39 @@ export interface MerchantBalance {
 
 export interface BalanceCreditDebitInput {
   amount: number;
+}
+
+export interface WalletAccount {
+  id: string;
+  merchantId: string;
+  ownerType: "merchant" | "customer";
+  customerId: string | null;
+  currency: Currency;
+  status: "active" | "frozen" | "closed";
+  balanceMinor: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type WalletCreateInput =
+  | { ownerType: "merchant"; currency: Currency }
+  | { ownerType: "customer"; customerId: string; currency: Currency };
+
+export interface WalletTransfer {
+  id: string;
+  merchantId: string;
+  sourceWalletId: string;
+  destinationWalletId: string;
+  amountMinor: string;
+  currency: Currency;
+  status: "posted";
+  createdAt: string;
+}
+
+export interface WalletTransferInput {
+  destinationWalletId: string;
+  amountMinor: string;
+  idempotencyKey: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -574,6 +607,7 @@ export interface DeveloperProjectCreateInput {
   name: string;
   description?: string;
   environmentPreference?: "sandbox" | "live" | "both";
+  rateLimitPerMinute?: number;
 }
 
 export interface DeveloperProjectListResponse {
@@ -1093,6 +1127,14 @@ export class EraClient {
     ).then((r) => this.extractData(r));
   }
 
+  verifyProviderReconciliation(transactionId: string): Promise<{ record: unknown }> {
+    return this.request<{ record: unknown }>(
+      `/v1/reconciliation/${encodeURIComponent(transactionId)}/verify-provider`,
+      "POST",
+      {}
+    ).then((r) => this.extractData(r));
+  }
+
   listReconciliationMismatches(limit?: number): Promise<{ mismatches: unknown[] }> {
     const params = new URLSearchParams();
     if (limit) params.set("limit", String(limit));
@@ -1270,6 +1312,7 @@ export class EraClient {
   /* Payouts                                                            */
   /* ------------------------------------------------------------------ */
 
+  /** @deprecated Payout creation is disabled until available funds and provider execution are verified. */
   createPayout(input: PayoutCreateInput): Promise<{ payout: Payout }> {
     return this.request<{ payout: Payout }>("/v1/payouts", "POST", input, input.idempotencyKey)
       .then((r) => this.extractData(r));
@@ -1292,6 +1335,7 @@ export class EraClient {
       .then(({ payout }) => payout);
   }
 
+  /** @deprecated Payout status can only be changed by verified provider processing. */
   updatePayout(payoutId: string, input: {
     status?: "pending" | "authorized" | "completed" | "failed" | "canceled";
     providerReference?: string;
@@ -1317,11 +1361,45 @@ export class EraClient {
       .then((r) => this.extractData(r));
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Wallets                                                            */
+  /* ------------------------------------------------------------------ */
+
+  createWallet(input: WalletCreateInput): Promise<{ wallet: WalletAccount }> {
+    return this.request<{ wallet: WalletAccount }>("/v1/wallets", "POST", input)
+      .then((r) => this.extractData(r));
+  }
+
+  listWallets(): Promise<{ wallets: WalletAccount[] }> {
+    return this.request<{ wallets: WalletAccount[] }>("/v1/wallets", "GET")
+      .then((r) => this.extractData(r));
+  }
+
+  getWallet(walletId: string): Promise<WalletAccount> {
+    return this.request<{ wallet: WalletAccount }>(`/v1/wallets/${encodeURIComponent(walletId)}`, "GET")
+      .then((r) => this.extractData(r))
+      .then(({ wallet }) => wallet);
+  }
+
+  transferWallet(walletId: string, input: WalletTransferInput): Promise<{
+    transfer: WalletTransfer;
+    replayed: boolean;
+  }> {
+    return this.request<{ transfer: WalletTransfer; replayed: boolean }>(
+      `/v1/wallets/${encodeURIComponent(walletId)}/transfers`,
+      "POST",
+      input,
+      input.idempotencyKey
+    ).then((r) => this.extractData(r));
+  }
+
+  /** @deprecated Direct balance credits are disabled; use verified funding workflows. */
   creditBalance(currency: Currency, amount: number): Promise<{ balance: MerchantBalance }> {
     return this.request<{ balance: MerchantBalance }>(`/v1/balances/${encodeURIComponent(currency)}/credit`, "POST", { amount })
       .then((r) => this.extractData(r));
   }
 
+  /** @deprecated Direct balance debits are disabled; use authorized payout workflows. */
   debitBalance(currency: Currency, amount: number): Promise<{ balance: MerchantBalance }> {
     return this.request<{ balance: MerchantBalance }>(`/v1/balances/${encodeURIComponent(currency)}/debit`, "POST", { amount })
       .then((r) => this.extractData(r));

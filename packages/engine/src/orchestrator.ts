@@ -33,6 +33,7 @@ import type {
   ChargebackResult,
 } from "./types.js";
 import { canTransition, transition, isTerminal, applyProviderResult, type TransactionSnapshot } from "./state-machine.js";
+import { createProviderReconciliationRecord } from "./reconciliation.js";
 import { IdempotencyManager } from "./idempotency.js";
 import type {
   TransactionRepository,
@@ -601,12 +602,66 @@ export class PaymentOrchestrator {
       expectedProviderRef,
       actualProviderRef,
       status,
+      evidenceSource: "merchant_asserted",
+      evidenceReference: expectedProviderRef ?? null,
+      evidenceIngestedAt: new Date().toISOString(),
+      currency: row.currency,
+      actualCurrency: row.currency,
+      reconciliationType: "merchant_asserted",
     });
 
     if (status === "mismatched") {
       await this.events.publish("reconciliation.mismatched", { transactionId, record });
     }
 
+    return record;
+  }
+
+  async reconcileWithProvider(transactionId: string): Promise<ReconciliationRecord> {
+    const row = await this.txRepo.findById(transactionId);
+    if (!row) throw new Error(`Transaction not found: ${transactionId}`);
+    const adapter = row.provider_reference
+      ? this.getAdapter(row.channel, row.provider)
+      : undefined;
+    if (!row.provider_reference || !adapter || adapter.provider.startsWith("default_")) {
+      return this.reconciliationRepo.create({
+        transactionId,
+        expectedStatus: row.status,
+        actualStatus: null,
+        expectedAmount: Number.isSafeInteger(row.amount) ? row.amount : null,
+        actualAmount: null,
+        expectedProviderRef: row.provider_reference ?? null,
+        actualProviderRef: null,
+        status: "pending_evidence",
+        resolvedBy: null,
+        resolvedAt: null,
+        evidenceSource: null,
+        evidenceReference: null,
+        evidenceIngestedAt: null,
+        currency: row.currency,
+        actualCurrency: null,
+        reconciliationType: "provider_status",
+      });
+    }
+
+    const evidence = await this.callProvider(
+      adapter,
+      () => adapter.verify(transactionId, row.provider_reference)
+    );
+    const record = await this.reconciliationRepo.create(
+      createProviderReconciliationRecord(
+        row,
+        evidence,
+        adapter.provider === "era_sandbox_card"
+          ? `sandbox:${adapter.provider}`
+          : `provider:${adapter.provider}`,
+        new Date().toISOString()
+      )
+    );
+
+    if (record.status === "mismatched") {
+      await this.events.publish("reconciliation.mismatched", { transactionId, record });
+    }
     return record;
   }
 

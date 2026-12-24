@@ -92,7 +92,7 @@ describe("portalApi", () => {
     });
   });
 
-  it("submits a merchant reconciliation check with session CSRF protection", async () => {
+  it("requests provider-backed reconciliation with session CSRF protection", async () => {
     const record = {
       id: "reconciliation-1",
       transactionId: "txn-1",
@@ -113,21 +113,15 @@ describe("portalApi", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await expect(portalApi.reconcileTransaction("txn-1", {
-      expectedStatus: "captured",
-      expectedAmount: 12500,
-      expectedProviderRef: "provider-1"
-    }, "csrf-reconciliation-token")).resolves.toEqual(record);
+    await expect(
+      portalApi.verifyProviderReconciliation("txn-1", "csrf-reconciliation-token")
+    ).resolves.toEqual(record);
 
     const [path, options] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(path).toBe("/reconciliation/txn-1");
+    expect(path).toBe("/reconciliation/txn-1/verify-provider");
     expect(options.method).toBe("POST");
     expect(options.credentials).toBe("include");
     expect(new Headers(options.headers).get("X-CSRF-Token")).toBe("csrf-reconciliation-token");
-    expect(JSON.parse(String(options.body))).toEqual({
-      expectedStatus: "captured",
-      expectedAmount: 12500,
-      expectedProviderRef: "provider-1"
-    });
+    expect(JSON.parse(String(options.body))).toEqual({});
   });
 });

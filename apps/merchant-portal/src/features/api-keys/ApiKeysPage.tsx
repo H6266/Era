@@ -113,7 +113,7 @@ export default function ApiKeysPage() {
     formState: { errors }
   } = useForm<ApiKeyFormValues>({
     resolver: zodResolver(apiKeySchema),
-    defaultValues: { name: "", scopes: ["payments:read"] }
+    defaultValues: { name: "", scopes: [] }
   });
 
   function closeIssuedKey() {

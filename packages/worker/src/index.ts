@@ -15,6 +15,7 @@ import { Kafka, logLevel, Consumer, EachMessagePayload, Producer } from "kafkajs
 import Redis from "ioredis";
 import pino from "pino";
 import { createHmac, randomUUID } from "crypto";
+import { getSettlementBatchIssue } from "./settlement-validation.js";
 
 /* ------------------------------------------------------------------ */
 /* Logger                                                             */
@@ -181,7 +182,7 @@ async function handleReconciliationDue(payload: any) {
        reconciliation_type, created_at
      )
      SELECT $1,$2,$3,NULL,$4,NULL,$5,NULL,'pending_evidence',
-            'era_internal','$6',NULL,$7,'provider_status',NOW()
+          NULL,NULL,NULL,$6,'provider_status',NOW()
      WHERE NOT EXISTS (
        SELECT 1 FROM reconciliation_records
        WHERE transaction_id = $2 AND status IN ('pending_evidence','matched','resolved')
@@ -190,9 +191,8 @@ async function handleReconciliationDue(payload: any) {
       randomUUID(),
       transactionId,
       transaction.status,
-      Number(transaction.amount),
+      transaction.amount,
       transaction.provider_reference ?? null,
-      `reconciliation-request:${transactionId}`,
       transaction.currency,
     ]
   );
@@ -205,74 +205,84 @@ async function handleReconciliationDue(payload: any) {
 
 async function processSettlementBatch(batchId: string): Promise<void> {
   await withRetry(async () => {
-    const batchResult = await outboxPool.query(
-      `UPDATE settlement_batches
-       SET status = 'processing', processing_started_at = NOW(), updated_at = NOW()
-       WHERE id = $1 AND status = 'open'
-       RETURNING *`,
-      [batchId]
-    );
-    const batch = batchResult.rows[0];
-    if (!batch) {
-      logger.warn({ batchId }, "settlement batch not found or already processed");
-      return;
-    }
-
-    // Get batch items
-    const itemsResult = await outboxPool.query(
-      `SELECT * FROM settlement_batch_items WHERE batch_id = $1`,
-      [batchId]
-    );
-    const items = itemsResult.rows;
-
-    if (items.length === 0) {
-      await outboxPool.query(
-        `UPDATE settlement_batches SET status = 'reconciliation_required',
-         reconciliation_required_at = NOW(), updated_at = NOW() WHERE id = $1`,
+    const client = await outboxPool.connect();
+    try {
+      await client.query("BEGIN");
+      const batchResult = await client.query(
+        `UPDATE settlement_batches
+         SET status = 'processing', processing_started_at = NOW(), updated_at = NOW()
+         WHERE id = $1 AND status = 'open' AND schedule_at <= NOW()
+         RETURNING *`,
         [batchId]
       );
-      logger.error({ batchId }, "settlement batch has no valid items");
-      return;
-    }
+      const batch = batchResult.rows[0];
+      if (!batch) {
+        await client.query("COMMIT");
+        logger.info({ batchId }, "settlement batch is not due, missing, or already processed");
+        return;
+      }
 
-    const invalidItem = items.find((item) =>
-      item.merchant_id !== batch.merchant_id ||
-      item.currency !== batch.currency ||
-      Number(item.net_amount) < 0 ||
-      Number(item.amount) < 0 ||
-      Number(item.fee_amount) < 0 ||
-      Number(item.amount) !== Number(item.net_amount) + Number(item.fee_amount)
-    );
-    if (invalidItem) {
-      await outboxPool.query(
-        `UPDATE settlement_batches SET status = 'reconciliation_required',
-         reconciliation_required_at = NOW(), updated_at = NOW() WHERE id = $1`,
+      const itemsResult = await client.query(
+        `SELECT * FROM settlement_batch_items WHERE batch_id = $1`,
         [batchId]
       );
-      logger.error({ batchId }, "settlement batch item mismatch");
-      return;
-    }
+      const items = itemsResult.rows;
+      const issue = getSettlementBatchIssue(
+        {
+          merchantId: batch.merchant_id,
+          currency: batch.currency,
+          totalAmount: batch.total_amount,
+        },
+        items
+      );
+      if (issue) {
+        await client.query(
+          `UPDATE settlement_batches SET status = 'reconciliation_required',
+           reconciliation_required_at = NOW(), updated_at = NOW() WHERE id = $1`,
+          [batchId]
+        );
+        await client.query("COMMIT");
+        if (issue === "amount_mismatch") {
+          const actualAmount = items.reduce((sum, item) => sum + BigInt(item.net_amount), 0n);
+          logger.error(
+            { batchId, expected: String(batch.total_amount), actual: actualAmount.toString() },
+            "settlement amount mismatch"
+          );
+        } else {
+          logger.error({ batchId, issue }, "settlement batch requires reconciliation");
+        }
+        return;
+      }
 
-    // Calculate total and verify
-    const totalAmount = items.reduce((sum, item) => sum + Number(item.net_amount), 0);
-    if (totalAmount !== Number(batch.total_amount)) {
-      logger.error({ batchId, expected: batch.total_amount, actual: totalAmount }, "settlement amount mismatch");
-      await outboxPool.query(
-        `UPDATE settlement_batches SET status = 'reconciliation_required',
-         reconciliation_required_at = NOW(), updated_at = NOW() WHERE id = $1`,
+      const totalAmount = items.reduce((sum, item) => sum + BigInt(item.net_amount), 0n);
+      await client.query(
+        `UPDATE settlement_batches SET status = 'settled', updated_at = NOW() WHERE id = $1`,
         [batchId]
       );
-      return;
+      await client.query(
+        `INSERT INTO outbox (id, topic, payload, status, attempts, created_at, next_attempt_at)
+         VALUES ($1, 'settlement.ready', $2, 'pending', 0, NOW(), NOW())`,
+        [
+          randomUUID(),
+          JSON.stringify({
+            batchId,
+            merchantId: batch.merchant_id,
+            totalAmount: totalAmount.toString(),
+          }),
+        ]
+      );
+      await client.query("COMMIT");
+
+      logger.info(
+        { batchId, totalAmount: totalAmount.toString() },
+        "settlement batch validated and queued for payout"
+      );
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
     }
-
-    // The batch is ready for payout, but it is not proof that money was paid.
-    await outboxPool.query(
-      `UPDATE settlement_batches SET status = 'settled', updated_at = NOW() WHERE id = $1`,
-      [batchId]
-    );
-
-    logger.info({ batchId, totalAmount }, "settlement batch validated and ready for payout");
-    await publishToKafka("settlement.ready", { batchId, merchantId: batch.merchant_id, totalAmount });
   }, 3, `settlement:${batchId}`);
 }
 
@@ -390,7 +400,8 @@ async function publishOutboxEntry(entryId: string): Promise<void> {
   if (!entry) return;
 
   try {
-    await kafkaProducer?.send({
+    if (!kafkaProducer) throw new Error("Kafka producer is not connected");
+    await kafkaProducer.send({
       topic: entry.topic,
       messages: [{ value: JSON.stringify(entry.payload) }],
     });
@@ -443,6 +454,8 @@ async function runOutboxPublisher(): Promise<void> {
          WHERE (
            status = 'pending'
            OR (status = 'failed' AND attempts < 5)
+           OR (status = 'processing' AND
+               (claimed_at IS NULL OR claimed_at < NOW() - INTERVAL '5 minutes'))
          )
            AND next_attempt_at <= NOW()
          ORDER BY created_at ASC
@@ -525,12 +538,11 @@ async function runRetryScheduler(): Promise<void> {
 /* ------------------------------------------------------------------ */
 
 async function publishToKafka(topic: string, message: unknown): Promise<void> {
-  if (kafkaProducer) {
-    await kafkaProducer.send({
-      topic,
-      messages: [{ value: JSON.stringify(message) }],
-    });
-  }
+  if (!kafkaProducer) throw new Error("Kafka producer is not connected");
+  await kafkaProducer.send({
+    topic,
+    messages: [{ value: JSON.stringify(message) }],
+  });
 }
 
 /* ------------------------------------------------------------------ */

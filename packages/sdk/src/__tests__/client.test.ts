@@ -96,3 +96,50 @@ test("surfaces API errors with status and error code", async () => {
     return true;
   });
 });
+
+test("sends wallet transfers with exact minor units and an idempotency key", async () => {
+  let requestUrl = "";
+  let requestInit: RequestInit | undefined;
+  const client = new EraClient({
+    apiKey: "test-key",
+    baseUrl: "https://payments.example.test",
+    fetch: async (input, init) => {
+      requestUrl = String(input);
+      requestInit = init;
+      return Response.json({
+        data: {
+          transfer: {
+            id: "wallet-transfer-1",
+            merchantId: "merchant-1",
+            sourceWalletId: "wallet/source",
+            destinationWalletId: "wallet-destination",
+            amountMinor: "9007199254740993",
+            currency: "USD",
+            status: "posted",
+            createdAt: "2026-12-24T00:00:00.000Z",
+          },
+          replayed: false,
+        },
+        meta: { requestId: "req-wallet-1" },
+        error: null,
+      }, { status: 201 });
+    },
+  });
+
+  const result = await client.transferWallet("wallet/source", {
+    destinationWalletId: "wallet-destination",
+    amountMinor: "9007199254740993",
+    idempotencyKey: "wallet-transfer-key",
+  });
+
+  assert.equal(requestUrl, "https://payments.example.test/v1/wallets/wallet%2Fsource/transfers");
+  assert.equal(requestInit?.method, "POST");
+  assert.equal(new Headers(requestInit?.headers).get("Idempotency-Key"), "wallet-transfer-key");
+  assert.deepEqual(JSON.parse(String(requestInit?.body)), {
+    destinationWalletId: "wallet-destination",
+    amountMinor: "9007199254740993",
+    idempotencyKey: "wallet-transfer-key",
+  });
+  assert.equal(result.transfer.amountMinor, "9007199254740993");
+  assert.equal(result.replayed, false);
+});

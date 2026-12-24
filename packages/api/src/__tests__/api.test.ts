@@ -61,6 +61,11 @@ async function main() {
   });
   const testApiKey = "sk_test_era_sandbox_key";
   const testRunId = randomUUID();
+  const tenantProbeMerchantId = `merchant-tenant-probe-${testRunId}`;
+  const tenantProbePayoutId = randomUUID();
+  const tenantProbeWalletId = randomUUID();
+  const tenantProbeCustomerId = randomUUID();
+  const walletCustomerId = "wallet-api-integration-customer";
   const expiredIdempotencyKey = `${testRunId}-expired-idempotency`;
   const expiredPayload = { amount: 125, merchantId: "merchant_sandbox_1" };
   const expiredPayloadHash = createHash("sha256").update(JSON.stringify(expiredPayload)).digest("hex");
@@ -95,11 +100,44 @@ async function main() {
     "transfers:write", "transfers:read", "chargebacks:write",
     "reconciliation:write", "reconciliation:read", "settlements:read",
     "operations:read", "operations:write", "api_keys:read", "api_keys:write",
+    "wallets:read", "wallets:write",
   ];
   await testDatabase.query(
     `INSERT INTO merchants (id, name, status)
      VALUES ('merchant_sandbox_1', 'API integration test merchant', 'active')
      ON CONFLICT (id) DO UPDATE SET status = 'active'`
+  );
+  await testDatabase.query(
+    `INSERT INTO merchants (id, name, status) VALUES ($1, 'Tenant isolation probe', 'active')`,
+    [tenantProbeMerchantId]
+  );
+  await testDatabase.query(
+    `INSERT INTO merchant_balances
+       (id, merchant_id, currency, available, pending, reserved, settled, payable)
+     VALUES ($1, $2, 'USD', 12345, 0, 0, 0, 0)`,
+    [randomUUID(), tenantProbeMerchantId]
+  );
+  await testDatabase.query(
+    `INSERT INTO payouts
+       (id, merchant_id, destination_account, destination_type, amount, currency, status)
+     VALUES ($1, $2, 'isolation-probe', 'bank_account', 12345, 'USD', 'pending')`,
+    [tenantProbePayoutId, tenantProbeMerchantId]
+  );
+  await testDatabase.query(
+    `INSERT INTO wallet_accounts (id, merchant_id, owner_type, currency)
+     VALUES ($1, $2, 'merchant', 'USD')`,
+    [tenantProbeWalletId, tenantProbeMerchantId]
+  );
+  await testDatabase.query(
+    `INSERT INTO customers (id, merchant_id, email, name)
+     VALUES ($1, $2, 'tenant-probe-wallet@example.test', 'Tenant Probe Wallet')`,
+    [tenantProbeCustomerId, tenantProbeMerchantId]
+  );
+  await testDatabase.query(
+    `INSERT INTO customers (id, merchant_id, email, name)
+     VALUES ($1, 'merchant_sandbox_1', 'wallet-api-integration@example.test', 'Wallet API Integration')
+     ON CONFLICT (id) DO NOTHING`,
+    [walletCustomerId]
   );
   await testDatabase.query(
     `DELETE FROM refund_policies WHERE merchant_id = 'merchant_sandbox_1'`
@@ -157,6 +195,15 @@ async function main() {
     };
   }
 
+  async function patch(path: string, body: unknown, headers: Record<string, string> = {}) {
+    const res = await fetch(`${base}${path}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, json: await res.json() };
+  }
+
   async function del(path: string, headers: Record<string, string> = {}) {
     const res = await fetch(`${base}${path}`, { method: "DELETE", headers });
     return { status: res.status, json: res.status === 204 ? null : await res.json() };
@@ -180,6 +227,175 @@ async function main() {
   assert.equal(providerHealth.status, 200);
   assert.ok(Array.isArray(providerHealth.json.providers));
   console.log("PASS: provider health is authenticated and reported");
+
+  const unauthenticatedBalances = await get("/balances", {
+    "x-merchant-id": "merchant_sandbox_1",
+  });
+  assert.equal(unauthenticatedBalances.status, 401);
+  const balances = await get("/balances", authHeaders);
+  assert.equal(balances.status, 200);
+  assert.ok(balances.json.balances.every(
+    (balance: { merchantId: string }) => balance.merchantId === "merchant_sandbox_1"
+  ));
+  const spoofedBalanceTenant = await get("/balances", {
+    ...authHeaders,
+    "x-merchant-id": "merchant_other",
+  });
+  assert.equal(spoofedBalanceTenant.status, 200);
+  assert.ok(spoofedBalanceTenant.json.balances.every(
+    (balance: { merchantId: string }) => balance.merchantId === "merchant_sandbox_1"
+  ));
+  assert.ok(!spoofedBalanceTenant.json.balances.some(
+    (balance: { merchantId: string }) => balance.merchantId === tenantProbeMerchantId
+  ));
+  const limitedBalanceKey = `${testApiKey}-${testRunId}`;
+  const limitedBalanceKeyHash = createHash("sha256").update(limitedBalanceKey).digest("hex");
+  await testDatabase.query(
+    `INSERT INTO api_keys (id, merchant_id, key_hash, key_prefix, name, scopes, status)
+     VALUES ($1, 'merchant_sandbox_1', $2, $3, 'Balance scope regression test', ARRAY['payments:read'], 'active')`,
+    [randomUUID(), limitedBalanceKeyHash, limitedBalanceKey.slice(0, 12)]
+  );
+  try {
+    assert.equal((await get("/balances", { "x-api-key": limitedBalanceKey })).status, 403);
+    assert.equal((await get("/payouts", { "x-api-key": limitedBalanceKey })).status, 403);
+    assert.equal((await get("/wallets", { "x-api-key": limitedBalanceKey })).status, 403);
+  } finally {
+    await testDatabase.query(`DELETE FROM api_keys WHERE key_hash = $1`, [limitedBalanceKeyHash]);
+  }
+  assert.equal((await get("/balances/INVALID", authHeaders)).status, 400);
+  assert.equal((await post("/balances/USD/credit", { amount: 100 }, authHeaders)).status, 403);
+  assert.equal((await post("/balances/USD/debit", { amount: 100 }, authHeaders)).status, 403);
+  assert.equal((await get("/payouts", { "x-merchant-id": "merchant_sandbox_1" })).status, 401);
+  const payouts = await get("/payouts", authHeaders);
+  assert.equal(payouts.status, 200);
+  assert.ok(payouts.json.payouts.every(
+    (payout: { merchantId: string }) => payout.merchantId === "merchant_sandbox_1"
+  ));
+  const spoofedPayoutTenant = await get("/payouts", {
+    ...authHeaders,
+    "x-merchant-id": "merchant_other",
+  });
+  assert.equal(spoofedPayoutTenant.status, 200);
+  assert.ok(spoofedPayoutTenant.json.payouts.every(
+    (payout: { merchantId: string }) => payout.merchantId === "merchant_sandbox_1"
+  ));
+  assert.ok(!spoofedPayoutTenant.json.payouts.some(
+    (payout: { merchantId: string }) => payout.merchantId === tenantProbeMerchantId
+  ));
+  assert.equal((await post("/payouts", {
+    idempotencyKey: `${testRunId}-payout`,
+    destinationAccount: "test-destination",
+    destinationType: "bank_account",
+    amount: 100,
+    currency: "USD",
+  }, authHeaders)).status, 403);
+  assert.equal((await patch(`/payouts/${randomUUID()}`, {
+    status: "paid",
+    providerReference: "unverified-reference",
+  }, authHeaders)).status, 403);
+  assert.equal((await get("/wallets", { "x-merchant-id": "merchant_sandbox_1" })).status, 401);
+  const merchantWalletResponse = await post("/wallets", {
+    ownerType: "merchant",
+    currency: "USD",
+  }, authHeaders);
+  assert.ok([200, 201].includes(merchantWalletResponse.status));
+  const merchantWalletId = merchantWalletResponse.json.wallet.id as string;
+  assert.equal((await post("/wallets", {
+    ownerType: "merchant",
+    currency: "USD",
+  }, authHeaders)).status, 200);
+  assert.equal((await post("/wallets", {
+    ownerType: "customer",
+    customerId: tenantProbeCustomerId,
+    currency: "USD",
+  }, authHeaders)).status, 404);
+  const customerWalletResponse = await post("/wallets", {
+    ownerType: "customer",
+    customerId: walletCustomerId,
+    currency: "USD",
+  }, authHeaders);
+  assert.ok([200, 201].includes(customerWalletResponse.status));
+  const customerWalletId = customerWalletResponse.json.wallet.id as string;
+  const customerEuroWallet = await post("/wallets", {
+    ownerType: "customer",
+    customerId: walletCustomerId,
+    currency: "EUR",
+  }, authHeaders);
+  assert.ok([200, 201].includes(customerEuroWallet.status));
+  await testDatabase.query(
+    `INSERT INTO ledger_entries
+       (id, transaction_id, account, credit, debit, currency, reference,
+        posting_reference, merchant_id, wallet_id)
+     VALUES
+       ($1, 'wallet-api-integration-funding', $2, 1000, 0, 'USD', $3, $4, 'merchant_sandbox_1', $5),
+       ($6, 'wallet-api-integration-funding', 'wallet-clearing:USD', 0, 1000, 'USD', $3, $7, 'merchant_sandbox_1', NULL)
+     ON CONFLICT (posting_reference) DO NOTHING`,
+    [
+      randomUUID(),
+      `wallet:${merchantWalletId}`,
+      "wallet-api-integration-funding",
+      "wallet-api-integration-funding:wallet",
+      merchantWalletId,
+      randomUUID(),
+      "wallet-api-integration-funding:clearing",
+    ]
+  );
+  const walletTransferInput = {
+    destinationWalletId: customerWalletId,
+    amountMinor: "200",
+    idempotencyKey: "wallet-api-integration-transfer-v1",
+  };
+  const walletTransfer = await post(
+    `/wallets/${encodeURIComponent(merchantWalletId)}/transfers`,
+    walletTransferInput,
+    authHeaders
+  );
+  assert.ok([200, 201].includes(walletTransfer.status));
+  assert.equal(walletTransfer.json.transfer.amountMinor, "200");
+  const walletTransferReplay = await post(
+    `/wallets/${encodeURIComponent(merchantWalletId)}/transfers`,
+    walletTransferInput,
+    authHeaders
+  );
+  assert.equal(walletTransferReplay.status, 200);
+  assert.equal(walletTransferReplay.json.replayed, true);
+  const walletTransferConflict = await post(
+    `/wallets/${encodeURIComponent(merchantWalletId)}/transfers`,
+    { ...walletTransferInput, amountMinor: "201" },
+    authHeaders
+  );
+  assert.equal(walletTransferConflict.status, 409);
+  assert.equal(walletTransferConflict.json.error, "idempotency_key_conflict");
+  assert.equal((await post(
+    `/wallets/${encodeURIComponent(merchantWalletId)}/transfers`,
+    { ...walletTransferInput, destinationWalletId: customerEuroWallet.json.wallet.id, idempotencyKey: "wallet-api-integration-cross-currency" },
+    authHeaders
+  )).status, 409);
+  assert.equal((await post(
+    `/wallets/${encodeURIComponent(merchantWalletId)}/transfers`,
+    { ...walletTransferInput, amountMinor: "900", idempotencyKey: "wallet-api-integration-insufficient" },
+    authHeaders
+  )).status, 409);
+  assert.equal((await post(
+    `/wallets/${encodeURIComponent(merchantWalletId)}/transfers`,
+    { ...walletTransferInput, destinationWalletId: merchantWalletId, idempotencyKey: "wallet-api-integration-self" },
+    authHeaders
+  )).status, 400);
+  const merchantWallet = await get(`/wallets/${encodeURIComponent(merchantWalletId)}`, authHeaders);
+  assert.equal(merchantWallet.status, 200);
+  assert.equal(merchantWallet.json.wallet.balanceMinor, "800");
+  const customerWallet = await get(`/wallets/${encodeURIComponent(customerWalletId)}`, authHeaders);
+  assert.equal(customerWallet.json.wallet.balanceMinor, "200");
+  const spoofedWalletList = await get("/wallets", {
+    ...authHeaders,
+    "x-merchant-id": tenantProbeMerchantId,
+  });
+  assert.equal(spoofedWalletList.status, 200);
+  assert.ok(!spoofedWalletList.json.wallets.some(
+    (wallet: { id: string }) => wallet.id === tenantProbeWalletId
+  ));
+  assert.equal((await get(`/wallets/${encodeURIComponent(tenantProbeWalletId)}`, authHeaders)).status, 404);
+  console.log("PASS: balance and payout protections plus ledger-backed, idempotent wallet transfers");
 
   const settlementList = await get("/settlements?limit=100", authHeaders);
   assert.equal(settlementList.status, 200);
@@ -1246,6 +1462,9 @@ async function main() {
   );
   await testDatabase.query(`DELETE FROM portal_users WHERE id = $1`, [portalUserId]);
   await testDatabase.query(`DELETE FROM merchants WHERE id = $1`, [secondaryMerchantId]);
+  await testDatabase.query(`DELETE FROM wallet_accounts WHERE id = $1`, [tenantProbeWalletId]);
+  await testDatabase.query(`DELETE FROM customers WHERE id = $1`, [tenantProbeCustomerId]);
+  await testDatabase.query(`DELETE FROM merchants WHERE id = $1`, [tenantProbeMerchantId]);
   await testDatabase.query(`DELETE FROM settlement_batches WHERE id = $1`, [settlementId]);
   for (const [key, value] of Object.entries(originalPortalEnvironment)) {
     if (value === undefined) delete process.env[key];

@@ -1016,13 +1016,14 @@ export class PostgresRefundPolicyRepository implements RefundPolicyRepository {
   }
 }
 
-type ReconciliationDbRow = Omit<ReconciliationRecord, "createdAt" | "resolvedAt" | "expectedAmount" | "actualAmount" | "expectedStatus" | "actualStatus"> & {
+type ReconciliationDbRow = Omit<ReconciliationRecord, "createdAt" | "resolvedAt" | "evidenceIngestedAt" | "expectedAmount" | "actualAmount" | "expectedStatus" | "actualStatus"> & {
   expectedStatus: TransactionStatus | null;
   actualStatus: TransactionStatus | null;
   expectedAmount: number | string | null;
   actualAmount: number | string | null;
   createdAt: string | Date;
   resolvedAt?: string | Date | null;
+  evidenceIngestedAt?: string | Date | null;
 };
 
 function reconciliationRecordFromDb(row: ReconciliationDbRow): ReconciliationRecord {
@@ -1032,6 +1033,9 @@ function reconciliationRecordFromDb(row: ReconciliationDbRow): ReconciliationRec
     actualAmount: row.actualAmount == null ? null : Number(row.actualAmount),
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
     resolvedAt: row.resolvedAt instanceof Date ? row.resolvedAt.toISOString() : row.resolvedAt,
+    evidenceIngestedAt: row.evidenceIngestedAt instanceof Date
+      ? row.evidenceIngestedAt.toISOString()
+      : row.evidenceIngestedAt,
   };
 }
 
@@ -1047,6 +1051,12 @@ const RECONCILIATION_RECORD_COLUMNS = `
   status,
   resolved_by AS "resolvedBy",
   resolved_at AS "resolvedAt",
+  evidence_source AS "evidenceSource",
+  evidence_reference AS "evidenceReference",
+  evidence_ingested_at AS "evidenceIngestedAt",
+  currency,
+  actual_currency AS "actualCurrency",
+  reconciliation_type AS "reconciliationType",
   created_at AS "createdAt"
 `;
 
@@ -1068,11 +1078,35 @@ export class PostgresReconciliationRepository implements ReconciliationRepositor
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
     const query = `
-      INSERT INTO reconciliation_records (id, transaction_id, expected_status, actual_status, expected_amount, actual_amount, expected_provider_ref, actual_provider_ref, status, resolved_by, resolved_at, created_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+      INSERT INTO reconciliation_records (
+        id, transaction_id, expected_status, actual_status, expected_amount, actual_amount,
+        expected_provider_ref, actual_provider_ref, status, resolved_by, resolved_at,
+        evidence_source, evidence_reference, evidence_ingested_at, currency,
+        actual_currency, reconciliation_type, created_at
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
       RETURNING ${RECONCILIATION_RECORD_COLUMNS}
     `;
-    const values = [id, record.transactionId, record.expectedStatus, record.actualStatus, record.expectedAmount, record.actualAmount, record.expectedProviderRef ?? null, record.actualProviderRef ?? null, record.status, record.resolvedBy ?? null, record.resolvedAt ?? null, now];
+    const values = [
+      id,
+      record.transactionId,
+      record.expectedStatus,
+      record.actualStatus,
+      record.expectedAmount,
+      record.actualAmount,
+      record.expectedProviderRef ?? null,
+      record.actualProviderRef ?? null,
+      record.status,
+      record.resolvedBy ?? null,
+      record.resolvedAt ?? null,
+      record.evidenceSource ?? null,
+      record.evidenceReference ?? null,
+      record.evidenceIngestedAt ?? null,
+      record.currency ?? null,
+      record.actualCurrency ?? null,
+      record.reconciliationType ?? null,
+      now,
+    ];
     const result = await this.pool.query<ReconciliationDbRow>(query, values);
     return reconciliationRecordFromDb(result.rows[0]);
   }

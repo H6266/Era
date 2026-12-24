@@ -24,6 +24,7 @@ import {
   ProviderRouter,
   createDatabasePool,
   FinancialUnitOfWork,
+  PostgresWalletRepository,
   type Channel,
   type ChannelAdapter,
   type Currency,
@@ -90,6 +91,7 @@ export interface PlatformDeps {
   paymentLinkRepo: PaymentLinkRepository;
   payoutRepo: PayoutRepository;
   merchantBalanceRepo: MerchantBalanceRepository;
+  walletRepo: PostgresWalletRepository;
   invoiceRepo: InvoiceRepository;
   invoiceItemRepo: InvoiceItemRepository;
   reportRepo: ReportRepository;
@@ -139,6 +141,7 @@ function buildPlatform(): PlatformDeps {
   const paymentLinkRepo = new PaymentLinkRepository(authPool);
   const payoutRepo = new PayoutRepository(authPool);
   const merchantBalanceRepo = new MerchantBalanceRepository(authPool);
+  const walletRepo = new PostgresWalletRepository(authPool);
   const invoiceRepo = new InvoiceRepository(authPool);
   const invoiceItemRepo = new InvoiceItemRepository(authPool);
   const reportRepo = new ReportRepository(authPool);
@@ -383,6 +386,7 @@ function buildPlatform(): PlatformDeps {
     paymentLinkRepo,
     payoutRepo,
     merchantBalanceRepo,
+    walletRepo,
     invoiceRepo,
     invoiceItemRepo,
     reportRepo,

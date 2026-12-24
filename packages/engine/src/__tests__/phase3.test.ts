@@ -15,6 +15,7 @@ import {
   InMemoryIdempotencyStore,
 } from "../idempotency.js";
 import { validateLedgerBatch } from "../repository.js";
+import { createProviderReconciliationRecord } from "../reconciliation.js";
 import { canTransition, transition, isTerminal, applyProviderResult, StateMachineError } from "../state-machine.js";
 import type { Currency, IdempotencyRecord, PaymentResult, TransactionStatus } from "../types.js";
 import type { LedgerPosting } from "../repository.js";
@@ -567,6 +568,47 @@ async function main() {
     id: "txn-4", merchant_id: "m1", status: "captured", amount: 2000, currency: "NGN",
     channel: "cards", provider: "test", provider_reference: "prov-123", captured_at: new Date().toISOString(), requires_redirect: false
   });
+
+  const providerEvidence = {
+    transactionId: "txn-4",
+    status: "captured" as const,
+    amount: 2000,
+    currency: "NGN" as const,
+    channel: "cards" as const,
+    provider: "test",
+    providerReference: "prov-123",
+    requiresRedirect: false,
+  };
+  const providerMatched = createProviderReconciliationRecord(
+    txn4,
+    providerEvidence,
+    "provider:test",
+    new Date().toISOString()
+  );
+  assert.equal(providerMatched.status, "matched");
+  assert.equal(providerMatched.evidenceSource, "provider:test");
+  assert.equal(providerMatched.evidenceReference, "prov-123");
+  assert.equal(providerMatched.actualCurrency, "NGN");
+
+  const providerMismatch = createProviderReconciliationRecord(
+    txn4,
+    { ...providerEvidence, amount: 2001, currency: "GHS" },
+    "provider:test",
+    new Date().toISOString()
+  );
+  assert.equal(providerMismatch.status, "mismatched");
+  assert.equal(providerMismatch.actualCurrency, "GHS");
+
+  const unsafeAmount = createProviderReconciliationRecord(
+    { ...txn4, amount: Number.MAX_SAFE_INTEGER + 1 },
+    { ...providerEvidence, amount: Number.MAX_SAFE_INTEGER + 1 },
+    "provider:test",
+    new Date().toISOString()
+  );
+  assert.equal(unsafeAmount.status, "pending_evidence");
+  assert.equal(unsafeAmount.expectedAmount, null);
+  assert.equal(unsafeAmount.actualAmount, null);
+  console.log("PASS: provider evidence comparisons preserve provenance and fail closed on unsafe amounts");
 
   const matched = await orchestrator.reconcile("txn-4", "captured", 2000, "prov-123");
   assert.equal(matched.status, "matched");

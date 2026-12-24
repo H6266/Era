@@ -7,11 +7,23 @@ export default function DeveloperPortal() {
   const session = usePortalSession();
   const canReadKeys = session.scopes.includes("api_keys:read");
   const canReadWebhooks = session.scopes.includes("webhooks:read");
-  const healthQuery = useQuery({ queryKey: ["developer-health"], queryFn: async () => {
-    const response = await fetch("/health", { credentials: "include" });
-    if (!response.ok) throw new Error(`ERA health returned ${response.status}`);
-    return response.json() as Promise<{ status: string; service: string }>;
+  const readinessQuery = useQuery({ queryKey: ["developer-readiness"], queryFn: async () => {
+    const response = await fetch("/ready", { credentials: "include" });
+    const readiness = await response.json() as {
+      status: "ready" | "not_ready";
+      service: string;
+      checks: Record<string, string>;
+    };
+    if (!response.ok && readiness.status !== "not_ready") {
+      throw new Error(`ERA readiness returned ${response.status}`);
+    }
+    return readiness;
   }, retry: false });
+  const environmentLabel = session.environment === "unknown"
+    ? "Not configured"
+    : session.environment === "sandbox"
+      ? "Sandbox"
+      : "Live";
 
   return (
     <div className="developer-shell">
@@ -29,14 +41,16 @@ export default function DeveloperPortal() {
         <Link className="developer-business-link" to="/"><ArrowLeft size={15} /> Back to ERA Business</Link>
       </aside>
       <main className="developer-main">
-        <header className="developer-topbar"><div><span>Developer workspace</span><strong>Sandbox</strong></div><span className="developer-session">{session.user.email}</span></header>
+        <header className="developer-topbar"><div><span>Developer workspace</span><strong>{environmentLabel}</strong></div><span className="developer-session">{session.user.email}</span></header>
         <div className="developer-content">
           <div className="developer-heading"><div><span>INTEGRATION CONTROL</span><h1>Developer overview</h1><p>Manage the integration surface for the selected merchant.</p></div><Link className="developer-api-button" to="/api-keys"><KeyRound size={15} /> Manage API keys</Link></div>
           <section className="developer-metrics">
-            <article><span>Environment</span><strong>{session.environment === "unknown" ? "Not set" : session.environment}</strong><small>Merchant session</small></article>
+            <article><span>Environment</span><strong>{environmentLabel}</strong><small>Merchant session</small></article>
             <article><span>API keys</span><strong>{canReadKeys ? "Available" : "Restricted"}</strong><small>Scoped access</small></article>
             <article><span>Webhooks</span><strong>{canReadWebhooks ? "Available" : "Restricted"}</strong><small>Event delivery</small></article>
-            <article><span>ERA service</span><strong>{healthQuery.isPending ? "Checking" : healthQuery.isError ? "Unavailable" : healthQuery.data?.status ?? "Unknown"}</strong><small>Readiness endpoint</small></article>
+            <article><span>ERA service</span><strong>{readinessQuery.isPending ? "Checking" : readinessQuery.isError ? "Unavailable" : readinessQuery.data?.status === "ready" ? "Ready" : "Not ready"}</strong><small>{readinessQuery.data
+              ? Object.entries(readinessQuery.data.checks).map(([name, status]) => `${name}: ${status}`).join(" · ") || "No dependency checks returned"
+              : "API dependency readiness"}</small></article>
           </section>
           <section className="developer-panels">
             <article><div className="developer-panel-icon"><Braces size={18} /></div><div><h2>API reference</h2><p>Browse the OpenAPI contract and endpoint schemas.</p></div><a href="https://github.com/H6266/Era/blob/main/docs/openapi.yaml" target="_blank" rel="noreferrer">Open reference</a></article>

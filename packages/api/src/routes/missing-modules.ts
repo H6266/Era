@@ -6,7 +6,7 @@
  */
 
 import { type Request, type Response, Router } from "express";
-import type { Currency } from "@era/engine";
+import { SUPPORTED_CURRENCIES } from "@era/engine";
 import { z } from "zod";
 import {
   CustomerRepository,
@@ -23,12 +23,12 @@ import {
   CustomerPaymentMethodCreateSchema,
   CheckoutSessionCreateSchema,
   PaymentLinkCreateSchema,
-  PayoutCreateSchema,
   InvoiceCreateSchema,
   InvoiceItemCreateSchema,
   ReportCreateSchema,
 } from "../lib/missing-modules.js";
 import { buildPlatform } from "../lib/di.js";
+import { getAuthContext, requireAuth, requireScope } from "../lib/auth.js";
 import { apiResponse, apiError } from "../middleware/api-response.js";
 
 const router = Router();
@@ -39,6 +39,7 @@ const router = Router();
 
 const deps = buildPlatform();
 const {
+  authPool,
   customerRepo,
   customerPaymentMethodRepo,
   checkoutSessionRepo,
@@ -288,34 +289,25 @@ router.patch("/payment-links/:id", async (req: Request, res: Response) => {
 /* Payouts                                                            */
 /* ------------------------------------------------------------------ */
 
-router.get("/payouts", async (req: Request, res: Response) => {
-  const merchantId = (req.headers["x-merchant-id"] as string | undefined);
-  if (!merchantId) {
-    apiError(res, "unauthorized", "Missing merchant context", 401, req);
-    return;
-  }
+router.get("/payouts", requireAuth(authPool), requireScope("transfers:read"), async (req: Request, res: Response) => {
+  const { merchantId } = getAuthContext(req);
   const { limit, offset } = getPaginationQuery(req);
   const { payouts, total } = await payoutRepo.list(merchantId, limit, offset);
   apiResponse(res, { payouts, pagination: { page: Math.floor(offset / limit) + 1, limit, total, totalPages: Math.ceil(total / limit) } }, 200, req);
 });
 
-router.post("/payouts", async (req: Request, res: Response) => {
-  const merchantId = (req.headers["x-merchant-id"] as string | undefined);
-  if (!merchantId) {
-    apiError(res, "unauthorized", "Missing merchant context", 401, req);
-    return;
-  }
-  const data = PayoutCreateSchema.parse(req.body);
-  const payout = await payoutRepo.create(merchantId, data);
-  apiResponse(res, { payout }, 201, req);
+router.post("/payouts", requireAuth(authPool), requireScope("transfers:write"), (req: Request, res: Response) => {
+  apiError(
+    res,
+    "forbidden",
+    "Payout creation is disabled until available funds and provider execution are verified.",
+    403,
+    req
+  );
 });
 
-router.get("/payouts/:id", async (req: Request, res: Response) => {
-  const merchantId = (req.headers["x-merchant-id"] as string | undefined);
-  if (!merchantId) {
-    apiError(res, "unauthorized", "Missing merchant context", 401, req);
-    return;
-  }
+router.get("/payouts/:id", requireAuth(authPool), requireScope("transfers:read"), async (req: Request, res: Response) => {
+  const { merchantId } = getAuthContext(req);
   const payout = await payoutRepo.findById(req.params.id, merchantId);
   if (!payout) {
     apiError(res, "not_found", "Payout not found", 404, req);
@@ -324,76 +316,51 @@ router.get("/payouts/:id", async (req: Request, res: Response) => {
   apiResponse(res, { payout }, 200, req);
 });
 
-router.patch("/payouts/:id", async (req: Request, res: Response) => {
-  const merchantId = (req.headers["x-merchant-id"] as string | undefined);
-  if (!merchantId) {
-    apiError(res, "unauthorized", "Missing merchant context", 401, req);
-    return;
-  }
-  const { status, providerReference, failureReason } = z.object({
-    status: z.enum(["pending", "authorized", "processing", "payout_initiated", "completed", "paid", "failed", "canceled", "cancelled"]),
-    providerReference: z.string().optional(),
-    failureReason: z.string().optional(),
-  }).strict().parse(req.body);
-  const payout = await payoutRepo.updateStatus(req.params.id, merchantId, status, providerReference, failureReason);
-  if (!payout) {
-    apiError(res, "not_found", "Payout not found", 404, req);
-    return;
-  }
-  apiResponse(res, { payout }, 200, req);
+router.patch("/payouts/:id", requireAuth(authPool), requireScope("transfers:write"), (req: Request, res: Response) => {
+  apiError(
+    res,
+    "forbidden",
+    "Payout status can only be changed by verified provider processing.",
+    403,
+    req
+  );
 });
 
 /* ------------------------------------------------------------------ */
 /* Balances                                                           */
 /* ------------------------------------------------------------------ */
 
-router.get("/balances", async (req: Request, res: Response) => {
-  const merchantId = (req.headers["x-merchant-id"] as string | undefined);
-  if (!merchantId) {
-    apiError(res, "unauthorized", "Missing merchant context", 401, req);
-    return;
-  }
+router.get("/balances", requireAuth(authPool), requireScope("settlements:read"), async (req: Request, res: Response) => {
+  const { merchantId } = getAuthContext(req);
   const balances = await merchantBalanceRepo.list(merchantId);
   apiResponse(res, { balances }, 200, req);
 });
 
-router.get("/balances/:currency", async (req: Request, res: Response) => {
-  const merchantId = (req.headers["x-merchant-id"] as string | undefined);
-  if (!merchantId) {
-    apiError(res, "unauthorized", "Missing merchant context", 401, req);
-    return;
-  }
-  const currency = req.params.currency as Currency;
+router.get("/balances/:currency", requireAuth(authPool), requireScope("settlements:read"), async (req: Request, res: Response) => {
+  const { merchantId } = getAuthContext(req);
+  const currency = z.enum(SUPPORTED_CURRENCIES).parse(req.params.currency);
   const balance = await merchantBalanceRepo.getOrCreate(merchantId, currency);
   apiResponse(res, { balance }, 200, req);
 });
 
-router.post("/balances/:currency/credit", async (req: Request, res: Response) => {
-  const merchantId = (req.headers["x-merchant-id"] as string | undefined);
-  if (!merchantId) {
-    apiError(res, "unauthorized", "Missing merchant context", 401, req);
-    return;
-  }
-  const currency = req.params.currency as Currency;
-  const { amount } = z.object({ amount: z.number().int().positive().safe() }).strict().parse(req.body);
-  const balance = await merchantBalanceRepo.credit(merchantId, currency, amount);
-  apiResponse(res, { balance }, 200, req);
+router.post("/balances/:currency/credit", requireAuth(authPool), (req: Request, res: Response) => {
+  apiError(
+    res,
+    "forbidden",
+    "Direct balance credits are disabled; balances can only change through verified financial processing.",
+    403,
+    req
+  );
 });
 
-router.post("/balances/:currency/debit", async (req: Request, res: Response) => {
-  const merchantId = (req.headers["x-merchant-id"] as string | undefined);
-  if (!merchantId) {
-    apiError(res, "unauthorized", "Missing merchant context", 401, req);
-    return;
-  }
-  const currency = req.params.currency as Currency;
-  const { amount } = z.object({ amount: z.number().int().positive().safe() }).strict().parse(req.body);
-  const balance = await merchantBalanceRepo.debit(merchantId, currency, amount);
-  if (!balance) {
-    apiError(res, "conflict", "Insufficient available balance", 409, req);
-    return;
-  }
-  apiResponse(res, { balance }, 200, req);
+router.post("/balances/:currency/debit", requireAuth(authPool), (req: Request, res: Response) => {
+  apiError(
+    res,
+    "forbidden",
+    "Direct balance debits are disabled; withdrawals require an authorized payout workflow.",
+    403,
+    req
+  );
 });
 
 /* ------------------------------------------------------------------ */

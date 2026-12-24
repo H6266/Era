@@ -9,7 +9,7 @@ type BusinessForm = {
   legalName: string;
   tradingName: string;
   country: string;
-  businessType: PortalOnboardingBusiness["businessType"];
+  businessType: PortalOnboardingBusiness["businessType"] | "";
   industry: string;
 };
 
@@ -17,7 +17,7 @@ const emptyForm: BusinessForm = {
   legalName: "",
   tradingName: "",
   country: "",
-  businessType: "registered_company",
+  businessType: "",
   industry: "",
 };
 
@@ -33,12 +33,14 @@ export default function OnboardingPage() {
     retry: false,
   });
   const submitMutation = useMutation({
-    mutationFn: () => portalApi.submitOnboardingBusiness({
-      legalName: form.legalName,
-      tradingName: form.tradingName || null,
-      country: form.country,
-      businessType: form.businessType,
-      industry: form.industry || null,
+    mutationFn: (details: BusinessForm & {
+      businessType: PortalOnboardingBusiness["businessType"];
+    }) => portalApi.submitOnboardingBusiness({
+      legalName: details.legalName,
+      tradingName: details.tradingName || null,
+      country: details.country,
+      businessType: details.businessType,
+      industry: details.industry || null,
     }, session.csrfToken),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["portal-onboarding-business"] });
@@ -60,7 +62,8 @@ export default function OnboardingPage() {
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    submitMutation.mutate();
+    if (!form.businessType) return;
+    submitMutation.mutate({ ...form, businessType: form.businessType });
   };
 
   const handleLogout = async () => {
@@ -155,12 +158,14 @@ export default function OnboardingPage() {
               <label htmlFor="onboarding-business-type">Business type</label>
               <select
                 id="onboarding-business-type"
+                required
                 value={form.businessType}
                 onChange={(event) => setForm({
                   ...form,
                   businessType: event.target.value as BusinessForm["businessType"],
                 })}
               >
+                <option value="">Select your business type</option>
                 <option value="registered_company">Registered company</option>
                 <option value="sole_proprietor">Sole proprietor</option>
                 <option value="freelancer">Freelancer</option>
@@ -183,6 +188,7 @@ export default function OnboardingPage() {
               disabled={
                 !form.legalName.trim() ||
                 !/^[A-Z]{2}$/.test(form.country) ||
+                !form.businessType ||
                 submitMutation.isPending ||
                 businessQuery.isError
               }

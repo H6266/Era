@@ -173,6 +173,12 @@ export interface ReconciliationRecord {
   status: "pending_evidence" | "matched" | "mismatched" | "resolved" | "ignored";
   resolvedBy?: string | null;
   resolvedAt?: string | null;
+  evidenceSource?: string | null;
+  evidenceReference?: string | null;
+  evidenceIngestedAt?: string | null;
+  currency?: string | null;
+  actualCurrency?: string | null;
+  reconciliationType?: string | null;
   createdAt: string;
 }
 

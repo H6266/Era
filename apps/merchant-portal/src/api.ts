@@ -451,15 +451,21 @@ export type TransactionStatus =
 export interface ReconciliationRecord {
   id: string;
   transactionId: string;
-  expectedStatus: TransactionStatus;
-  actualStatus: TransactionStatus;
-  expectedAmount: number;
-  actualAmount: number;
+  expectedStatus: TransactionStatus | null;
+  actualStatus: TransactionStatus | null;
+  expectedAmount: number | null;
+  actualAmount: number | null;
   expectedProviderRef?: string | null;
   actualProviderRef?: string | null;
-  status: "matched" | "mismatched" | "resolved" | "ignored";
+  status: "pending_evidence" | "matched" | "mismatched" | "resolved" | "ignored";
   resolvedBy?: string | null;
   resolvedAt?: string | null;
+  evidenceSource?: string | null;
+  evidenceReference?: string | null;
+  evidenceIngestedAt?: string | null;
+  currency?: string | null;
+  actualCurrency?: string | null;
+  reconciliationType?: string | null;
   createdAt: string;
 }
 
@@ -793,6 +799,12 @@ export const portalApi = {
     (await request<{ record: ReconciliationRecord }>(
       `/reconciliation/${encodeURIComponent(transactionId)}`,
       { method: "POST", body: JSON.stringify(body) },
+      csrfToken
+    )).record,
+  verifyProviderReconciliation: async (transactionId: string, csrfToken: string) =>
+    (await request<{ record: ReconciliationRecord }>(
+      `/reconciliation/${encodeURIComponent(transactionId)}/verify-provider`,
+      { method: "POST", body: "{}" },
       csrfToken
     )).record,
   createChargeback: async (

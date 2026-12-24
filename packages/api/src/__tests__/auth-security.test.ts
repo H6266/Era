@@ -7,9 +7,86 @@ import {
   verifyTotpCode,
 } from "../lib/auth-password.js";
 import { portalCsrfToken, validPortalCsrf } from "../lib/auth.js";
+import {
+  DeveloperApiKeyCreateSchema,
+  DeveloperProjectCreateSchema,
+  ProjectEnvironmentCreateSchema,
+} from "../lib/developer-platform.js";
+import {
+  CheckoutSessionCreateSchema,
+  InvoiceItemCreateSchema,
+} from "../lib/missing-modules.js";
 import { getRegistrationPolicySettings } from "../lib/registration-policy.js";
 
 async function main(): Promise<void> {
+  const legacyProject = DeveloperProjectCreateSchema.safeParse({ name: "Payments project" });
+  assert.equal(legacyProject.success, true);
+  if (legacyProject.success) {
+    assert.equal(legacyProject.data.environmentPreference, "sandbox");
+    assert.equal(legacyProject.data.rateLimitPerMinute, 100);
+  }
+  assert.equal(
+    DeveloperProjectCreateSchema.safeParse({
+      name: "Payments project",
+      environmentPreference: "sandbox",
+      rateLimitPerMinute: 60,
+    }).success,
+    true
+  );
+  const legacyEnvironment = ProjectEnvironmentCreateSchema.safeParse({ environment: "sandbox" });
+  assert.equal(legacyEnvironment.success, true);
+  if (legacyEnvironment.success) assert.equal(legacyEnvironment.data.rateLimitPerMinute, 100);
+  assert.equal(
+    DeveloperApiKeyCreateSchema.safeParse({
+      environment: "sandbox",
+      name: "Read payments",
+    }).success,
+    true
+  );
+  assert.equal(
+    DeveloperApiKeyCreateSchema.safeParse({
+      environment: "sandbox",
+      name: "Read payments",
+      scopes: ["payments:read"],
+    }).success,
+    true
+  );
+  const legacyCheckout = CheckoutSessionCreateSchema.safeParse({
+    amount: 1000,
+    currency: "GHS",
+  });
+  assert.equal(legacyCheckout.success, true);
+  if (legacyCheckout.success) {
+    assert.deepEqual(legacyCheckout.data.paymentMethodTypes, ["card", "mobile_money"]);
+    assert.equal(legacyCheckout.data.expiresInSeconds, 86400);
+  }
+  assert.equal(
+    CheckoutSessionCreateSchema.safeParse({
+      amount: 1000,
+      currency: "GHS",
+      paymentMethodTypes: ["mobile_money"],
+      expiresInSeconds: 3600,
+    }).success,
+    true
+  );
+  const legacyInvoiceItem = InvoiceItemCreateSchema.safeParse({
+    description: "Service",
+    unitAmount: 1000,
+    currency: "GHS",
+  });
+  assert.equal(legacyInvoiceItem.success, true);
+  if (legacyInvoiceItem.success) assert.equal(legacyInvoiceItem.data.quantity, 1);
+  assert.equal(
+    InvoiceItemCreateSchema.safeParse({
+      description: "Service",
+      quantity: 3,
+      unitAmount: 1000,
+      currency: "GHS",
+    }).success,
+    true
+  );
+  console.log("PASS: legacy API defaults remain compatible and explicit configuration is accepted");
+
   const originalNodeEnv = process.env.NODE_ENV;
   const csrfSecret = "csrf-session-secret-that-is-long-enough";
   const sessionToken = "onboarding-session-token";

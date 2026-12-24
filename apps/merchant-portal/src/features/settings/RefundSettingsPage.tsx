@@ -7,10 +7,10 @@ import { usePortalSession } from "../../session-context";
 import { PageHeader } from "../../components/ui/PageHeader";
 
 interface PolicyFormValues {
-  maxRefundPercentage: number;
+  maxRefundPercentage: number | undefined;
   maxRefundAmount: number | undefined;
-  allowPartialRefunds: boolean;
-  refundWindowDays: number;
+  allowPartialRefunds: "" | "true" | "false";
+  refundWindowDays: number | undefined;
 }
 
 function formatDate(value: string): string {
@@ -36,13 +36,13 @@ export default function RefundSettingsPage() {
     register,
     handleSubmit,
     reset,
-    formState: { isDirty }
+    formState: { isDirty, errors }
   } = useForm<PolicyFormValues>({
     defaultValues: {
-      maxRefundPercentage: 100,
+      maxRefundPercentage: undefined,
       maxRefundAmount: undefined,
-      allowPartialRefunds: true,
-      refundWindowDays: 30
+      allowPartialRefunds: "",
+      refundWindowDays: undefined
     }
   });
 
@@ -51,7 +51,7 @@ export default function RefundSettingsPage() {
       reset({
         maxRefundPercentage: policy.maxRefundPercentage,
         maxRefundAmount: policy.maxRefundAmount ?? undefined,
-        allowPartialRefunds: policy.allowPartialRefunds,
+        allowPartialRefunds: policy.allowPartialRefunds ? "true" : "false",
         refundWindowDays: policy.refundWindowDays
       });
     }
@@ -64,9 +64,12 @@ export default function RefundSettingsPage() {
         maxRefundAmount: values.maxRefundAmount !== undefined && Number.isFinite(values.maxRefundAmount)
           ? values.maxRefundAmount
           : null,
-        allowPartialRefunds: values.allowPartialRefunds,
+        allowPartialRefunds: values.allowPartialRefunds === "true",
         refundWindowDays: values.refundWindowDays
       };
+      if (body.maxRefundPercentage === undefined || body.refundWindowDays === undefined || !values.allowPartialRefunds) {
+        throw new Error("Complete all required refund policy settings before saving.");
+      }
       return policy
         ? portalApi.updateRefundPolicy(body, session.csrfToken)
         : portalApi.createRefundPolicy({
@@ -81,7 +84,7 @@ export default function RefundSettingsPage() {
       reset({
         maxRefundPercentage: savedPolicy.maxRefundPercentage,
         maxRefundAmount: savedPolicy.maxRefundAmount ?? undefined,
-        allowPartialRefunds: savedPolicy.allowPartialRefunds,
+        allowPartialRefunds: savedPolicy.allowPartialRefunds ? "true" : "false",
         refundWindowDays: savedPolicy.refundWindowDays
       });
     }
@@ -119,20 +122,36 @@ export default function RefundSettingsPage() {
           <div className="refund-policy-grid">
             <label className="filter-control">
               <span>Maximum refund percentage</span>
-              <input className="text-input" type="number" min="1" max="100" step="1" {...register("maxRefundPercentage", { valueAsNumber: true })} />
+              <input className="text-input" type="number" min="1" max="100" step="1" required {...register("maxRefundPercentage", {
+                valueAsNumber: true,
+                required: "Enter the maximum refund percentage.",
+                min: { value: 1, message: "Enter a percentage from 1 to 100." },
+                max: { value: 100, message: "Enter a percentage from 1 to 100." }
+              })} />
+              {errors.maxRefundPercentage && <span className="field-error">{errors.maxRefundPercentage.message}</span>}
             </label>
             <label className="filter-control">
               <span>Absolute maximum · minor units</span>
-              <input className="text-input" type="number" min="1" step="1" placeholder="No additional cap" {...register("maxRefundAmount", { valueAsNumber: true })} />
+              <input className="text-input" type="number" min="1" step="1" placeholder="Leave blank for no additional cap" {...register("maxRefundAmount", { valueAsNumber: true, min: 1 })} />
             </label>
             <label className="filter-control">
               <span>Refund window · days</span>
-              <input className="text-input" type="number" min="1" max="3650" step="1" {...register("refundWindowDays", { valueAsNumber: true })} />
+              <input className="text-input" type="number" min="1" max="3650" step="1" required {...register("refundWindowDays", {
+                valueAsNumber: true,
+                required: "Enter the refund window.",
+                min: { value: 1, message: "Enter a refund window from 1 to 3650 days." },
+                max: { value: 3650, message: "Enter a refund window from 1 to 3650 days." }
+              })} />
+              {errors.refundWindowDays && <span className="field-error">{errors.refundWindowDays.message}</span>}
             </label>
           </div>
           <label className="scope-option policy-toggle">
-            <input type="checkbox" {...register("allowPartialRefunds")} />
-            <span><strong>Allow partial refunds</strong><small>When disabled, ERA will reject partial refund requests.</small></span>
+            <span><strong>Partial refund rule</strong><small>Choose whether ERA should accept partial refund requests.</small></span>
+            <select required aria-label="Partial refund rule" {...register("allowPartialRefunds", { required: "Choose whether partial refunds are allowed." })}>
+              <option value="">Choose allow or disallow</option>
+              <option value="true">Allow partial refunds</option>
+              <option value="false">Disallow partial refunds</option>
+            </select>
           </label>
           {saveMutation.isError && <div className="notice notice-error" role="alert">{saveMutation.error.message}</div>}
           {saveMutation.isSuccess && <div className="notice notice-success" role="status">Refund policy saved.</div>}

@@ -311,6 +311,19 @@ async function main() {
   assert.equal(reconMismatch.json.record.actualAmount, 5000);
   console.log("PASS: reconciliation mismatched detected");
 
+  const providerVerification = await post(
+    `/reconciliation/${reconTxnId}/verify-provider`,
+    {},
+    authHeaders
+  );
+  assert.equal(providerVerification.status, 200);
+  assert.equal(providerVerification.json.record.status, "matched");
+  assert.equal(providerVerification.json.record.evidenceSource, "sandbox:era_sandbox_card");
+  assert.equal(providerVerification.json.record.evidenceReference, reconCapture.json.result.providerReference);
+  assert.equal(providerVerification.json.record.currency, "NGN");
+  assert.equal(providerVerification.json.record.actualCurrency, "NGN");
+  console.log("PASS: provider-backed reconciliation records independent evidence");
+
   // Get mismatches
   const mismatches = await get("/reconciliation/mismatches?limit=10", authHeaders);
   assert.equal(mismatches.status, 200);

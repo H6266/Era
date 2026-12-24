@@ -215,10 +215,11 @@ router.post("/projects", requireDeveloperApiKey, requireDevScope("projects:write
     parsed.environmentPreference
   );
 
-  // Create default sandbox environment
-  await projectEnvironmentRepo.create(project.id, "sandbox", 100);
-  if (parsed.environmentPreference === "live" || parsed.environmentPreference === "both") {
-    await projectEnvironmentRepo.create(project.id, "live", 100);
+  const environments = parsed.environmentPreference === "both"
+    ? ["sandbox", "live"] as const
+    : [parsed.environmentPreference];
+  for (const environment of environments) {
+    await projectEnvironmentRepo.create(project.id, environment, parsed.rateLimitPerMinute);
   }
 
   apiResponse(res, { project }, 201, req);

@@ -88,6 +88,18 @@ export { MtnMomoAdapter, MomoRequestError } from "./mtn-momo-adapter.js";
 export { createDatabasePool } from "./database/pool.js";
 export { withPgTransaction } from "./database/transaction.js";
 export { FinancialUnitOfWork } from "./financial-unit-of-work.js";
+export {
+  PostgresWalletRepository,
+  WalletAccountNotFoundError,
+  WalletAccountInactiveError,
+  WalletCurrencyMismatchError,
+  WalletSelfTransferError,
+  WalletInsufficientFundsError,
+  WalletIdempotencyConflictError,
+  type WalletOwnerType,
+  type WalletAccount,
+  type WalletTransfer,
+} from "./wallets.js";
 
 export {
   PaymentOrchestrator,

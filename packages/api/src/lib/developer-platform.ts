@@ -91,6 +91,7 @@ export const DeveloperProjectCreateSchema = z.object({
   name: z.string().trim().min(1).max(100),
   description: z.string().trim().max(500).optional(),
   environmentPreference: z.enum(["sandbox", "live", "both"]).default("sandbox"),
+  rateLimitPerMinute: z.coerce.number().int().min(1).max(10_000).default(100),
 }).strict();
 
 export const ProjectEnvironmentCreateSchema = z.object({
@@ -198,7 +199,12 @@ export class DeveloperRepository {
 export class DeveloperProjectRepository {
   constructor(private readonly pool: Pool) {}
 
-  async create(developerId: string, name: string, description?: string, environmentPreference = "sandbox"): Promise<DeveloperProject> {
+  async create(
+    developerId: string,
+    name: string,
+    description: string | undefined,
+    environmentPreference: DeveloperProject["environmentPreference"]
+  ): Promise<DeveloperProject> {
     const id = randomUUID();
     const result = await this.pool.query(
       `INSERT INTO developer_projects (id, developer_id, name, description, status, environment_preference)

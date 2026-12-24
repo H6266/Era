@@ -6,6 +6,7 @@
  */
 
 import assert from "node:assert";
+import { getSettlementBatchIssue } from "../settlement-validation.js";
 
 /* ------------------------------------------------------------------ */
 /* Retry backoff                                                      */
@@ -143,16 +144,55 @@ async function main() {
   assert.ok(recStatus === "resolved");
   console.log("PASS: reconciliation status transitions");
 
-  // Settlement batch status transitions
-  console.log("Test: Settlement batch status");
-  type SettleStatus = "open" | "settled" | "paid";
-  let settleStatus: SettleStatus = "open";
-  assert.ok(settleStatus === "open");
-  settleStatus = "settled";
-  assert.ok(settleStatus === "settled");
-  settleStatus = "paid";
-  assert.ok(settleStatus === "paid");
-  console.log("PASS: settlement batch status");
+  // Settlement validation
+  console.log("Test: Settlement batch validation");
+  const settlementBatch = { merchantId: "merchant-1", currency: "GHS", totalAmount: 950 };
+  assert.equal(getSettlementBatchIssue(settlementBatch, []), "empty");
+  assert.equal(
+    getSettlementBatchIssue(settlementBatch, [{
+      merchant_id: "merchant-1",
+      currency: "GHS",
+      amount: 1000,
+      net_amount: 950,
+      fee_amount: 50,
+    }]),
+    null
+  );
+  assert.equal(
+    getSettlementBatchIssue(settlementBatch, [{
+      merchant_id: "merchant-1",
+      currency: "USD",
+      amount: 1000,
+      net_amount: 950,
+      fee_amount: 50,
+    }]),
+    "invalid_item"
+  );
+  assert.equal(
+    getSettlementBatchIssue({ ...settlementBatch, totalAmount: "900" }, [{
+      merchant_id: "merchant-1",
+      currency: "GHS",
+      amount: 1000,
+      net_amount: 950,
+      fee_amount: 50,
+    }]),
+    "amount_mismatch"
+  );
+  assert.equal(
+    getSettlementBatchIssue({
+      merchantId: "merchant-1",
+      currency: "GHS",
+      totalAmount: "9007199254740993",
+    }, [{
+      merchant_id: "merchant-1",
+      currency: "GHS",
+      amount: "9007199254740994",
+      net_amount: "9007199254740993",
+      fee_amount: "1",
+    }]),
+    null
+  );
+  console.log("PASS: settlement batch validation");
 
   // Webhook delivery retry schedule
   console.log("Test: Webhook delivery retry schedule");

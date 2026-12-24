@@ -61,6 +61,7 @@ import { apiError, apiResponse, type ErrorCode, type ApiMeta } from "./middlewar
 import { router as v1Router, closeEngine as closeV1Engine } from "./routes/v1.js";
 import { router as developerPlatformRouter, closeEngine as closeDevEngine } from "./routes/developer-platform.js";
 import { router as missingModulesRouter, closeEngine as closeMissingModulesEngine } from "./routes/missing-modules.js";
+import { router as walletsRouter } from "./routes/wallets.js";
 import { router as securityRouter } from "./routes/security.js";
 import { authRouter } from "./routes/auth.js";
 import { businessRouter } from "./routes/business-onboarding.js";
@@ -178,6 +179,7 @@ app.use("/admin", platformAdmin.router);
 app.use("/v1", v1Router);
 app.use("/v1", developerPlatformRouter);
 app.use("/v1", missingModulesRouter);
+app.use("/v1", walletsRouter);
 app.use("/v1", securityRouter);
 app.use("/v1/auth", authRouter);
 app.use("/v1", businessRouter);
@@ -216,6 +218,7 @@ app.use("/", (req: Request, res: Response, next: NextFunction) => {
 app.use("/", v1Router);
 app.use("/", developerPlatformRouter);
 app.use("/", missingModulesRouter);
+app.use("/", walletsRouter);
 app.use("/", securityRouter);
 app.use("/auth", authRouter);
 app.use("/", businessRouter);

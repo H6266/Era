@@ -208,7 +208,7 @@ export const CheckoutSessionCreateSchema = z.object({
   customerId: z.string().optional(),
   amount: z.number().int().positive().safe(),
   currency: z.enum(["USD", "NGN", "GHS", "KES", "UGX", "ZAR"]),
-  paymentMethodTypes: z.array(z.string()).min(1).max(10).optional(),
+  paymentMethodTypes: z.array(z.string()).min(1).max(10).default(["card", "mobile_money"]),
   successUrl: z.string().url().optional(),
   cancelUrl: z.string().url().optional(),
   customerEmail: z.string().trim().email().max(320).optional(),
@@ -267,10 +267,6 @@ export const ReportCreateSchema = z.object({
 /* ------------------------------------------------------------------ */
 /* Hashing                                                            */
 /* ------------------------------------------------------------------ */
-
-function hashPayoutIdempotencyKey(key: string): string {
-  return createHash("sha256").update(key).digest("hex");
-}
 
 function csvCell(value: unknown): string {
   if (value === null || value === undefined) return "";
@@ -468,7 +464,7 @@ export class CheckoutSessionRepository {
                  success_url, cancel_url, customer_email, metadata, expires_at, created_at, updated_at`,
       [
         id, merchantId, data.customerId ?? null, data.amount, data.currency,
-        JSON.stringify(data.paymentMethodTypes ?? ["card", "mobile_money"]),
+        JSON.stringify(data.paymentMethodTypes),
         data.successUrl ?? null, data.cancelUrl ?? null, data.customerEmail ?? null,
         JSON.stringify(data.metadata ?? {}), expiresAt
       ]
@@ -635,71 +631,6 @@ export class PaymentLinkRepository {
 export class PayoutRepository {
   constructor(private readonly pool: Pool) {}
 
-  async create(merchantId: string, data: z.infer<typeof PayoutCreateSchema>): Promise<Payout> {
-    const id = randomUUID();
-    const idempotencyHash = hashPayoutIdempotencyKey(data.idempotencyKey);
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const existing = await client.query(
-        `SELECT id, merchant_id, destination_account, destination_type, amount, currency,
-                status, provider, provider_reference, failure_reason, metadata, idempotency_key,
-                created_at, updated_at
-         FROM payouts WHERE merchant_id = $1 AND idempotency_key = $2`,
-        [merchantId, idempotencyHash]
-      );
-      if (existing.rows[0]) {
-        await client.query("COMMIT");
-        return this.mapPayout(existing.rows[0]);
-      }
-
-      const balance = await client.query(
-        `SELECT available FROM merchant_balances
-         WHERE merchant_id = $1 AND currency = $2
-         FOR UPDATE`,
-        [merchantId, data.currency]
-      );
-      if (!balance.rows[0] || Number(balance.rows[0].available) < data.amount) {
-        throw new Error("Insufficient available funds");
-      }
-      await client.query(
-        `UPDATE merchant_balances
-         SET available = available - $3, reserved = reserved + $3, updated_at = NOW()
-         WHERE merchant_id = $1 AND currency = $2`,
-        [merchantId, data.currency, data.amount]
-      );
-      const result = await client.query(
-        `INSERT INTO payouts (id, merchant_id, destination_account, destination_type, amount, currency,
-                 status, metadata, idempotency_key)
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)
-         RETURNING id, merchant_id, destination_account, destination_type, amount, currency,
-                   status, provider, provider_reference, failure_reason, metadata, idempotency_key,
-                   created_at, updated_at`,
-        [id, merchantId, data.destinationAccount, data.destinationType, data.amount, data.currency,
-         JSON.stringify(data.metadata ?? {}), idempotencyHash]
-      );
-      await client.query(
-        `INSERT INTO financial_audit_events
-           (id, merchant_id, actor_type, actor_id, operation, reference_id,
-            before_state, after_state, created_at)
-         VALUES ($1,$2,'merchant',NULL,'payout.create',$3,NULL,$4,NOW())`,
-        [
-          randomUUID(),
-          merchantId,
-          id,
-          JSON.stringify({ status: "pending", amount: data.amount, currency: data.currency }),
-        ]
-      );
-      await client.query("COMMIT");
-      return this.mapPayout(result.rows[0]);
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
   async list(merchantId: string, limit: number, offset: number): Promise<{ payouts: Payout[]; total: number }> {
     const [countResult, rowsResult] = await Promise.all([
       this.pool.query(`SELECT COUNT(*)::TEXT AS total FROM payouts WHERE merchant_id = $1`, [merchantId]),
@@ -731,94 +662,6 @@ export class PayoutRepository {
     return this.mapPayout(result.rows[0]);
   }
 
-  async updateStatus(id: string, merchantId: string, status: Payout["status"], providerReference?: string, failureReason?: string): Promise<Payout | null> {
-    if (["completed", "paid", "payout_initiated"].includes(status) && !providerReference) {
-      throw new Error("A payout provider reference is required");
-    }
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const existing = await client.query(
-        `SELECT status, amount, currency
-         FROM payouts WHERE id = $1 AND merchant_id = $2
-         FOR UPDATE`,
-        [id, merchantId]
-      );
-      if (!existing.rows[0]) {
-        await client.query("ROLLBACK");
-        return null;
-      }
-      const allowed: Record<string, string[]> = {
-        pending: ["authorized", "failed", "canceled", "cancelled"],
-        authorized: ["processing", "payout_initiated", "failed", "canceled", "cancelled"],
-        processing: ["payout_initiated", "failed", "canceled", "cancelled"],
-        payout_initiated: ["completed", "paid", "failed", "canceled", "cancelled"],
-        completed: ["paid", "failed"],
-        paid: [],
-        failed: [],
-        canceled: [],
-        cancelled: [],
-      };
-      if (!allowed[existing.rows[0].status]?.includes(status)) {
-        throw new Error(`Invalid payout state transition: ${existing.rows[0].status} -> ${status}`);
-      }
-      const result = await client.query(
-        `UPDATE payouts SET status = $3, provider_reference = COALESCE($4, provider_reference),
-                 failure_reason = $5,
-                 confirmed_at = CASE WHEN $3 IN ('paid','completed') THEN NOW() ELSE confirmed_at END,
-                 payout_provider = CASE WHEN $3 IN ('paid','completed','payout_initiated') THEN 'era_provider'
-                                      ELSE payout_provider END,
-                 updated_at = NOW()
-         WHERE id = $1 AND merchant_id = $2
-         RETURNING id, merchant_id, destination_account, destination_type, amount, currency,
-                   status, provider, provider_reference, failure_reason, metadata, idempotency_key,
-                   created_at, updated_at`,
-        [id, merchantId, status, providerReference ?? null, failureReason ?? null]
-      );
-      if (["paid", "completed", "failed", "canceled", "cancelled"].includes(status)) {
-        if (["failed", "canceled", "cancelled"].includes(status)) {
-          await client.query(
-            `UPDATE merchant_balances
-             SET available = available + $3,
-                 reserved = GREATEST(0, reserved - $3),
-                 updated_at = NOW()
-             WHERE merchant_id = $1 AND currency = $2`,
-            [merchantId, existing.rows[0].currency, Number(existing.rows[0].amount)]
-          );
-        } else {
-          await client.query(
-            `UPDATE merchant_balances
-             SET reserved = GREATEST(0, reserved - $3),
-                 settled = settled + $3,
-                 updated_at = NOW()
-             WHERE merchant_id = $1 AND currency = $2`,
-            [merchantId, existing.rows[0].currency, Number(existing.rows[0].amount)]
-          );
-        }
-      }
-      await client.query(
-        `INSERT INTO financial_audit_events
-           (id, merchant_id, actor_type, actor_id, operation, reference_id,
-            before_state, after_state, created_at)
-         VALUES ($1,$2,'merchant',NULL,'payout.status_change',$3,$4,$5,NOW())`,
-        [
-          randomUUID(),
-          merchantId,
-          id,
-          JSON.stringify({ status: existing.rows[0].status }),
-          JSON.stringify({ status, providerReference: providerReference ?? null }),
-        ]
-      );
-      await client.query("COMMIT");
-      return this.mapPayout(result.rows[0]);
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      throw error;
-    } finally {
-      client.release();
-    }
-  }
-
   private mapPayout(row: {
     id: string; merchant_id: string; destination_account: string; destination_type: string;
     amount: number; currency: string; status: string; provider: string | null;
@@ -848,20 +691,24 @@ export class MerchantBalanceRepository {
   constructor(private readonly pool: Pool) {}
 
   async getOrCreate(merchantId: string, currency: Currency): Promise<MerchantBalance> {
-    let result = await this.pool.query(
+    const inserted = await this.pool.query(
+      `INSERT INTO merchant_balances (id, merchant_id, currency, available, pending, reserved, settled, payable)
+       VALUES ($1, $2, $3, 0, 0, 0, 0, 0)
+       ON CONFLICT (merchant_id, currency) DO NOTHING
+       RETURNING id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at`,
+      [randomUUID(), merchantId, currency]
+    );
+    if (inserted.rows[0]) return this.mapBalance(inserted.rows[0]);
+
+    const existing = await this.pool.query(
       `SELECT id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at
        FROM merchant_balances WHERE merchant_id = $1 AND currency = $2`,
       [merchantId, currency]
     );
-    if (result.rows[0]) return this.mapBalance(result.rows[0]);
-
-    result = await this.pool.query(
-      `INSERT INTO merchant_balances (id, merchant_id, currency, available, pending, reserved, settled, payable)
-       VALUES ($1, $2, $3, 0, 0, 0, 0, 0)
-       RETURNING id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at`,
-      [randomUUID(), merchantId, currency]
-    );
-    return this.mapBalance(result.rows[0]);
+    if (!existing.rows[0]) {
+      throw new Error("Merchant balance was not found after resolving a concurrent create");
+    }
+    return this.mapBalance(existing.rows[0]);
   }
 
   async list(merchantId: string): Promise<MerchantBalance[]> {
@@ -872,65 +719,6 @@ export class MerchantBalanceRepository {
       [merchantId]
     );
     return result.rows.map((row) => this.mapBalance(row));
-  }
-
-  async credit(merchantId: string, currency: Currency, amount: number): Promise<MerchantBalance> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      await client.query(
-        `INSERT INTO merchant_balances (id, merchant_id, currency, available, pending, reserved, settled, payable)
-         VALUES ($1, $2, $3, $4, 0, 0, 0, 0)
-         ON CONFLICT (merchant_id, currency) DO UPDATE SET
-           available = merchant_balances.available + $4,
-           updated_at = NOW()`,
-        [randomUUID(), merchantId, currency, amount]
-      );
-      const result = await client.query(
-        `SELECT id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at
-         FROM merchant_balances WHERE merchant_id = $1 AND currency = $2`,
-        [merchantId, currency]
-      );
-      await client.query("COMMIT");
-      return this.mapBalance(result.rows[0]);
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-
-  async debit(merchantId: string, currency: Currency, amount: number): Promise<MerchantBalance | null> {
-    const client = await this.pool.connect();
-    try {
-      await client.query("BEGIN");
-      const result = await client.query(
-        `SELECT available FROM merchant_balances WHERE merchant_id = $1 AND currency = $2 FOR UPDATE`,
-        [merchantId, currency]
-      );
-      if (!result.rows[0] || result.rows[0].available < amount) {
-        await client.query("ROLLBACK");
-        return null;
-      }
-      await client.query(
-        `UPDATE merchant_balances SET available = available - $3, updated_at = NOW()
-         WHERE merchant_id = $1 AND currency = $2`,
-        [merchantId, currency, amount]
-      );
-      const updated = await client.query(
-        `SELECT id, merchant_id, currency, available, pending, reserved, settled, payable, updated_at
-         FROM merchant_balances WHERE merchant_id = $1 AND currency = $2`,
-        [merchantId, currency]
-      );
-      await client.query("COMMIT");
-      return this.mapBalance(updated.rows[0]);
-    } catch (err) {
-      await client.query("ROLLBACK");
-      throw err;
-    } finally {
-      client.release();
-    }
   }
 
   private mapBalance(row: {

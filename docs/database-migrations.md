@@ -21,6 +21,11 @@ removes the old single-currency-per-merchant uniqueness and ensures the
 merchant/currency unique index. Migration failures roll back the current
 migration and stop the process.
 
+`0006_wallet_ledger_foundation.sql` adds merchant-scoped merchant/customer
+wallet accounts and immutable, same-currency internal transfers. Wallet balances
+are derived from ledger entries; this migration does not add funding,
+withdrawal, FX-conversion, or ERA-unit issuance capabilities.
+
 The former `schema.sql` remains available as a schema reference and for
 compatibility with existing tooling; `npm run db:migrate` is the supported
 initialization and upgrade path. Docker Compose and CI use the migration runner.

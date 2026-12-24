@@ -120,7 +120,7 @@ export const ChargebackCreateSchema = z.object({
 
 export const ApiKeyCreateSchema = z.object({
   name: z.string().trim().min(1).max(100),
-  scopes: z.array(z.enum(["payments:write", "payments:read", "refunds:read", "refunds:write", "webhooks:write", "webhooks:read", "policies:write", "policies:read", "transfers:write", "transfers:read", "chargebacks:write", "reconciliation:write", "reconciliation:read", "settlements:read", "operations:read", "operations:write", "api_keys:read", "api_keys:write"] as const)).min(1).max(17),
+  scopes: z.array(z.enum(["payments:write", "payments:read", "refunds:read", "refunds:write", "webhooks:write", "webhooks:read", "policies:write", "policies:read", "transfers:write", "transfers:read", "chargebacks:write", "reconciliation:write", "reconciliation:read", "settlements:read", "operations:read", "operations:write", "api_keys:read", "api_keys:write", "wallets:read", "wallets:write"] as const)).min(1).max(20),
   expiresAt: z.string().datetime().optional(),
 }).strict().refine(
   (value) => !value.expiresAt || new Date(value.expiresAt).getTime() > Date.now(),
@@ -157,6 +157,8 @@ export const API_SCOPES = [
   "operations:write",
   "api_keys:read",
   "api_keys:write",
+  "wallets:read",
+  "wallets:write",
 ] as const;
 
 export type ApiScope = (typeof API_SCOPES)[number];
@@ -168,13 +170,13 @@ export const PORTAL_ROLE_SCOPES: Record<PortalRole, ApiScope[]> = {
     "payments:read", "payments:write", "refunds:read", "refunds:write", "webhooks:read", "webhooks:write",
     "policies:read", "policies:write", "transfers:read", "transfers:write",
     "chargebacks:write", "reconciliation:read", "reconciliation:write",
-    "settlements:read", "api_keys:read", "api_keys:write",
+    "settlements:read", "wallets:read", "wallets:write", "api_keys:read", "api_keys:write",
   ],
   admin: [
     "payments:read", "payments:write", "refunds:read", "refunds:write", "webhooks:read", "webhooks:write",
     "policies:read", "policies:write", "transfers:read", "transfers:write",
     "chargebacks:write", "reconciliation:read", "reconciliation:write",
-    "settlements:read", "api_keys:read", "api_keys:write",
+    "settlements:read", "wallets:read", "wallets:write", "api_keys:read", "api_keys:write",
   ],
   developer: [
     "payments:read", "payments:write", "webhooks:read", "webhooks:write",
@@ -182,16 +184,16 @@ export const PORTAL_ROLE_SCOPES: Record<PortalRole, ApiScope[]> = {
   ],
   finance: [
     "payments:read", "refunds:read", "refunds:write", "transfers:read", "chargebacks:write",
-    "reconciliation:read", "reconciliation:write", "settlements:read",
+    "reconciliation:read", "reconciliation:write", "settlements:read", "wallets:read",
   ],
   viewer: [
-    "payments:read", "refunds:read", "webhooks:read", "reconciliation:read", "settlements:read",
+    "payments:read", "refunds:read", "webhooks:read", "reconciliation:read", "settlements:read", "wallets:read",
   ],
   operator: [
     "payments:read", "payments:write", "refunds:read", "webhooks:read",
   ],
   auditor: [
-    "payments:read", "refunds:read", "webhooks:read", "reconciliation:read", "settlements:read",
+    "payments:read", "refunds:read", "webhooks:read", "reconciliation:read", "settlements:read", "wallets:read",
     "api_keys:read",
   ],
 };

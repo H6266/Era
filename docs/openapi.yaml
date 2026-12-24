@@ -49,6 +49,8 @@ tags:
     description: Merchant payouts
   - name: balances
     description: Merchant balances by currency
+  - name: wallets
+    description: Merchant-scoped, same-currency wallet accounts and internal transfers
   - name: invoices
     description: Invoices and invoice items
   - name: reports
@@ -1807,7 +1809,8 @@ paths:
   /v1/reconciliation/{transactionId}:
     post:
       tags: [reconciliation]
-      summary: Reconcile a transaction against expected state
+      summary: Compare merchant-asserted values with the ERA transaction
+      description: Records a merchant-provided comparison; this endpoint does not query the payment provider.
       operationId: reconcileTransaction
       security:
         - apiKey: []
@@ -1837,6 +1840,39 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/reconciliation/{transactionId}/verify-provider:
+    post:
+      tags: [reconciliation]
+      summary: Verify a transaction with its configured provider
+      description: Retrieves provider evidence without mutating the ERA transaction and records the comparison and evidence provenance.
+      operationId: verifyTransactionWithProvider
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: transactionId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Provider-backed reconciliation result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [record]
+                properties:
+                  record:
+                    $ref: '#/components/schemas/ProviderReconciliationRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
 
@@ -2048,6 +2084,8 @@ paths:
                       - operations:write
                       - api_keys:read
                       - api_keys:write
+                      - wallets:read
+                      - wallets:write
                 expiresAt:
                   type: string
                   format: date-time
@@ -2733,6 +2771,7 @@ paths:
     get:
       tags: [payouts]
       summary: List merchant payouts
+      description: Requires the transfers:read scope. Results are restricted to the authenticated merchant.
       operationId: listPayouts
       security:
         - apiKey: []
@@ -2773,39 +2812,30 @@ paths:
 
     post:
       tags: [payouts]
-      summary: Create a payout (idempotent)
+      summary: Create payout (disabled)
       operationId: createPayout
+      deprecated: true
+      description: Payout creation is disabled until available funds and provider execution are verified.
       security:
         - apiKey: []
         - portalSession: []
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/PayoutCreateInput'
       responses:
-        '201':
-          description: Payout created
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [payout]
-                properties:
-                  payout:
-                    $ref: '#/components/schemas/Payout'
-        '400':
-          $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          description: Payout creation is disabled.
 
   /v1/payouts/{id}:
     get:
       tags: [payouts]
       summary: Get a payout
+      description: Requires the transfers:read scope and an authenticated merchant that owns the payout.
       operationId: getPayout
       security:
         - apiKey: []
@@ -2836,8 +2866,10 @@ paths:
 
     patch:
       tags: [payouts]
-      summary: Update a payout status
+      summary: Update payout status (disabled)
       operationId: updatePayout
+      deprecated: true
+      description: Payout status can only be changed by verified provider processing.
       security:
         - apiKey: []
         - portalSession: []
@@ -2848,7 +2880,7 @@ paths:
           schema:
             type: string
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
@@ -2862,30 +2894,17 @@ paths:
                 failureReason:
                   type: string
       responses:
-        '200':
-          description: Payout updated
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [payout]
-                properties:
-                  payout:
-                    $ref: '#/components/schemas/Payout'
-        '400':
-          $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
+          description: Payout status mutation is disabled.
 
   # Balances
   /v1/balances:
     get:
       tags: [balances]
       summary: List merchant balances by currency
+      description: Requires the settlements:read scope. These legacy projections are not customer wallets or proof of safeguarded funds.
       operationId: listBalances
       security:
         - apiKey: []
@@ -2912,6 +2931,7 @@ paths:
     get:
       tags: [balances]
       summary: Get a merchant balance for a currency
+      description: Requires the settlements:read scope. This legacy projection is not a customer wallet or proof of safeguarded funds.
       operationId: getBalance
       security:
         - apiKey: []
@@ -2922,7 +2942,7 @@ paths:
           required: true
           schema:
             type: string
-            enum: [USD, NGN, GHS, KES, UGX, ZAR]
+            enum: [USD, EUR, GBP, NGN, GHS, KES, UGX, ZAR]
       responses:
         '200':
           description: Merchant balance
@@ -2942,8 +2962,10 @@ paths:
   /v1/balances/{currency}/credit:
     post:
       tags: [balances]
-      summary: Credit a merchant balance (admin/test)
+      summary: Direct balance credit (disabled)
       operationId: creditBalance
+      deprecated: true
+      description: Direct balance mutations are disabled. Balances may only change through verified financial processing.
       security:
         - apiKey: []
       parameters:
@@ -2952,80 +2974,228 @@ paths:
           required: true
           schema:
             type: string
-            enum: [USD, NGN, GHS, KES, UGX, ZAR]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required: [amount]
-              properties:
-                amount:
-                  type: number
-                  minimum: 1
+            enum: [USD, EUR, GBP, NGN, GHS, KES, UGX, ZAR]
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Direct balance mutation is disabled.
+
+  /v1/balances/{currency}/debit:
+    post:
+      tags: [balances]
+      summary: Direct balance debit (disabled)
+      operationId: debitBalance
+      deprecated: true
+      description: Direct balance mutations are disabled. Withdrawals require an authorized payout workflow.
+      security:
+        - apiKey: []
+      parameters:
+        - in: path
+          name: currency
+          required: true
+          schema:
+            type: string
+            enum: [USD, EUR, GBP, NGN, GHS, KES, UGX, ZAR]
+      responses:
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Direct balance mutation is disabled.
+
+  # Wallets
+  /v1/wallets:
+    get:
+      tags: [wallets]
+      summary: List merchant and customer wallet accounts
+      description: Requires wallets:read. Customer wallets are accessible only to their owning merchant; customer self-service authentication is not available yet.
+      operationId: listWallets
+      security:
+        - apiKey: []
+        - portalSession: []
       responses:
         '200':
-          description: Balance credited
+          description: Merchant-scoped wallet accounts and exact minor-unit balances
           content:
             application/json:
               schema:
                 type: object
-                required: [balance]
+                required: [wallets]
                 properties:
-                  balance:
-                    $ref: '#/components/schemas/MerchantBalance'
-        '400':
-          $ref: '#/components/responses/ValidationError'
+                  wallets:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/WalletAccount'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
 
-  /v1/balances/{currency}/debit:
     post:
-      tags: [balances]
-      summary: Debit a merchant balance (admin/test)
-      operationId: debitBalance
+      tags: [wallets]
+      summary: Create or retrieve a merchant-scoped wallet account
+      description: Requires wallets:write. Accounts start at zero; this does not fund or issue currency.
+      operationId: createWallet
       security:
         - apiKey: []
-      parameters:
-        - in: path
-          name: currency
-          required: true
-          schema:
-            type: string
-            enum: [USD, NGN, GHS, KES, UGX, ZAR]
+        - portalSession: []
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              required: [amount]
-              properties:
-                amount:
-                  type: number
-                  minimum: 1
+              oneOf:
+                - type: object
+                  required: [ownerType, currency]
+                  properties:
+                    ownerType:
+                      type: string
+                      enum: [merchant]
+                    currency:
+                      type: string
+                      enum: [USD, EUR, GBP, NGN, GHS, KES, UGX, ZAR]
+                - type: object
+                  required: [ownerType, customerId, currency]
+                  properties:
+                    ownerType:
+                      type: string
+                      enum: [customer]
+                    customerId:
+                      type: string
+                    currency:
+                      type: string
+                      enum: [USD, EUR, GBP, NGN, GHS, KES, UGX, ZAR]
       responses:
         '200':
-          description: Balance debited
+          description: Existing account returned for the merchant, owner, and currency
           content:
             application/json:
               schema:
                 type: object
-                required: [balance]
+                required: [wallet]
                 properties:
-                  balance:
-                    $ref: '#/components/schemas/MerchantBalance'
+                  wallet:
+                    $ref: '#/components/schemas/WalletAccount'
+        '201':
+          description: Wallet account created with a zero balance
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [wallet]
+                properties:
+                  wallet:
+                    $ref: '#/components/schemas/WalletAccount'
         '400':
           $ref: '#/components/responses/ValidationError'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/wallets/{id}:
+    get:
+      tags: [wallets]
+      summary: Get a merchant-scoped wallet account
+      description: Requires wallets:read. Wallets outside the authenticated merchant tenant are not returned.
+      operationId: getWallet
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Wallet account and exact minor-unit balance
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [wallet]
+                properties:
+                  wallet:
+                    $ref: '#/components/schemas/WalletAccount'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/wallets/{id}/transfers:
+    post:
+      tags: [wallets]
+      summary: Transfer ledger funds between same-currency wallets
+      description: Requires wallets:write. Both wallets must belong to the authenticated merchant and be active. This does not support external deposits, withdrawals, or currency conversion.
+      operationId: transferWalletFunds
+      security:
+        - apiKey: []
+        - portalSession: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [destinationWalletId, amountMinor, idempotencyKey]
+              properties:
+                destinationWalletId:
+                  type: string
+                amountMinor:
+                  type: string
+                  pattern: '^[1-9][0-9]{0,18}$'
+                  description: Positive integer minor units, bounded by PostgreSQL BIGINT.
+                idempotencyKey:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+      responses:
+        '200':
+          description: Idempotent replay of a previously posted transfer
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transfer, replayed]
+                properties:
+                  transfer:
+                    $ref: '#/components/schemas/WalletTransfer'
+                  replayed:
+                    type: boolean
+        '201':
+          description: Transfer posted atomically to the immutable ledger
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [transfer, replayed]
+                properties:
+                  transfer:
+                    $ref: '#/components/schemas/WalletTransfer'
+                  replayed:
+                    type: boolean
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '409':
-          description: Insufficient available balance
+          $ref: '#/components/responses/Conflict'
 
   # Invoices
   /v1/invoices:
@@ -3795,6 +3965,18 @@ components:
                 example: not_found
               message:
                 type: string
+    Conflict:
+      description: Financial operation conflict
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+                enum: [conflict, idempotency_key_conflict]
+              message:
+                type: string
 
   schemas:
     PortalRegistrationRequest:
@@ -4554,6 +4736,84 @@ components:
         status:
           type: string
           enum: [matched, mismatched, resolved, ignored]
+        evidenceSource:
+          type: string
+          nullable: true
+        evidenceReference:
+          type: string
+          nullable: true
+        evidenceIngestedAt:
+          type: string
+          format: date-time
+          nullable: true
+        currency:
+          type: string
+          nullable: true
+        actualCurrency:
+          type: string
+          nullable: true
+        reconciliationType:
+          type: string
+          nullable: true
+        resolvedBy:
+          type: string
+          nullable: true
+        resolvedAt:
+          type: string
+          format: date-time
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+
+    ProviderReconciliationRecord:
+      type: object
+      required: [id, transactionId, status, createdAt]
+      properties:
+        id:
+          type: string
+        transactionId:
+          type: string
+        expectedStatus:
+          type: string
+          nullable: true
+        actualStatus:
+          type: string
+          nullable: true
+        expectedAmount:
+          type: number
+          nullable: true
+        actualAmount:
+          type: number
+          nullable: true
+        expectedProviderRef:
+          type: string
+          nullable: true
+        actualProviderRef:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [pending_evidence, matched, mismatched, resolved, ignored]
+        evidenceSource:
+          type: string
+          nullable: true
+        evidenceReference:
+          type: string
+          nullable: true
+        evidenceIngestedAt:
+          type: string
+          format: date-time
+          nullable: true
+        currency:
+          type: string
+          nullable: true
+        actualCurrency:
+          type: string
+          nullable: true
+        reconciliationType:
+          type: string
+          nullable: true
         resolvedBy:
           type: string
           nullable: true
@@ -4977,7 +5237,7 @@ components:
           type: string
         currency:
           type: string
-          enum: [USD, NGN, GHS, KES, UGX, ZAR]
+          enum: [USD, EUR, GBP, NGN, GHS, KES, UGX, ZAR]
         available:
           type: number
         pending:
@@ -4985,6 +5245,61 @@ components:
         reserved:
           type: number
         updatedAt:
+          type: string
+          format: date-time
+
+    WalletAccount:
+      type: object
+      required: [id, merchantId, ownerType, customerId, currency, status, balanceMinor, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        ownerType:
+          type: string
+          enum: [merchant, customer]
+        customerId:
+          type: string
+          nullable: true
+        currency:
+          type: string
+          enum: [USD, EUR, GBP, NGN, GHS, KES, UGX, ZAR]
+        status:
+          type: string
+          enum: [active, frozen, closed]
+        balanceMinor:
+          type: string
+          pattern: '^-?[0-9]+$'
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    WalletTransfer:
+      type: object
+      required: [id, merchantId, sourceWalletId, destinationWalletId, amountMinor, currency, status, createdAt]
+      properties:
+        id:
+          type: string
+        merchantId:
+          type: string
+        sourceWalletId:
+          type: string
+        destinationWalletId:
+          type: string
+        amountMinor:
+          type: string
+          pattern: '^[1-9][0-9]{0,18}$'
+        currency:
+          type: string
+          enum: [USD, EUR, GBP, NGN, GHS, KES, UGX, ZAR]
+        status:
+          type: string
+          enum: [posted]
+        createdAt:
           type: string
           format: date-time
 
@@ -5203,6 +5518,12 @@ components:
           type: string
           enum: [sandbox, live, both]
           default: sandbox
+          description: Create sandbox, live, or both project environments.
+        rateLimitPerMinute:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 100
 
     ProjectEnvironment:
       type: object

@@ -1082,6 +1082,21 @@ router.post("/reconciliation/:transactionId", requireAuth(authPool), requireScop
   apiResponse(res, { record }, 200, req);
 }));
 
+router.post("/reconciliation/:transactionId/verify-provider", requireAuth(authPool), requireScope("reconciliation:write"), handler(async (req: Request, res: Response) => {
+  const { transactionId } = req.params;
+  const snapshot = await orchestrator.getTransaction(transactionId);
+  if (!snapshot) {
+    apiError(res, "not_found", "Transaction not found", 404, req);
+    return;
+  }
+  if (snapshot.merchantId !== getAuthContext(req).merchantId) {
+    apiError(res, "forbidden", "payment does not belong to merchant", 403, req);
+    return;
+  }
+  const record = await orchestrator.reconcileWithProvider(transactionId);
+  apiResponse(res, { record }, 200, req);
+}));
+
 router.get("/reconciliation/mismatches", requireAuth(authPool), requireScope("operations:read"), handler(async (req, res) => {
   const limit = req.query.limit ? parseInt(req.query.limit as string) : 100;
   const mismatches = await orchestrator.getReconciliationMismatches(limit);
