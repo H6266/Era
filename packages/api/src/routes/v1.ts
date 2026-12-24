@@ -531,7 +531,10 @@ router.post("/payments/:id/refund", requireAuth(authPool), requireScope("refunds
     );
     let result: PaymentResult;
     try {
-      result = await orchestrator.refund(id, amount);
+      result = await orchestrator.refund(id, amount, {
+        id: reservedRefundId,
+        idempotencyKeyHash: hashApiKey(idempotencyKey),
+      });
     } catch (error) {
       if (error instanceof RefundStateError) {
         await client.query(

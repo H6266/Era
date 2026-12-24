@@ -395,7 +395,11 @@ export class PaymentOrchestrator {
   /* 4. Refund with policy validation                                 */
   /* -------------------------------------------------------------- */
 
-  async refund(transactionId: string, amount: number): Promise<PaymentResult> {
+  async refund(
+    transactionId: string,
+    amount: number,
+    reservation?: { id: string; idempotencyKeyHash: string }
+  ): Promise<PaymentResult> {
     const row = await this.txRepo.findById(transactionId);
     if (!row) throw new Error(`Transaction not found: ${transactionId}`);
     if (!["captured", "settled", "partially_refunded"].includes(row.status)) {
@@ -430,6 +434,7 @@ export class PaymentOrchestrator {
         currency: row.currency as Currency,
         providerReference: result.providerReference,
         idempotencyKeyHash,
+        reservation,
       });
     } else {
       await this.txRepo.updateStatus(transactionId, next, {

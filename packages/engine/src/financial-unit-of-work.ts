@@ -21,6 +21,10 @@ export interface RefundFinalization {
   providerReference?: string;
   correlationId?: string;
   idempotencyKeyHash: string;
+  reservation?: {
+    id: string;
+    idempotencyKeyHash: string;
+  };
 }
 
 export interface TransferFinalization {
@@ -161,44 +165,73 @@ export class FinancialUnitOfWork {
         throw new Error(`Refund is invalid from transaction status ${row.status}`);
       }
 
-      const existingRefund = await client.query(
-        `SELECT id, status, amount
-         FROM refunds
-         WHERE merchant_id = $1
-           AND idempotency_key_hash = $2
-         LIMIT 1`,
-        [input.merchantId, input.idempotencyKeyHash]
-      );
-      if (existingRefund.rows[0]) return;
+      if (input.reservation) {
+        const reservation = await client.query(
+          `SELECT id FROM refunds
+           WHERE id = $1 AND merchant_id = $2 AND transaction_id = $3
+             AND idempotency_key_hash = $4 AND status = 'processing'
+           FOR UPDATE`,
+          [
+            input.reservation.id,
+            input.merchantId,
+            input.transactionId,
+            input.reservation.idempotencyKeyHash,
+          ]
+        );
+        if (!reservation.rows[0]) {
+          throw new Error("Refund reservation is no longer processing");
+        }
+      } else {
+        const existingRefund = await client.query(
+          `SELECT id FROM refunds
+           WHERE merchant_id = $1 AND idempotency_key_hash = $2
+           LIMIT 1`,
+          [input.merchantId, input.idempotencyKeyHash]
+        );
+        if (existingRefund.rows[0]) return;
+      }
 
       const refunded = await client.query<{ total: number }>(
-        `SELECT COALESCE(SUM(amount), 0)::BIGINT AS total
-         FROM refunds
-         WHERE transaction_id = $1 AND status IN ('processing','completed')`,
-        [input.transactionId]
+        `SELECT COALESCE(SUM(credit), 0)::BIGINT AS total
+         FROM ledger_entries
+         WHERE transaction_id = $1
+           AND merchant_id = $2
+           AND account = 'merchant:' || $2
+           AND credit > 0
+           AND reference LIKE 'refund:%'`,
+        [input.transactionId, input.merchantId]
       );
       const refundedAmount = Number(refunded.rows[0]?.total ?? 0);
       if (refundedAmount + input.amount > Number(row.amount)) {
         throw new Error("Refund amount exceeds the remaining refundable amount");
       }
 
-      const refundId = crypto.randomUUID();
-      await client.query(
-        `INSERT INTO refunds
-           (id, merchant_id, transaction_id, idempotency_key_hash, amount, currency,
-            status, provider_reference, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,'completed',$7,NOW(),NOW())
-         ON CONFLICT (merchant_id, idempotency_key_hash) DO NOTHING`,
-        [
-          refundId,
-          input.merchantId,
-          input.transactionId,
-          input.idempotencyKeyHash,
-          input.amount,
-          input.currency,
-          input.providerReference ?? null,
-        ]
-      );
+      const refundId = input.reservation?.id ?? crypto.randomUUID();
+      if (input.reservation) {
+        await client.query(
+          `UPDATE refunds
+           SET status = 'completed', provider_reference = $2, updated_at = NOW()
+           WHERE id = $1`,
+          [refundId, input.providerReference ?? null]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO refunds
+             (id, merchant_id, transaction_id, idempotency_key_hash, amount, currency,
+              status, provider_reference, created_at, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,'completed',$7,NOW(),NOW())
+           ON CONFLICT (merchant_id, idempotency_key_hash) DO NOTHING`,
+          [
+            refundId,
+            input.merchantId,
+            input.transactionId,
+            input.idempotencyKeyHash,
+            input.amount,
+            input.currency,
+            input.providerReference ?? null,
+          ]
+        );
+      }
 
       const nextStatus = refundedAmount + input.amount === Number(row.amount)
         ? "refunded"
