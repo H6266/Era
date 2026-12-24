@@ -266,7 +266,11 @@ export class PaymentOrchestrator {
         });
         throw err;
       }
-    }, "pending", request, { merchantId: request.merchantId, operation: "payment.initiate" });
+    }, "pending", request, {
+      merchantId: request.merchantId,
+      operation: "payment.initiate",
+      legacyKey: request.idempotencyKey,
+    });
   }
 
   /* -------------------------------------------------------------- */
@@ -865,7 +869,11 @@ export class PaymentOrchestrator {
       ]);
       await this.events.publish("transfer.completed", { transferId: transfer.id, amount: request.amount });
       return this.transferToResult(completed!);
-    }, "pending", request, { merchantId: request.merchantId, operation: "transfer.create" });
+    }, "pending", request, {
+      merchantId: request.merchantId,
+      operation: "transfer.create",
+      legacyKey: request.idempotencyKey,
+    });
   }
 
   async verifyTransfer(transferId: string): Promise<TransferResult> {

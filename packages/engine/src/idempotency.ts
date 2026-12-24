@@ -29,7 +29,7 @@ export interface IdempotencyStore {
     key: string,
     ttlSeconds?: number,
     payloadHash?: string,
-    scope?: { merchantId?: string; operation?: string }
+    scope?: { merchantId?: string; operation?: string; legacyKey?: string }
   ) => Promise<boolean>;
   release?: (key: string) => void;
 }
@@ -287,8 +287,21 @@ export class PostgresIdempotencyStore implements IdempotencyStore {
     key: string,
     ttlSeconds = DEFAULT_CLAIM_TTL_SECONDS,
     payloadHash?: string,
-    scope?: { merchantId?: string; operation?: string }
+    scope?: { merchantId?: string; operation?: string; legacyKey?: string }
   ): Promise<boolean> {
+    if (scope?.legacyKey && scope.legacyKey !== key) {
+      const legacy = await this.pool.query(
+        `SELECT 1
+         FROM idempotency_records
+         WHERE key = $1 AND expires_at > NOW()
+           AND (merchant_id IS NULL OR merchant_id = $2)
+           AND (operation IS NULL OR operation = $3)
+         LIMIT 1`,
+        [scope.legacyKey, scope.merchantId ?? null, scope.operation ?? null]
+      );
+      if (legacy.rowCount) throw new IdempotencyPayloadMismatchError(key);
+    }
+
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
     for (let attempt = 0; attempt < 3; attempt++) {
       const inserted = await this.pool.query(
@@ -333,7 +346,7 @@ export class IdempotencyManager {
     action: () => Promise<T>,
     status: TransactionStatus,
     payload?: unknown,
-    scope?: { merchantId?: string; operation?: string }
+    scope?: { merchantId?: string; operation?: string; legacyKey?: string }
   ): Promise<{ result: T; fromCache: boolean }> {
     const payloadHash = payload === undefined
       ? undefined
