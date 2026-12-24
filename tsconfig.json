@@ -1,10 +1,5 @@
 {
-  "compilerOptions": {
-    "rootDir": "."
-  },
   "files": [],
-  "include": [],
-  "exclude": ["node_modules", "dist"],
   "references": [
     { "path": "./packages/api" },
     { "path": "./packages/engine" },
