@@ -548,7 +548,11 @@ async function main() {
   const sessionCookie3 = getCookie(verifyLogin3.headers, "era_portal_session") ??
     getCookie(login3.headers, "era_portal_session");
   assert.ok(sessionCookie3, "session cookie for phone test");
-  const cookieHeaders3 = { Cookie: `era_portal_session=${sessionCookie3}` };
+  const cookieHeaders3 = {
+    Cookie: `era_portal_session=${sessionCookie3}`,
+    Origin: portalOrigin,
+    "X-CSRF-Token": createHmac("sha256", sessionSecret).update(sessionCookie3).digest("base64url"),
+  };
 
   const phoneReq = await post("/v1/auth/phone/verify-request", {
     phone: testPhone,

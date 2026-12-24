@@ -144,6 +144,14 @@ function requireAppAuth() {
   };
 }
 
+function requirePhoneAddSession(req: Request, res: Response, next: NextFunction): void {
+  if (req.body?.purpose !== "phone_add") {
+    next();
+    return;
+  }
+  void requireAppAuth()(req, res, next);
+}
+
 function requireRecentSession(
   ctx: ReturnType<typeof getAuthContext>,
   res: Response
@@ -1997,7 +2005,7 @@ const PhoneAddSchema = z.object({
   phone: z.string().min(1).max(20),
 });
 
-router.post("/phone/verify-request", async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+router.post("/phone/verify-request", requirePhoneAddSession, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { phone, purpose } = PhoneVerifyRequestSchema.parse(req.body);
     const normalizedPhone = normalizePhone(phone);
@@ -2044,7 +2052,7 @@ router.post("/phone/verify-request", async (req: Request, res: Response, next: N
   }
 });
 
-router.post("/phone/verify-otp", async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+router.post("/phone/verify-otp", requirePhoneAddSession, async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const { phone, otp, purpose } = PhoneVerifyOtpSchema.parse(req.body);
     const normalizedPhone = normalizePhone(phone);
