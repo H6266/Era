@@ -477,10 +477,6 @@ router.post("/payments/:id/refund", requireAuth(authPool), requireScope("refunds
       apiError(res, "not_found", "Transaction not found", 404, req);
       return;
     }
-    if (!["captured", "settled", "partially_refunded"].includes(transactionRow.status)) {
-      apiError(res, "conflict", `Refund is invalid from transaction status ${transactionRow.status}`, 409, req);
-      return;
-    }
     const [ledgerRefunds, unresolvedRefunds] = await Promise.all([
       client.query(
         `SELECT COALESCE(SUM(credit), 0)::TEXT AS amount_minor
@@ -505,6 +501,10 @@ router.post("/payments/:id/refund", requireAuth(authPool), requireScope("refunds
       apiError(res, "refund_outcome_unknown",
         "An earlier refund has an unresolved provider outcome. Verify it before submitting another refund.",
         409, req);
+      return;
+    }
+    if (!["captured", "settled", "partially_refunded"].includes(transactionRow.status)) {
+      apiError(res, "conflict", `Refund is invalid from transaction status ${transactionRow.status}`, 409, req);
       return;
     }
     const remaining = BigInt(transactionRow.amount_minor) - alreadyRefunded - reservedAmount;
